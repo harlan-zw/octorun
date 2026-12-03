@@ -13,12 +13,15 @@ import { githubId, githubObject } from './github-auth.ts'
 import { isOctorunFinding } from './github-publication.ts'
 import { authorizeGitHubCommand, createGitHubAppAuth, createGitHubClient, createGitHubPublisher, createGitHubSnapshotReader, githubDigest, githubRepositoryPath, normalizeGitHubWebhook, parseGitHubCommand, pollGitHubEvents, verifyWebhookSignature } from './github.ts'
 import { cancelledOverview, isCancelledOverview } from './lifecycle.ts'
-import { checkClaudeAuthentication, createClaudeProvider, createOpenAICompatibleProvider, withClaudeReadiness } from './providers.ts'
+import { checkAcpReadiness, checkClaudeAuthentication, createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, withClaudeReadiness } from './providers.ts'
+import { conflictResolutionPreset, createRepairTaskTypes, scopedRepairPreset } from './repair.ts'
+import { loadTrustedRepoContext } from './repo-config.ts'
 import { adversarialReviewPreset, changeSummaryPreset, conversationPreset, createReviewTaskTypes, parseReviewReport } from './review.ts'
 import { createRunner } from './runner.ts'
 import { openStore } from './store.ts'
 import { err, ok, parseJsonValue } from './types.ts'
 import { compileWorkflow, digest, parseWorkflow, targetKey, taskLimits } from './workflow.ts'
+import { prepareGitWorktree } from './workspace.ts'
 
 export function parseRepositoryWorkflows(text: string): Result<WorkflowDefinition[]> {
   if (Buffer.byteLength(text) > 512 * 1024)
@@ -74,7 +77,9 @@ export async function createOctorun(options: OctorunServiceOptions) {
     ? ok(options.provider)
     : config.provider._tag === 'Claude'
       ? ok(createClaudeProvider({ ...config.provider, stateDir: config.stateDir, env: environment }))
-      : createOpenAICompatibleProvider({ ...config.provider, apiKey: secrets.value.apiKey ?? '' }, { ...(options.fetch ? { fetch: options.fetch } : {}), now })
+      : config.provider._tag === 'Acp'
+        ? ok(createAcpProvider({ ...config.provider, env: environment }))
+        : createOpenAICompatibleProvider({ ...config.provider, apiKey: secrets.value.apiKey ?? '' }, { ...(options.fetch ? { fetch: options.fetch } : {}), now })
   if (provider._tag === 'Err')
     return provider
   const client = options.client ?? createGitHubClient({ auth: createGitHubAppAuth({ appId, privateKey: secrets.value.privateKey, apiUrl: config.github.apiUrl, now: () => now().getTime(), ...(options.fetch ? { fetch: options.fetch } : {}) }), apiUrl: config.github.apiUrl, now: () => now().getTime(), ...(options.fetch ? { fetch: options.fetch } : {}) })
@@ -101,7 +106,14 @@ export async function createOctorun(options: OctorunServiceOptions) {
       const workflows = parseRepositoryWorkflows(source.value.text)
       return workflows._tag === 'Err' ? workflows : ok({ workflows: workflows.value, configuration: { source: `${repository.fullName}:${repository.workflowSource.path}`, sha: source.value.sha, digest: githubDigest(source.value.text) } })
     }
-    const workflows = repository.workflowSource._tag === 'Inline' ? repository.workflowSource.definitions : repository.workflowSource.presets.map(name => name === 'adversarial-review' ? adversarialReviewPreset() : changeSummaryPreset())
+    const presetByName = (name: string) => name === 'adversarial-review'
+      ? adversarialReviewPreset()
+      : name === 'change-summary'
+        ? changeSummaryPreset()
+        : name === 'scoped-repair'
+          ? scopedRepairPreset()
+          : conflictResolutionPreset()
+    const workflows = repository.workflowSource._tag === 'Inline' ? repository.workflowSource.definitions : repository.workflowSource.presets.map(presetByName)
     return ok({ workflows, configuration: { source: `operator:${repository.workflowSource._tag.toLowerCase()}`, sha: 'operator', digest: digest(workflows) } })
   }
   const responder: TaskType = {
@@ -118,28 +130,62 @@ export async function createOctorun(options: OctorunServiceOptions) {
       return result._tag === 'Err' ? { _tag: 'Failed', error: result.error } : { _tag: 'Succeeded', output: { publicationId: result.value } }
     },
   }
-  const reviewTypes = createReviewTaskTypes({ provider: provider.value, snapshots: createGitHubSnapshotReader(client), previousReview: async (context) => {
-    if (context.run.definition.tasks.filter(task => task.uses === 'review.snapshot').length !== 1
-      || context.run.definition.tasks.filter(task => task.uses === 'review.verify').length !== 1) {
-      return null
-    }
-    let previous: RunRecord | undefined
-    for (const run of store.scanRuns({ repository: context.event.repository.fullName, states: ['Succeeded'], order: 'newest' })) {
-      if (run.id !== context.run.id && targetKey(run.event) === targetKey(context.event) && run.definition.id === context.run.definition.id) {
-        previous = run
-        break
+  const reviewTypes = createReviewTaskTypes({
+    provider: provider.value,
+    snapshots: createGitHubSnapshotReader(client),
+    prepareWorkspace: async (repositoryName, target) => {
+      const repo = repositories.get(repositoryName.toLowerCase())
+      if (!repo?.checkout)
+        return ok(null)
+      const prepared = await prepareGitWorktree({ repositoryPath: repo.checkout, commitSha: target.headSha, readOnly: true })
+      if (prepared._tag === 'Err')
+        return prepared
+      const proofMode = repo.policy.capabilities.includes('process:execute') ? (repo.execution?.proofMode ?? 'off') : 'off'
+      return ok({ path: prepared.value.path, proofMode, cleanup: prepared.value.cleanup })
+    },
+    loadRepoContext: async (repositoryName, signal) => {
+      const workflowFile = await client.readWorkflow(repositoryName, '.octorun.yaml', signal)
+      if (workflowFile._tag === 'Err')
+        return workflowFile
+      const sha = workflowFile.value.sha
+      return loadTrustedRepoContext(path => path === '.octorun.yaml' ? Promise.resolve(ok(workflowFile.value.text)) : client.readFile(repositoryName, path, sha, signal))
+    },
+    previousReview: async (context) => {
+      if (context.run.definition.tasks.filter(task => task.uses === 'review.snapshot').length !== 1
+        || context.run.definition.tasks.filter(task => task.uses === 'review.verify').length !== 1) {
+        return null
       }
-    }
-    if (!previous || previous.event.repository.id !== context.event.repository.id || previous.event.repository.installationId !== context.event.repository.installationId
-      || previous.definitionDigest !== context.run.definitionDigest || previous.configuration.digest !== context.run.configuration.digest
-      || previous.tasks.some(task => context.run.tasks.find(current => current.definition.id === task.definition.id)?.typeVersion !== task.typeVersion)) {
-      return null
-    }
-    const report = parseReviewReport(previous.tasks.find(task => task.definition.uses === 'review.verify')?.output)
-    return report._tag === 'Ok' ? report.value : null
-  } })
+      let previous: RunRecord | undefined
+      for (const run of store.scanRuns({ repository: context.event.repository.fullName, states: ['Succeeded'], order: 'newest' })) {
+        if (run.id !== context.run.id && targetKey(run.event) === targetKey(context.event) && run.definition.id === context.run.definition.id) {
+          previous = run
+          break
+        }
+      }
+      if (!previous || previous.event.repository.id !== context.event.repository.id || previous.event.repository.installationId !== context.event.repository.installationId
+        || previous.definitionDigest !== context.run.definitionDigest || previous.configuration.digest !== context.run.configuration.digest
+        || previous.tasks.some(task => context.run.tasks.find(current => current.definition.id === task.definition.id)?.typeVersion !== task.typeVersion)) {
+        return null
+      }
+      const report = parseReviewReport(previous.tasks.find(task => task.definition.uses === 'review.verify')?.output)
+      return report._tag === 'Ok' ? report.value : null
+    },
+  })
+  const repairTypes = createRepairTaskTypes({
+    provider: provider.value,
+    resolveCheckout: (repositoryName) => {
+      const repo = repositories.get(repositoryName.toLowerCase())
+      if (!repo?.checkout || !repo.policy.capabilities.includes('repository:write'))
+        return null
+      return {
+        checkout: repo.checkout,
+        maxRepairRounds: repo.execution?.maxRepairRounds ?? 3,
+        ...(repo.execution?.checkCommand ? { checkCommand: repo.execution.checkCommand } : {}),
+      }
+    },
+  })
   const providerBinding = digest({ id: provider.value.id, inputTokenOverhead: provider.value.inputTokenOverhead ?? 256, configuration: config.provider })
-  const pinnedReviewTypes = reviewTypes.map(type => type.capabilities.includes('agent:invoke') ? { ...type, version: `${type.version}:${providerBinding}` } : type)
+  const pinnedReviewTypes = [...reviewTypes, ...repairTypes].map(type => type.capabilities.includes('agent:invoke') ? { ...type, version: `${type.version}:${providerBinding}` } : type)
   const ownsOverview = (run: RunRecord): boolean => {
     for (const candidate of store.scanRuns({ repository: run.event.repository.fullName, order: 'newest' })) {
       if (candidate.definition.id === run.definition.id && targetKey(candidate.event) === targetKey(run.event) && candidate.state._tag !== 'Skipped')
@@ -238,7 +284,8 @@ export async function createOctorun(options: OctorunServiceOptions) {
     const previous = store.cursor(`command:${event.semanticKey}`)
     if (previous !== null)
       return ok(previous)
-    const permission = await authorizeGitHubCommand({ command, actor: event.actor, repository: repository.fullName, resolvePermission: (name, actor) => client.permission(name, actor) })
+    const repairEnabled = repository.policy.capabilities.includes('repository:write') && repository.checkout !== undefined
+    const permission = await authorizeGitHubCommand({ command, actor: event.actor, repository: repository.fullName, resolvePermission: (name, actor) => client.permission(name, actor), repairEnabled })
     if (permission._tag === 'Err')
       return permission
     let response: string | null = null
@@ -250,7 +297,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
       response = statusFor(event)
     }
     else if (command._tag === 'Configuration') {
-      response = `Workflow source: ${repository.workflowSource._tag}.\nCapabilities: ${repository.policy.capabilities.join(', ')}.\nCode changes and repair workflows are disabled.`
+      response = `Workflow source: ${repository.workflowSource._tag}.\nCapabilities: ${repository.policy.capabilities.join(', ')}.\n${repairEnabled ? 'Scoped repair is enabled.' : 'Code changes and repair workflows are disabled.'}`
     }
     else if (command._tag === 'Pause' || command._tag === 'Resume') {
       runner.pause(repository.fullName, targetKey(event), command._tag === 'Pause')
@@ -267,7 +314,21 @@ export async function createOctorun(options: OctorunServiceOptions) {
       response = `Cancelled ${cancelled} active workflow run${cancelled === 1 ? '' : 's'}.`
     }
     else if (command._tag === 'Repair') {
-      return err({ _tag: 'Authorization', message: 'The operator must enable a repair workflow.' })
+      if (!repairEnabled)
+        return err({ _tag: 'Authorization', message: 'The operator must enable a repair workflow.' })
+      if (event.target._tag !== 'PullRequest')
+        return err({ _tag: 'Configuration', message: 'Repair requires a pull request.' })
+      const data = event.data !== null && typeof event.data === 'object' && !Array.isArray(event.data) ? event.data : {}
+      const started = startWorkflow(
+        { ...event, name: 'octorun.command', action: 'command', data: { ...data, findingId: command.finding, findingSummary: `Requested repair for finding ${command.finding}`, branch: typeof data.branch === 'string' ? data.branch : `pr-${event.target.number}` } },
+        scopedRepairPreset(),
+        repository,
+        { source: 'operator:scoped-repair', sha: 'operator', digest: 'scoped-repair-v1' },
+        `repair:${event.semanticKey}`,
+      )
+      if (started._tag === 'Err')
+        return started
+      runId = started.value.id
     }
     else {
       if (event.target._tag !== 'PullRequest')
@@ -685,10 +746,15 @@ export async function createOctorun(options: OctorunServiceOptions) {
         const result = await checkRepository(repository)
         results.push({ repository: repository.fullName, ok: result._tag === 'Ok', error: result._tag === 'Err' ? result.error.message : null })
       }
-      const diagnostic = ok({ ready: results.every(result => githubObject(result)?.ok === true), repositories: results, provider: { kind: options.provider ? 'Injected' : config.provider._tag, model: config.provider.model, configured: true, authentication: 'not-checked' }, webhook: secrets.value.webhookSecret !== null })
-      return config.provider._tag === 'Claude' && !options.provider
-        ? withClaudeReadiness(diagnostic, await checkClaudeAuthentication({ command: config.provider.command, env: environment }))
-        : diagnostic
+      const diagnosticValue = { ready: results.every(result => githubObject(result)?.ok === true), repositories: results, provider: { kind: options.provider ? 'Injected' : config.provider._tag, model: config.provider.model ?? null, configured: true, authentication: 'not-checked' }, webhook: secrets.value.webhookSecret !== null }
+      const diagnostic = ok(diagnosticValue)
+      if (config.provider._tag === 'Claude' && !options.provider)
+        return withClaudeReadiness(diagnostic, await checkClaudeAuthentication({ command: config.provider.command, env: environment }))
+      if (config.provider._tag === 'Acp' && !options.provider) {
+        const acp = await checkAcpReadiness({ command: config.provider.command, args: config.provider.args, env: environment })
+        return ok({ ...diagnosticValue, ready: diagnosticValue.ready && acp.ready, provider: { ...diagnosticValue.provider, authentication: acp.ready ? 'ready' : 'unavailable', agentName: acp.agentName, agentVersion: acp.agentVersion, message: acp.message } })
+      }
+      return diagnostic
     }
     return err({ _tag: 'Configuration', message: 'The local control command is unknown.' })
   }

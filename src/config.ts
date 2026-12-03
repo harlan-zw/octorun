@@ -8,24 +8,37 @@ import { createGitHubAppAuth, createGitHubClient } from './github.ts'
 import { err, ok } from './types.ts'
 import { parseWorkflow } from './workflow.ts'
 
-export type PresetName = 'adversarial-review' | 'change-summary'
+export type PresetName = 'adversarial-review' | 'change-summary' | 'scoped-repair' | 'conflict-resolution'
+export type ProofMode = 'off' | 'node-permission' | 'bwrap'
+
 export type WorkflowSource
   = | { _tag: 'Presets', presets: PresetName[] }
     | { _tag: 'Inline', definitions: WorkflowDefinition[] }
     | { _tag: 'Repository', path: string }
 
+export interface RepositoryExecutionConfig {
+  proofMode: ProofMode
+  allowWrite: boolean
+  maxRepairRounds: number
+  checkCommand?: string[]
+}
+
 export interface ConfiguredRepository extends RepositoryRef {
   policy: RepositoryPolicy
   workflowSource: WorkflowSource
+  checkout?: string
+  execution?: RepositoryExecutionConfig
 }
 
 export type ProviderConfiguration
   = | { _tag: 'OpenAICompatible', baseUrl: string, model: string, apiKeyEnv: string, timeoutMs: number, maxResponseBytes: number, maxInputCharacters: number }
     | { _tag: 'Claude', model: string, command: string, timeoutMs: number, maxResponseBytes: number, maxInputBytes: number }
+    | { _tag: 'Acp', command: string, args: string[], model?: string, timeoutMs: number, maxResponseBytes: number, maxInputBytes: number, allowTools: boolean }
 
 export type InitialProviderConfiguration
   = | { _tag: 'OpenAICompatible', model: string, baseUrl?: string }
     | { _tag: 'Claude', model: string }
+    | { _tag: 'Acp', command: string, args?: string[], model?: string }
 
 export type InitialRepositoryIdentity
   = | { _tag: 'Discover' }
@@ -57,7 +70,9 @@ export interface SecretValues {
 }
 
 const defaultCapabilities: Capability[] = ['repository:read', 'agent:invoke', 'github:comment', 'github:review', 'github:check']
-const allowedCapabilities = new Set(defaultCapabilities)
+const readCapabilities = new Set<Capability>(defaultCapabilities)
+const elevatedCapabilities = new Set<Capability>(['process:execute', 'repository:write', 'github:merge'])
+const allSupportedPresets = ['adversarial-review', 'change-summary', 'scoped-repair', 'conflict-resolution'] as const
 const invalid = (message: string): Result<never> => err({ _tag: 'Configuration', message })
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype
 const text = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 2048
@@ -83,7 +98,7 @@ function parseSource(value: unknown): Result<WorkflowSource> {
     return invalid('workflowSource must select Presets, Inline, or Repository.')
   if (value._tag === 'Presets') {
     const unknown = keys(value, ['_tag', 'presets'])
-    if (unknown || !Array.isArray(value.presets) || value.presets.length < 1 || value.presets.some(item => !['adversarial-review', 'change-summary'].includes(item)))
+    if (unknown || !Array.isArray(value.presets) || value.presets.length < 1 || value.presets.some(item => !(allSupportedPresets as readonly string[]).includes(item)))
       return invalid('workflowSource.presets must contain supported presets.')
     return ok({ _tag: 'Presets', presets: [...new Set(value.presets)] as PresetName[] })
   }
@@ -109,21 +124,70 @@ function parseSource(value: unknown): Result<WorkflowSource> {
   return invalid('workflowSource must select Presets, Inline, or Repository.')
 }
 
+function parseExecution(value: unknown): Result<RepositoryExecutionConfig> {
+  if (!record(value))
+    return invalid('Repository execution must be an object.')
+  const unknown = keys(value, ['proofMode', 'allowWrite', 'maxRepairRounds', 'checkCommand'])
+  if (unknown)
+    return invalid(`Unknown execution setting: ${unknown}.`)
+  const proofMode = value.proofMode ?? 'off'
+  if (typeof proofMode !== 'string' || !['off', 'node-permission', 'bwrap'].includes(proofMode))
+    return invalid('execution.proofMode must be off, node-permission, or bwrap.')
+  const allowWrite = value.allowWrite ?? false
+  if (typeof allowWrite !== 'boolean')
+    return invalid('execution.allowWrite must be a boolean.')
+  const maxRepairRounds = value.maxRepairRounds ?? 3
+  if (!integer(maxRepairRounds, 1, 3))
+    return invalid('execution.maxRepairRounds must be between 1 and 3.')
+  let checkCommand: string[] | undefined
+  if (value.checkCommand !== undefined) {
+    if (!Array.isArray(value.checkCommand) || value.checkCommand.length < 1 || value.checkCommand.length > 32
+      || value.checkCommand.some(part => !text(part) || part.includes('\0'))) {
+      return invalid('execution.checkCommand must be a non-empty array of command arguments.')
+    }
+    checkCommand = value.checkCommand as string[]
+  }
+  return ok({
+    proofMode: proofMode as ProofMode,
+    allowWrite,
+    maxRepairRounds,
+    ...(checkCommand === undefined ? {} : { checkCommand }),
+  })
+}
+
 function parseRepository(value: unknown): Result<ConfiguredRepository> {
   if (!record(value))
     return invalid('Each repositories entry must be an object.')
-  const unknown = keys(value, ['id', 'installationId', 'fullName', 'policy', 'workflowSource'])
+  const unknown = keys(value, ['id', 'installationId', 'fullName', 'policy', 'workflowSource', 'checkout', 'execution'])
   if (unknown)
     return invalid(`Unknown repository setting: ${unknown}.`)
   if (!integer(value.id, 1, Number.MAX_SAFE_INTEGER) || !integer(value.installationId, 1, Number.MAX_SAFE_INTEGER))
     return invalid('Repository id and installationId must be positive integers.')
   if (!text(value.fullName) || !/^[\w.-]+\/[\w.-]+$/.test(value.fullName) || value.fullName.split('/').some(part => part === '.' || part === '..'))
     return invalid('Repository fullName must use owner/repository.')
+  let checkout: string | undefined
+  if (value.checkout !== undefined) {
+    if (!text(value.checkout) || value.checkout.includes('\0') || !isAbsolute(value.checkout))
+      return invalid('Repository checkout must be an absolute path.')
+    checkout = resolve(value.checkout)
+  }
+  let execution: RepositoryExecutionConfig | undefined
+  if (value.execution !== undefined) {
+    const parsedExec = parseExecution(value.execution)
+    if (parsedExec._tag === 'Err')
+      return parsedExec
+    execution = parsedExec.value
+  }
   const policy = value.policy ?? { enabled: true, capabilities: defaultCapabilities, maxConcurrency: 1 }
   if (!record(policy) || keys(policy, ['enabled', 'capabilities', 'maxConcurrency']) || typeof policy.enabled !== 'boolean' || !integer(policy.maxConcurrency, 1, 100))
     return invalid('Repository policy needs enabled, capabilities, and maxConcurrency.')
-  if (!Array.isArray(policy.capabilities) || policy.capabilities.some(item => typeof item !== 'string' || !allowedCapabilities.has(item as Capability)))
-    return invalid('Repository policy capabilities support read, agent, comment, review, and check operations only.')
+  if (!Array.isArray(policy.capabilities) || policy.capabilities.some(item => typeof item !== 'string' || (!readCapabilities.has(item as Capability) && !elevatedCapabilities.has(item as Capability))))
+    return invalid('Repository policy capabilities support read, agent, comment, review, check, execute, write, and merge operations only.')
+  const uniqueCapabilities = [...new Set(policy.capabilities)] as Capability[]
+  if (uniqueCapabilities.includes('repository:write') && (!checkout || execution?.allowWrite !== true))
+    return invalid('Repository policy capabilities require a checkout and execution.allowWrite: true to enable repository:write.')
+  if (uniqueCapabilities.includes('process:execute') && !checkout)
+    return invalid('Repository policy capabilities require a checkout to enable process:execute.')
   const source = parseSource(value.workflowSource)
   if (source._tag === 'Err')
     return source
@@ -131,25 +195,53 @@ function parseRepository(value: unknown): Result<ConfiguredRepository> {
     id: value.id,
     installationId: value.installationId,
     fullName: value.fullName,
-    policy: { enabled: policy.enabled, capabilities: [...new Set(policy.capabilities)] as Capability[], maxConcurrency: policy.maxConcurrency },
+    policy: { enabled: policy.enabled, capabilities: uniqueCapabilities, maxConcurrency: policy.maxConcurrency },
     workflowSource: source.value,
+    ...(checkout === undefined ? {} : { checkout }),
+    ...(execution === undefined ? {} : { execution }),
   })
 }
 
 function parseProvider(provider: unknown): Result<ProviderConfiguration> {
-  if (!record(provider) || typeof provider._tag !== 'string' || !['OpenAICompatible', 'Claude'].includes(provider._tag))
-    return invalid('provider._tag must select OpenAICompatible or Claude.')
+  if (!record(provider) || typeof provider._tag !== 'string' || !['OpenAICompatible', 'Claude', 'Acp'].includes(provider._tag))
+    return invalid('provider._tag must select OpenAICompatible, Claude, or Acp.')
   const shared = ['_tag', 'model', 'timeoutMs', 'maxResponseBytes']
-  const unknown = keys(provider, [...shared, ...(provider._tag === 'Claude' ? ['command', 'maxInputBytes'] : ['baseUrl', 'apiKeyEnv', 'maxInputCharacters'])])
+  const extra = provider._tag === 'Claude'
+    ? ['command', 'maxInputBytes']
+    : provider._tag === 'Acp'
+      ? ['command', 'args', 'maxInputBytes', 'allowTools']
+      : ['baseUrl', 'apiKeyEnv', 'maxInputCharacters']
+  const unknown = keys(provider, [...shared, ...extra])
   if (unknown)
     return invalid(`Unknown provider setting: ${unknown}. Use settings for the selected provider.`)
-  const model = provider.model ?? (provider._tag === 'Claude' ? 'claude-opus-5-5' : undefined)
-  const timeoutMs = provider.timeoutMs ?? (provider._tag === 'Claude' ? 180000 : 120000)
+  const timeoutMs = provider.timeoutMs ?? (provider._tag === 'OpenAICompatible' ? 120000 : 180000)
   const maxResponseBytes = provider.maxResponseBytes ?? 2097152
-  if (!text(model) || !model.trim() || model.length > 200)
-    return invalid('provider.model must name a model with at most 200 characters.')
   if (!integer(timeoutMs, 100, 900000) || !integer(maxResponseBytes, 1024, 4194304))
     return invalid('Provider limits exceed the supported timeout or response bounds.')
+  if (provider._tag === 'Acp') {
+    const command = provider.command
+    if (!text(command) || command.includes('\0') || (/[/\\]/.test(command) && !isAbsolute(command)))
+      return invalid('Acp needs a valid executable command.')
+    const args = provider.args ?? []
+    if (!Array.isArray(args) || args.length > 32 || args.some(item => !text(item) || item.includes('\0')))
+      return invalid('Acp args must be an array of up to 32 command arguments.')
+    const maxInputBytes = provider.maxInputBytes ?? 262144
+    if (!integer(maxInputBytes, 1024, 1048576))
+      return invalid('Acp input limits must be between 1024 and 1048576 bytes.')
+    const allowTools = provider.allowTools ?? false
+    if (typeof allowTools !== 'boolean')
+      return invalid('Acp allowTools must be a boolean.')
+    let model: string | undefined
+    if (provider.model !== undefined) {
+      if (!text(provider.model) || !provider.model.trim() || provider.model.length > 200)
+        return invalid('provider.model must name a model with at most 200 characters.')
+      model = provider.model.trim()
+    }
+    return ok({ _tag: 'Acp', command, args: args as string[], ...(model === undefined ? {} : { model }), timeoutMs, maxResponseBytes, maxInputBytes, allowTools })
+  }
+  const model = provider.model ?? (provider._tag === 'Claude' ? 'claude-opus-5-5' : undefined)
+  if (!text(model) || !model.trim() || model.length > 200)
+    return invalid('provider.model must name a model with at most 200 characters.')
   if (provider._tag === 'Claude') {
     const command = provider.command ?? 'claude'
     const maxInputBytes = provider.maxInputBytes ?? 262144
@@ -278,7 +370,7 @@ export function resolveSecrets(config: OperatorConfig, env: NodeJS.ProcessEnv = 
   const webhookSecret = env[config.github.webhookSecretEnv]?.trim() || null
   if (webhookSecret !== null && webhookSecret.length < 16)
     return invalid(`Set ${config.github.webhookSecretEnv} to at least 16 characters.`)
-  return ok({ privateKey: env[config.github.privateKeyEnv]!, apiKey: options.requireProvider === false || config.provider._tag === 'Claude' ? null : env[config.provider.apiKeyEnv]!, webhookSecret })
+  return ok({ privateKey: env[config.github.privateKeyEnv]!, apiKey: options.requireProvider === false || config.provider._tag !== 'OpenAICompatible' ? null : env[config.provider.apiKeyEnv]!, webhookSecret })
 }
 
 export async function initConfig(options: { path: string, repository: string, identity: InitialRepositoryIdentity, appId: string, provider: InitialProviderConfiguration }, dependencies: { env?: NodeJS.ProcessEnv, fetch?: typeof globalThis.fetch } = {}): Promise<Result<{ path: string }>> {
@@ -292,7 +384,9 @@ export async function initConfig(options: { path: string, repository: string, id
   const raw = {
     version: 1,
     github: { appId: options.appId, privateKeyEnv: 'OCTORUN_GITHUB_PRIVATE_KEY', webhookSecretEnv: 'OCTORUN_WEBHOOK_SECRET' },
-    provider: options.provider._tag === 'Claude' ? options.provider : { _tag: 'OpenAICompatible', baseUrl: options.provider.baseUrl ?? 'https://api.openai.com/v1', model: options.provider.model, apiKeyEnv: 'OCTORUN_API_KEY' },
+    provider: options.provider._tag === 'Claude' || options.provider._tag === 'Acp'
+      ? options.provider
+      : { _tag: 'OpenAICompatible', baseUrl: options.provider.baseUrl ?? 'https://api.openai.com/v1', model: options.provider.model, apiKeyEnv: 'OCTORUN_API_KEY' },
     repositories: [{ id: options.identity._tag === 'Explicit' ? options.identity.repositoryId : 1, fullName: options.repository, installationId: options.identity._tag === 'Explicit' ? options.identity.installationId : 1 }],
   }
   const parsed = parseConfig(raw, { configDir: dirname(resolve(options.path)) })

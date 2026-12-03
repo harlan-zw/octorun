@@ -1,4 +1,4 @@
-import type { InitialProviderConfiguration, InitialRepositoryIdentity } from './config.ts'
+import type { InitialProviderConfiguration, InitialRepositoryIdentity, ProofMode } from './config.ts'
 import type { Result } from './types.ts'
 import { err, ok } from './types.ts'
 
@@ -7,6 +7,7 @@ export type CliCommand = CommonOptions & (
   | { _tag: 'Help' | 'Version' | 'Validate' | 'Configuration' | 'Status' | 'Serve' | 'Drain' }
   | { _tag: 'Doctor', online: boolean }
   | { _tag: 'Init', output?: string, repository: string, identity: InitialRepositoryIdentity, appId: string, provider: InitialProviderConfiguration }
+  | { _tag: 'InitManifest', appName?: string, org?: string, webhookUrl?: string, enableWrite: boolean, output?: string }
   | { _tag: 'Poll', backfill: boolean }
   | { _tag: 'Run' | 'Plan', repository: string, number: number, workflow?: string, requestId?: string }
   | { _tag: 'Inspect', runId?: string }
@@ -16,11 +17,14 @@ export type CliCommand = CommonOptions & (
   | { _tag: 'Backup', destination: string }
   | { _tag: 'Restore', source: string }
   | { _tag: 'Prune', before: string }
+  | { _tag: 'Action', dryRun: boolean, failOnActionable: boolean, proofMode: ProofMode }
+  | { _tag: 'Bench', suite: string, provider: 'http' | 'claude' | 'acp', model?: string, command?: string, baseUrl?: string, markdown: boolean }
+  | { _tag: 'Models', query?: string }
 )
 
 const failure = (message: string): Result<never> => err({ _tag: 'Configuration', message })
-const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'model', 'base-url', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before'])
-const booleanOptions = new Set(['json', 'help', 'version', 'online'])
+const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'model', 'base-url', 'command', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before', 'suite', 'query', 'app-name', 'org', 'webhook-url', 'proof-mode'])
+const booleanOptions = new Set(['json', 'help', 'version', 'online', 'manifest', 'enable-write', 'dry-run', 'fail-on-actionable', 'markdown'])
 const number = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null
 
 export function parseCliArguments(args: string[]): Result<CliCommand> {
@@ -62,7 +66,7 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     positionals.shift()
   }
   const allowed: Record<string, string[]> = {
-    init: ['output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'model', 'base-url'],
+    init: ['output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'model', 'base-url', 'command', 'manifest', 'app-name', 'org', 'webhook-url', 'enable-write'],
     validate: [],
     config: [],
     doctor: ['online'],
@@ -80,6 +84,9 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     restore: [],
     drain: [],
     prune: ['before'],
+    action: ['dry-run', 'fail-on-actionable', 'proof-mode'],
+    bench: ['suite', 'provider', 'model', 'command', 'base-url', 'markdown'],
+    models: ['query'],
   }
   if (!command || !allowed[command])
     return failure('Unknown command. Run octorun help for supported commands.')
@@ -87,27 +94,69 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
   if (unexpected)
     return failure(`Option --${unexpected} does not apply to ${command}.`)
   const positional = positionals.shift()
-  if (positionals.length > 0 || (positional && !['inspect', 'logs', 'cancel', 'backup', 'restore'].includes(command)))
+  if (positionals.length > 0 || (positional && !['inspect', 'logs', 'cancel', 'backup', 'restore', 'models'].includes(command)))
     return failure(`Unexpected argument for ${command}. Run octorun help for its syntax.`)
   if (command === 'init') {
+    if (flags.has('manifest')) {
+      return ok({
+        ...common,
+        _tag: 'InitManifest',
+        enableWrite: flags.has('enable-write'),
+        ...(values['app-name'] ? { appName: values['app-name'] } : {}),
+        ...(values.org ? { org: values.org } : {}),
+        ...(values['webhook-url'] ? { webhookUrl: values['webhook-url'] } : {}),
+        ...(values.output ? { output: values.output } : {}),
+      })
+    }
     const repositoryId = number(values['repository-id'])
     const installationId = number(values['installation-id'])
     if (!values.repository || !values['app-id'])
-      return failure('init needs --repository owner/repository and --app-id.')
+      return failure('init needs --repository owner/repository and --app-id (or pass --manifest for 1-click GitHub App setup).')
     if ((values['repository-id'] !== undefined || values['installation-id'] !== undefined) && (!repositoryId || !installationId))
       return failure('For offline setup, provide valid --repository-id and --installation-id values together.')
     const identity: InitialRepositoryIdentity = repositoryId && installationId ? { _tag: 'Explicit', repositoryId, installationId } : { _tag: 'Discover' }
     const selected = values.provider ?? 'http'
-    if (!['http', 'claude'].includes(selected))
-      return failure('Use --provider http or --provider claude.')
+    if (!['http', 'claude', 'acp'].includes(selected))
+      return failure('Use --provider http, --provider claude, or --provider acp.')
     if (selected === 'claude' && values['base-url'])
       return failure('Claude does not use --base-url. Remove that option.')
     if (selected === 'http' && !values.model)
       return failure('The HTTP provider needs --model.')
+    if (selected === 'acp' && !values.command)
+      return failure('The ACP provider needs --command (for example claude-agent-acp or codex-acp).')
     const provider: InitialProviderConfiguration = selected === 'claude'
       ? { _tag: 'Claude', model: values.model ?? 'claude-opus-5-5' }
-      : { _tag: 'OpenAICompatible', model: values.model!, ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}) }
+      : selected === 'acp'
+        ? { _tag: 'Acp', command: values.command!, ...(values.model ? { model: values.model } : {}) }
+        : { _tag: 'OpenAICompatible', model: values.model!, ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}) }
     return ok({ ...common, _tag: 'Init', repository: values.repository, identity, appId: values['app-id'], provider, ...(values.output ? { output: values.output } : {}) })
+  }
+  if (command === 'action') {
+    const mode = values['proof-mode'] ?? 'off'
+    if (!['off', 'node-permission', 'bwrap'].includes(mode))
+      return failure('action --proof-mode must be off, node-permission, or bwrap.')
+    return ok({ ...common, _tag: 'Action', dryRun: flags.has('dry-run'), failOnActionable: flags.has('fail-on-actionable'), proofMode: mode as ProofMode })
+  }
+  if (command === 'bench') {
+    if (!values.suite)
+      return failure('bench needs --suite DIRECTORY containing benchmark case JSON files.')
+    const selected = values.provider ?? 'http'
+    if (!['http', 'claude', 'acp'].includes(selected))
+      return failure('bench --provider must be http, claude, or acp.')
+    return ok({
+      ...common,
+      _tag: 'Bench',
+      suite: values.suite,
+      provider: selected as 'http' | 'claude' | 'acp',
+      markdown: flags.has('markdown'),
+      ...(values.model ? { model: values.model } : {}),
+      ...(values.command ? { command: values.command } : {}),
+      ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
+    })
+  }
+  if (command === 'models') {
+    const query = values.query ?? positional
+    return ok({ ...common, _tag: 'Models', ...(query ? { query } : {}) })
   }
   if (command === 'doctor')
     return ok({ ...common, _tag: 'Doctor', online: flags.has('online') })
