@@ -253,14 +253,19 @@ export async function prepareGitWorktree(options: {
   })
 }
 
-/** Checks that a read-only review worktree still has zero uncommitted modifications. */
-export async function verifyWorkspaceClean(workspacePath: string): Promise<Result<void>> {
-  const status = await execute('git', ['-C', workspacePath, 'status', '--porcelain=v1'], { timeout: 15_000 })
+/** Captures git porcelain status for a review workspace so post-review cleanliness checks only flag new changes. */
+export async function captureWorkspaceStatus(workspacePath: string): Promise<Result<string>> {
+  return execute('git', ['-C', workspacePath, 'status', '--porcelain=v1'], { timeout: 15_000 })
     .then(result => ok(result.stdout.trim()))
     .catch(() => err({ _tag: 'Transient', message: 'Unable to verify git worktree cleanliness.' }))
+}
+
+/** Checks that a read-only review worktree still matches its pre-review git status (clean by default). */
+export async function verifyWorkspaceClean(workspacePath: string, baseline = ''): Promise<Result<void>> {
+  const status = await captureWorkspaceStatus(workspacePath)
   if (status._tag === 'Err')
     return status
-  return status.value.length === 0
+  return status.value === baseline
     ? ok(undefined)
     : err({ _tag: 'Authorization', message: 'A read-only review modified files inside the workspace.' })
 }

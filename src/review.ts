@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { combineMergeRisk, DEFAULT_MERGE_RISK_POLICY, matchesGlob, mergeRiskFloor } from './merge-risk.ts'
 import { createReviewProofRunner } from './review-proof.ts'
 import { err, isJsonValue, ok } from './types.ts'
-import { createWorkspaceReviewTools, verifyWorkspaceClean } from './workspace.ts'
+import { captureWorkspaceStatus, createWorkspaceReviewTools, verifyWorkspaceClean } from './workspace.ts'
 
 export interface ReviewFile {
   path: string
@@ -828,6 +828,13 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     if (lease._tag === 'Err')
       return { _tag: 'Failed', error: lease.error }
 
+    const baselineStatus = lease.value ? await captureWorkspaceStatus(lease.value.path) : ok('')
+    if (baselineStatus._tag === 'Err') {
+      if (lease.value)
+        await lease.value.cleanup()
+      return { _tag: 'Failed', error: baselineStatus.error }
+    }
+
     const proofRunner = lease.value && lease.value.proofMode !== 'off'
       ? createReviewProofRunner({ workspace: lease.value.path, mode: lease.value.proofMode })
       : null
@@ -910,7 +917,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
           return { _tag: 'Failed', error: failure, usage }
       }
       if (lease.value) {
-        const clean = await verifyWorkspaceClean(lease.value.path)
+        const clean = await verifyWorkspaceClean(lease.value.path, baselineStatus.value)
         if (clean._tag === 'Err')
           return { _tag: 'Failed', error: clean.error, usage }
       }
