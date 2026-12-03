@@ -799,10 +799,8 @@ function repoGuidanceSuffix(context: LoadedRepoContext | null): string {
 }
 
 function renderFindingComment(finding: ReviewFinding): string {
-  const impactLabel = finding.impact !== undefined ? `, impact ${finding.impact}/100` : ''
-  const evidenceLabel = finding.evidenceKind === 'proof' ? 'Verified proof' : 'Evidence'
   const suggestionBlock = finding.suggestion ? `\n\n\`\`\`suggestion\n${finding.suggestion}\n\`\`\`` : ''
-  return `**${finding.title}** (${finding.severity}, ${finding.confidence}% confidence${impactLabel})\n\n${finding.body}\n\n${evidenceLabel}: ${finding.evidence.replace(/`/g, '\\`')}${suggestionBlock}`
+  return `**${finding.title}** (${finding.severity}, ${finding.confidence}% confidence)\n\n${finding.body}\n\nEvidence: ${finding.evidence.replace(/`/g, '\\`')}${suggestionBlock}`
 }
 
 export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskType[] {
@@ -1022,18 +1020,14 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     const outcome = count ? `${count} finding${count === 1 ? '' : 's'} to address.` : report.outcome === 'clean' ? 'No findings to address.' : 'Review incomplete.'
     const previous = report.repeated ? `\nOctorun already reported ${report.repeated} of these.` : ''
     const scope = report.coverage === 'incomplete' ? '\nSome changes were unavailable or the review hit a limit.' : ''
-    const premiseLine = report.premise?.verdict === 'wrong' ? `\nPremise: wrong (${report.premise.reason})` : ''
-    const mergeRiskLine = report.mergeRisk
-      ? `\nMerge risk: ${report.mergeRisk._tag}${report.mergeRisk._tag === 'Contained' ? '' : ` (${report.mergeRisk.reason})`}.`
-      : ''
-    const proofLine = report.proof ? `\nProof (${report.proof.sandboxMode}): ${report.proof.status}.` : ''
+    const approach = report.premise?.verdict === 'wrong' ? `\n${report.premise.reason}` : ''
     const selection = report.scope._tag === 'Incremental' ? `Changes since commit \`${report.scope.sinceHeadSha.slice(0, 12)}\` touch ${report.scope.changedPaths.length} file${report.scope.changedPaths.length === 1 ? '' : 's'}.` : 'Compared with the base branch.'
     const summary = await context.publish('overview', {
       _tag: 'Comment',
       repository: context.event.repository.fullName,
       number: context.event.target.number,
       namespace: 'review',
-      body: `### ${context.run.definition.name}\n\n${outcome}${previous}${scope}${premiseLine}${mergeRiskLine}${proofLine}\n\nCommit \`${report.headSha.slice(0, 12)}\`. ${selection}\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
+      body: `### ${context.run.definition.name}\n\n${outcome}${previous}${scope}${approach}\n\nCommit \`${report.headSha.slice(0, 12)}\`. ${selection}\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
     })
     if (summary._tag === 'Err')
       return { _tag: 'Failed', error: summary.error }

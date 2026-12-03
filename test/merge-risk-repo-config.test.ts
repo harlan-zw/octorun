@@ -141,8 +141,14 @@ repair:
         expect(report.value.mergeRisk).toEqual({ _tag: 'Reviewable', reason: 'Changes parser fallback path.' })
         expect(report.value.premise).toEqual({ verdict: 'sound', reason: 'Fix keeps intended API.' })
       }
+      const overviewPub = publishedEffects.find((e): e is { _tag: 'Comment', body: string } => (e as { _tag?: string })._tag === 'Comment')
+      expect(overviewPub?.body).toBe(
+        `### Adversarial review\n\n1 finding to address.\n\nCommit \`${headSha.slice(0, 12)}\`. Compared with the base branch.\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
+      )
       const reviewPub = publishedEffects.find((e): e is { _tag: 'Review', comments: Array<{ body: string }> } => (e as { _tag?: string })._tag === 'Review')
-      expect(reviewPub?.comments[0]?.body).toContain('```suggestion\nreturn input?.trim() ?? ""\n```')
+      expect(reviewPub?.comments[0]?.body).toBe(
+        '**Guard null input** (high, 92% confidence)\n\nPassing null throws TypeError.\n\nEvidence: return input.trim()\n\n```suggestion\nreturn input?.trim() ?? ""\n```',
+      )
     }
     finally {
       store.close()

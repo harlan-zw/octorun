@@ -267,7 +267,7 @@ export function createRepairTaskTypes(dependencies: RepairDependencies): TaskTyp
           repository: context.event.repository.fullName,
           number: context.event.target.number,
           namespace: `repair:${input.findingId}`,
-          body: `Scoped repair round ${input.round} pushed commit \`${pushed.value.pushedSha.slice(0, 12)}\` for finding \`${input.findingId}\`.\nA fresh Review will verify the updated head.`,
+          body: `Pushed commit \`${pushed.value.pushedSha.slice(0, 12)}\` to address \`${input.findingId}\` (attempt ${input.round}).\nA new review will check the updated commit.`,
         })
         return { _tag: 'Succeeded', output: json({ commitSha: pushed.value.pushedSha, round: input.round, files: applied.value }), usage }
       }
