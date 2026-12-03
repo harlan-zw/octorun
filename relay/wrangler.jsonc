@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "octorun-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BRIDGE_RELAY",
+        "class_name": "BridgeRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "BridgeRelay"
+      ]
+    }
+  ],
+  // Required secrets (set with `wrangler secret put <NAME>`):
+  //   OCTORUN_CLIENT_TOKEN: Bearer token for POST /v1/chat/completions requests.
+  //   OCTORUN_BRIDGE_SECRET: Shared secret for GET /worker/connect Hello handshakes.
+  //
+  // Optional fallback secrets (used when no bridge connects within WAIT_FOR_WORKER_MS):
+  //   FALLBACK_BASE_URL: OpenAI-compatible API base URL (for example https://api.openai.com/v1).
+  //   FALLBACK_API_KEY: Bearer API key for the fallback provider.
+  //   FALLBACK_MODEL: Optional model override applied to forwarded fallback requests.
+  "vars": {
+    "WAIT_FOR_WORKER_MS": "15000",
+    "JOB_TIMEOUT_MS": "300000"
+  }
+}
