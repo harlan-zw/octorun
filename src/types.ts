@@ -247,10 +247,36 @@ export interface AgentMessage {
   content: string
 }
 
+export interface AgentToolDefinition {
+  name: string
+  description: string
+  parameters: JsonObject
+}
+
+export interface AgentToolCall {
+  id: string
+  name: string
+  arguments: JsonValue
+}
+
+export interface AgentToolResult {
+  callId: string
+  content: string
+  isError?: boolean
+}
+
 export interface AgentRequest {
   messages: AgentMessage[]
   maxOutputTokens: number
   signal: AbortSignal
+  /** Optional read-only or task-scoped workspace path for local tool or ACP execution. */
+  workspace?: string
+  /** Optional controller-owned tools exposed to tool-capable providers. */
+  tools?: AgentToolDefinition[]
+  /** Handler invoked by tool-capable providers for each tool call. */
+  onToolCall?: (call: AgentToolCall) => Promise<AgentToolResult>
+  /** Maximum tool-call rounds before aborting the loop. Defaults to 8. */
+  maxToolSteps?: number
 }
 
 export interface AgentResponse {

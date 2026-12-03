@@ -1,9 +1,14 @@
-import type { AgentProvider, AgentRequest, AgentResponse, Result, TaskFailure, Usage } from './types.ts'
+import type { AgentProvider, AgentRequest, AgentResponse, AgentToolCall, JsonValue, Result, TaskFailure, Usage } from './types.ts'
+import { isJsonValue } from './types.ts'
 
+export { checkAcpReadiness, createAcpProvider, sanitizeAcpEnvironment } from './acp-provider.ts'
+export type { AcpProviderOptions, AcpReadinessOptions, AcpReadinessResult } from './acp-provider.ts'
 export { createClaudeProvider } from './claude-provider.ts'
 export type { ClaudeAgentProvider, ClaudeProviderOptions } from './claude-provider.ts'
 export { checkClaudeAuthentication, withClaudeReadiness } from './claude-readiness.ts'
 export type { ClaudeAuthenticationOptions } from './claude-readiness.ts'
+export { estimateUsageCost, findModelSpec, loadModelCatalog, MODELS_DEV_API_URL, parseModelsDevPayload } from './model-catalog.ts'
+export type { LoadModelCatalogOptions, ModelCatalog, ModelCostPerMillion, ModelLimits, ModelSpec } from './model-catalog.ts'
 
 export interface OpenAICompatibleConfiguration {
   baseUrl: string
@@ -38,7 +43,11 @@ function configurationError(message: string): Result<never, ProviderFailure> {
   return fail({ _tag: 'Configuration', code: 'configuration', message, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } })
 }
 
-function parseResponse(value: unknown, maxOutputTokens: number): Result<AgentResponse, ProviderFailure> {
+type ParsedChoice
+  = | { _tag: 'Final', response: AgentResponse }
+    | { _tag: 'ToolCalls', calls: AgentToolCall[], assistantMessage: Record<string, unknown>, usage: Usage }
+
+function parseResponse(value: unknown, maxOutputTokens: number, allowTools = false): Result<ParsedChoice, ProviderFailure> {
   const usage = record(value) && record(value.usage) && positiveInteger(value.usage.prompt_tokens, 0, 100_000_000)
     && positiveInteger(value.usage.completion_tokens, 0, 100_000_000)
     ? { inputTokens: value.usage.prompt_tokens, outputTokens: value.usage.completion_tokens, costUsd: null }
@@ -47,18 +56,43 @@ function parseResponse(value: unknown, maxOutputTokens: number): Result<AgentRes
   if (!record(value) || !Array.isArray(value.choices) || value.choices.length !== 1)
     return invalid()
   const choice: unknown = value.choices[0]
-  if (!record(choice) || choice.finish_reason !== 'stop' || !record(choice.message))
+  if (!record(choice) || !record(choice.message))
     return invalid()
   const message = choice.message
   const hasTools = Array.isArray(message.tool_calls) ? message.tool_calls.length > 0 : message.tool_calls !== undefined && message.tool_calls !== null
-  if (typeof message.content !== 'string' || hasTools || (message.function_call !== undefined && message.function_call !== null) || message.refusal)
+  if (message.function_call !== undefined && message.function_call !== null)
     return invalid()
-  if (!usage || usage.outputTokens > maxOutputTokens) {
+  if (message.refusal || !usage || usage.outputTokens > maxOutputTokens)
     return invalid()
+  if (allowTools && choice.finish_reason === 'tool_calls' && Array.isArray(message.tool_calls) && message.tool_calls.length > 0 && message.tool_calls.length <= 16) {
+    const calls: AgentToolCall[] = []
+    for (const rawCall of message.tool_calls) {
+      if (!record(rawCall) || typeof rawCall.id !== 'string' || !rawCall.id || !record(rawCall.function)
+        || typeof rawCall.function.name !== 'string' || typeof rawCall.function.arguments !== 'string') {
+        return invalid()
+      }
+      const parsedArgs: unknown = (() => {
+        try {
+          return JSON.parse(rawCall.function.arguments)
+        }
+        catch {
+          return undefined
+        }
+      })()
+      if (parsedArgs === undefined || !isJsonValue(parsedArgs))
+        return invalid()
+      calls.push({ id: rawCall.id, name: rawCall.function.name, arguments: parsedArgs as JsonValue })
+    }
+    return success({ _tag: 'ToolCalls', calls, assistantMessage: message, usage })
   }
+  if (choice.finish_reason !== 'stop' || typeof message.content !== 'string' || hasTools)
+    return invalid()
   return success({
-    text: message.content,
-    usage,
+    _tag: 'Final',
+    response: {
+      text: message.content,
+      usage,
+    },
   })
 }
 
@@ -154,31 +188,84 @@ export function createOpenAICompatibleProvider(configuration: OpenAICompatibleCo
         controller.abort(new Error('Agent provider timeout'))
       }, timeoutMs)
       timer.unref()
+      const toolsEnabled = Array.isArray(request.tools) && request.tools.length > 0 && typeof request.onToolCall === 'function'
+      const allowedToolNames = new Set((request.tools ?? []).map(tool => tool.name))
+      const maxToolSteps = positiveInteger(request.maxToolSteps, 1, 24) ? request.maxToolSteps : 8
+      const serializedTools = toolsEnabled
+        ? request.tools!.map(tool => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.parameters } }))
+        : undefined
+      const conversation: unknown[] = request.messages.map(message => ({ role: message.role, content: message.content }))
+      let totalInput = 0
+      let totalOutput = 0
+      let remainingOutput = request.maxOutputTokens
+
       const result = await (async (): Promise<Result<AgentResponse, ProviderFailure>> => {
-        const response = await transport(url, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'authorization': `Bearer ${configuration.apiKey}` },
-          body: JSON.stringify({ model: configuration.model, messages: request.messages, max_completion_tokens: request.maxOutputTokens, stream: false, store: false }),
-          redirect: 'error',
-          credentials: 'omit',
-          signal: controller.signal,
-        })
-        if (!response.ok) {
-          await response.body?.cancel()
-          return fail(statusFailure(response, now()))
+        for (let step = 0; step <= (toolsEnabled ? maxToolSteps : 0); step++) {
+          if (request.signal.aborted)
+            return fail({ _tag: 'Permanent', code: 'cancelled', message: 'The agent turn was cancelled.', usage: { inputTokens: totalInput, outputTokens: totalOutput, costUsd: null } })
+          const payload: Record<string, unknown> = {
+            model: configuration.model,
+            messages: conversation,
+            max_completion_tokens: remainingOutput,
+            stream: false,
+            store: false,
+          }
+          if (serializedTools && step < maxToolSteps)
+            payload.tools = serializedTools
+          const response = await transport(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'authorization': `Bearer ${configuration.apiKey}` },
+            body: JSON.stringify(payload),
+            redirect: 'error',
+            credentials: 'omit',
+            signal: controller.signal,
+          })
+          if (!response.ok) {
+            await response.body?.cancel()
+            const failure = statusFailure(response, now())
+            return fail(totalInput > 0 || totalOutput > 0 ? { ...failure, usage: { inputTokens: totalInput, outputTokens: totalOutput, costUsd: null } } : failure)
+          }
+          const body = await readBody(response, maxResponseBytes)
+          if (body._tag === 'Err')
+            return body
+          const parsed: unknown = (() => {
+            try {
+              return JSON.parse(body.value)
+            }
+            catch {
+              return null
+            }
+          })()
+          const choice = parseResponse(parsed, remainingOutput, toolsEnabled && step < maxToolSteps)
+          if (choice._tag === 'Err') {
+            const stepUsage = choice.error.usage
+            const combined = stepUsage
+              ? { inputTokens: totalInput + stepUsage.inputTokens, outputTokens: totalOutput + stepUsage.outputTokens, costUsd: null }
+              : totalInput > 0 || totalOutput > 0 ? { inputTokens: totalInput, outputTokens: totalOutput, costUsd: null } : undefined
+            return fail({ ...choice.error, ...(combined ? { usage: combined } : {}) })
+          }
+          if (choice.value._tag === 'Final') {
+            totalInput += choice.value.response.usage.inputTokens
+            totalOutput += choice.value.response.usage.outputTokens
+            return success({
+              text: choice.value.response.text,
+              usage: { inputTokens: totalInput, outputTokens: totalOutput, costUsd: null },
+            })
+          }
+          totalInput += choice.value.usage.inputTokens
+          totalOutput += choice.value.usage.outputTokens
+          remainingOutput = Math.max(1, request.maxOutputTokens - totalOutput)
+          if (choice.value.calls.some(call => !allowedToolNames.has(call.name)))
+            return fail({ _tag: 'Permanent', code: 'invalid-response', message: 'The agent provider requested an unregistered tool.', usage: { inputTokens: totalInput, outputTokens: totalOutput, costUsd: null } })
+          conversation.push({ role: 'assistant', content: typeof choice.value.assistantMessage.content === 'string' ? choice.value.assistantMessage.content : null, tool_calls: choice.value.assistantMessage.tool_calls })
+          for (const call of choice.value.calls) {
+            const toolResult = await request.onToolCall!(call)
+            conversation.push({ role: 'tool', tool_call_id: toolResult.callId, content: toolResult.content.slice(0, 65_536) })
+          }
+          if (JSON.stringify(conversation).length > maxInputCharacters)
+            return fail({ _tag: 'Permanent', code: 'invalid-response', message: 'The tool conversation exceeded the configured input limit.', usage: { inputTokens: totalInput, outputTokens: totalOutput, costUsd: null } })
         }
-        const body = await readBody(response, maxResponseBytes)
-        if (body._tag === 'Err')
-          return body
-        const parsed: unknown = (() => {
-          try {
-            return JSON.parse(body.value)
-          }
-          catch {
-            return null
-          }
-        })()
-        return parseResponse(parsed, request.maxOutputTokens)
+        return fail({ _tag: 'Permanent', code: 'invalid-response', message: 'The agent provider exceeded its tool step limit without a final response.', usage: { inputTokens: totalInput, outputTokens: totalOutput, costUsd: null } })
       })().catch((): Result<AgentResponse, ProviderFailure> => {
         if (request.signal.aborted)
           return fail({ _tag: 'Permanent', code: 'cancelled', message: 'The agent turn was cancelled.' })
