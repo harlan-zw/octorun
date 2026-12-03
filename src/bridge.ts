@@ -15,7 +15,7 @@ export type BridgeEvent
     | { _tag: 'Reconnecting', workerId: string, delayMs: number }
     | { _tag: 'AuthRejected', workerId: string, message: string }
     | { _tag: 'JobStarted', jobId: string, model: string }
-    | { _tag: 'JobFinished', jobId: string, status: number }
+    | { _tag: 'JobFinished', jobId: string, status: number, error?: string }
     | { _tag: 'JobCancelled', jobId: string }
     | { _tag: 'ProtocolError', message: string }
 
@@ -237,7 +237,7 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
           status,
           body: formatOpenAIError(result.error.message, result.error._tag.toLowerCase()),
         })
-        emit({ _tag: 'JobFinished', jobId, status })
+        emit({ _tag: 'JobFinished', jobId, status, error: result.error.message })
       })
       .catch((error: unknown) => {
         if (task.cancelledByRelay || controller.signal.aborted)
@@ -249,7 +249,7 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
           status: 500,
           body: formatOpenAIError(message, 'provider_error'),
         })
-        emit({ _tag: 'JobFinished', jobId, status: 500 })
+        emit({ _tag: 'JobFinished', jobId, status: 500, error: message })
       })
       .finally(() => {
         if (inFlight.get(jobId) === task)

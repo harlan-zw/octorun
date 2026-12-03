@@ -97,7 +97,7 @@ runs:
             elif [ -f "$ACTION_PATH/package-lock.json" ]; then
               npm --prefix "$ACTION_PATH" ci --omit=dev --ignore-scripts
             else
-              npm --prefix "$ACTION_PATH" install --omit=dev --no-audit --no-fund --ignore-scripts
+              npm --prefix "$ACTION_PATH" install --omit=dev --no-package-lock --no-audit --no-fund --ignore-scripts
             fi
           fi
           if [ -f "$ACTION_PATH/dist/cli.mjs" ]; then

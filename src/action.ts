@@ -1,7 +1,8 @@
 import type { ProofMode } from './config.ts'
 import type { ProviderDependencies } from './providers.ts'
 import type { ReviewFile, ReviewReport } from './review.ts'
-import type { AgentProvider, JsonValue, Result, WorkflowDefinition } from './types.ts'
+import type { WorkflowRunner } from './runner.ts'
+import type { AgentProvider, JsonValue, Result, RunRecord, WorkflowDefinition } from './types.ts'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { parseRepositoryName } from './github-auth.ts'
@@ -15,8 +16,40 @@ import { createRunner } from './runner.ts'
 import { openStore } from './store.ts'
 import { err, ok } from './types.ts'
 
-export const ACTION_ARTIFACT_VERSION = 1
+const ACTION_ARTIFACT_VERSION = 1
 const MAX_ACTION_ARTIFACT_BYTES = 2 * 1024 * 1024
+const MAX_ACTION_RETRY_WAIT_MS = 90_000
+
+async function drainActionRun(runner: WorkflowRunner, runId: string, now: () => Date, maxWaitMs = MAX_ACTION_RETRY_WAIT_MS): Promise<RunRecord | null> {
+  const startedAt = Date.now()
+  await runner.drain()
+  let current = runner.inspect(runId)
+  while (current && current.state._tag === 'Waiting') {
+    const untilMs = Date.parse(current.state.until)
+    const rawWait = Number.isFinite(untilMs) ? untilMs - now().getTime() : 1000
+    const waitMs = Math.max(50, Math.min(30_000, rawWait))
+    if (Date.now() - startedAt + waitMs > maxWaitMs)
+      break
+    await new Promise(resolveDelay => setTimeout(resolveDelay, waitMs))
+    await runner.drain()
+    current = runner.inspect(runId)
+  }
+  return current
+}
+
+function formatIncompleteRunReason(label: string, run: RunRecord | null): string {
+  if (!run)
+    return `${label} ended in state unknown.`
+  if (run.state._tag === 'Failed')
+    return run.state.error.message
+  if (run.state._tag === 'Waiting')
+    return `${label} ended in state Waiting: ${run.state.reason}`
+  if (run.state._tag === 'Cancelled' || run.state._tag === 'Skipped')
+    return `${label} ended in state ${run.state._tag}: ${run.state.reason}`
+  return `${label} ended in state ${run.state._tag}.`
+}
+
+export { ACTION_ARTIFACT_VERSION }
 
 export interface GitHubActionOptions {
   repository: string
@@ -322,12 +355,9 @@ export async function publishActionArtifact(options: PublishActionArtifactOption
     })
     if (started._tag === 'Err')
       return started
-    await runner.drain()
-    const finished = runner.inspect(started.value.id)
-    if (!finished || finished.state._tag !== 'Succeeded') {
-      const reason = finished?.state._tag === 'Failed' ? finished.state.error.message : `Artifact publication ended in state ${finished?.state._tag ?? 'unknown'}.`
-      return err({ _tag: 'Permanent', message: reason })
-    }
+    const finished = await drainActionRun(runner, started.value.id, now)
+    if (!finished || finished.state._tag !== 'Succeeded')
+      return err({ _tag: 'Permanent', message: formatIncompleteRunReason('Artifact publication', finished) })
     return ok({
       repository: artifact.repository,
       pullRequestNumber: artifact.pullRequestNumber,
@@ -432,12 +462,9 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     })
     if (started._tag === 'Err')
       return started
-    await runner.drain()
-    const finished = runner.inspect(started.value.id)
-    if (!finished || finished.state._tag !== 'Succeeded') {
-      const reason = finished?.state._tag === 'Failed' ? finished.state.error.message : `Review ended in state ${finished?.state._tag ?? 'unknown'}.`
-      return err({ _tag: 'Permanent', message: reason })
-    }
+    const finished = await drainActionRun(runner, started.value.id, now)
+    if (!finished || finished.state._tag !== 'Succeeded')
+      return err({ _tag: 'Permanent', message: formatIncompleteRunReason('Review', finished) })
     const verifyOutput = finished.tasks.find(task => task.definition.uses === 'review.verify')?.output
     const parsed = parseReviewReport(verifyOutput)
     if (parsed._tag === 'Err')
