@@ -1,0 +1,79 @@
+# Octorun Cloudflare Relay
+
+Deploy a private `/v1/chat/completions` relay on Cloudflare Workers and Durable Objects.
+The Durable Object hibernates when idle, so idle connections cost zero compute duration.
+
+## Setup in 5 Steps
+
+### 1. Install Dependencies
+
+Open the `relay` directory and install packages.
+
+```bash
+cd relay
+pnpm install
+```
+
+### 2. Deploy the Cloudflare Worker
+
+Run one deploy command from the `relay` directory.
+
+```bash
+pnpm deploy
+```
+
+Note the deployed URL, such as `https://octorun-relay.<your-subdomain>.workers.dev`.
+
+### 3. Configure Required Secrets
+
+Generate two strong random secrets.
+Set them on your deployed Cloudflare Worker.
+
+```bash
+pnpm exec wrangler secret put OCTORUN_CLIENT_TOKEN
+pnpm exec wrangler secret put OCTORUN_BRIDGE_SECRET
+```
+
+- `OCTORUN_CLIENT_TOKEN`: Bearer token required by `POST /v1/chat/completions`.
+- `OCTORUN_BRIDGE_SECRET`: Shared secret required by the `GET /worker/connect` handshake.
+
+### 4. Configure Optional Fallback Secrets
+
+If you want requests to fall back when no bridge is online, set an OpenAI-compatible upstream.
+
+```bash
+pnpm exec wrangler secret put FALLBACK_BASE_URL
+pnpm exec wrangler secret put FALLBACK_API_KEY
+pnpm exec wrangler secret put FALLBACK_MODEL
+```
+
+- `FALLBACK_BASE_URL`: Base URL such as `https://api.openai.com/v1`.
+- `FALLBACK_API_KEY`: API key sent in the `Authorization: Bearer` header.
+- `FALLBACK_MODEL`: Optional model name that overrides the incoming `model` field.
+
+If you omit fallback secrets, the relay returns HTTP `503` with `Retry-After: 30` when no bridge is available.
+
+### 5. Connect `octorun bridge` and Verify
+
+Start the bridge on your machine with your relay URL and `OCTORUN_BRIDGE_SECRET`.
+Then check the health endpoint.
+
+```bash
+curl https://octorun-relay.<your-subdomain>.workers.dev/health
+```
+
+A connected bridge returns `{ "ok": true, "connectedWorkers": 1, "activeJobs": 0 }`.
+
+## Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Returns connected bridge count and active job count. |
+| `GET` | `/worker/connect` | Accepts hibernatable WebSocket connections from `octorun bridge`. |
+| `POST` | `/v1/chat/completions` | Forwards OpenAI-compatible chat requests to an available bridge. |
+
+## Optional Pool Routing
+
+Send the `X-Octorun-Pool` header to isolate separate relay pools on one deployment.
+If you omit the header, requests route to the `default` pool.
+Pool names allow 1 to 64 letters, digits, dots, underscores, or hyphens.

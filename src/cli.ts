@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 import type { CliCommand } from './cli-arguments.ts'
 import type { JsonObject, JsonValue, Result } from './types.ts'
-import { readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { runActionFromEnv } from './action.ts'
+import { formatBenchMarkdown, loadBenchSuite, runBenchSuite } from './bench.ts'
+import { startBridgeRelay } from './bridge-relay.ts'
+import { startLocalBridge } from './bridge.ts'
 import { parseCliArguments } from './cli-arguments.ts'
 import { initConfig, readConfig, resolvePaths, resolveSecrets } from './config.ts'
 import { requestControl, startControlServer } from './control.ts'
-import { checkClaudeAuthentication, withClaudeReadiness } from './providers.ts'
+import { startManifestSetupServer } from './manifest-init.ts'
+import { checkAcpReadiness, checkClaudeAuthentication, createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, findModelSpec, loadModelCatalog, withClaudeReadiness } from './providers.ts'
 import { startServer } from './server.ts'
 import { createOctorun } from './service.ts'
 import { restoreStoreBackup } from './store.ts'
@@ -16,9 +21,10 @@ const help = `Octorun runs reactive workflows for your GitHub repositories.
 
 Usage: octorun [--config FILE] [--json] COMMAND
 
-  init --repository OWNER/REPO --app-id ID [--provider http|claude] [--model MODEL]
-       [--repository-id ID --installation-id ID]
+  init --repository OWNER/REPO --app-id ID [--provider http|claude|acp] [--model MODEL]
+       [--command ACP_BIN] [--repository-id ID --installation-id ID]
        [--base-url URL] [--output FILE]
+  init --manifest [--app-name NAME] [--org ORG] [--webhook-url URL] [--enable-write]
   validate                          Check configuration without credentials
   config [validate]                 Show effective configuration or validate it
   doctor [--online]                 Check setup and optional GitHub access
@@ -26,6 +32,14 @@ Usage: octorun [--config FILE] [--json] COMMAND
   poll [--backfill existing]         Recover observations and process work
   run --repository OWNER/REPO --pr N [--workflow ID] [--request-id ID]
   plan --repository OWNER/REPO --pr N [--workflow ID]
+  action [--dry-run] [--fail-on-actionable] [--proof-mode off|node-permission|bwrap]
+         [--relay-url URL] [--output-file FILE | --publish-file FILE]
+  bridge --relay URL [--provider claude|acp|http] [--model MODEL]
+         [--command BIN] [--base-url URL] [--worker-id ID] [--concurrency N]
+  relay [--host HOST] [--port PORT] [--wait-ms MS]
+        [--fallback-url URL] [--fallback-model MODEL]
+  bench --suite DIR [--provider http|claude|acp] [--model MODEL] [--markdown]
+  models [QUERY]                    Inspect models.dev pricing and limits
   status                            Show controller and queue state
   inspect [RUN_ID]                  Show a workflow run or recent runs
   logs [RUN_ID] [--limit N]          Read correlated controller logs
@@ -113,6 +127,152 @@ async function main(args: string[]): Promise<number> {
     const version = typeof metadata === 'object' && metadata !== null && 'version' in metadata ? String(metadata.version) : 'unknown'
     return writeResult(ok({ version, node: process.version }), command.json)
   }
+  if (command._tag === 'InitManifest') {
+    const setup = await startManifestSetupServer({
+      ...(command.appName ? { appName: command.appName } : {}),
+      ...(command.org ? { organization: command.org } : {}),
+      ...(command.webhookUrl ? { webhookUrl: command.webhookUrl } : {}),
+      enableWrite: command.enableWrite,
+    })
+    process.stderr.write(`Open ${setup.url} in your browser to create your GitHub App in one click.\n`)
+    try {
+      const converted = await setup.waitForApp
+      if (converted._tag === 'Err')
+        return writeResult(converted, command.json)
+      const envOut = resolve(command.output ?? join(dirname(resolvePaths().configPath), 'app.env'))
+      await mkdir(dirname(envOut), { recursive: true, mode: 0o700 })
+      const pemOneLine = converted.value.pem.replace(/\n/g, '\\n')
+      await writeFile(envOut, `OCTORUN_GITHUB_APP_ID=${converted.value.appId}\nOCTORUN_WEBHOOK_SECRET=${converted.value.webhookSecret}\nOCTORUN_GITHUB_PRIVATE_KEY="${pemOneLine}"\n`, { mode: 0o600 })
+      return writeResult(ok({ appId: converted.value.appId, slug: converted.value.slug, installUrl: converted.value.htmlUrl, envFile: envOut, next: 'Install the App on your repository, source the env file, and run octorun init --repository owner/repo --app-id <ID>.' }), command.json)
+    }
+    finally {
+      await setup.close()
+    }
+  }
+  if (command._tag === 'Models') {
+    const catalog = await loadModelCatalog({ cachePath: join(resolvePaths().stateDir, 'models-cache.json') })
+    if (catalog._tag === 'Err')
+      return writeResult(catalog, command.json)
+    const q = command.query?.toLowerCase()
+    const matches = Object.entries(catalog.value.models)
+      .filter(([key, spec]) => !q || key.toLowerCase().includes(q) || spec.name.toLowerCase().includes(q))
+      .slice(0, 50)
+      .map(([key, spec]) => ({ id: key, name: spec.name, toolCall: spec.toolCall, reasoning: spec.reasoning, cost: spec.cost, limit: spec.limit }))
+    return writeResult(ok({ source: catalog.value.source, fetchedAt: catalog.value.fetchedAt, count: matches.length, models: matches } as unknown as JsonValue), command.json)
+  }
+  if (command._tag === 'Action') {
+    const env: NodeJS.ProcessEnv = command.relayUrl ? { ...process.env, INPUT_RELAY_URL: command.relayUrl } : process.env
+    const outcome = await runActionFromEnv(env, {
+      dryRun: command.dryRun,
+      failOnActionable: command.failOnActionable,
+      proofMode: command.proofMode,
+      ...(command.outputFile ? { outputFile: command.outputFile } : {}),
+      ...(command.publishFile ? { publishFile: command.publishFile } : {}),
+    })
+    if (outcome._tag === 'Err')
+      return writeResult(outcome, command.json)
+    const code = writeResult(ok(outcome.value as unknown as JsonValue), command.json)
+    return outcome.value.shouldFail ? 1 : code
+  }
+  if (command._tag === 'Bridge') {
+    const token = process.env.OCTORUN_BRIDGE_SECRET?.trim()
+    if (!token)
+      return writeResult(err({ _tag: 'Configuration', message: 'octorun bridge requires OCTORUN_BRIDGE_SECRET.' }), command.json)
+    const model = command.model ?? (command.provider === 'claude' ? 'claude-opus-5-5' : '')
+    const provider = command.provider === 'claude'
+      ? ok(createClaudeProvider({ command: command.command ?? 'claude', model, stateDir: resolvePaths().stateDir }))
+      : command.provider === 'acp'
+        ? command.command
+          ? ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}), allowTools: true, readOnly: true }))
+          : err({ _tag: 'Configuration', message: 'bridge --provider acp requires --command.' })
+        : createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model, apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
+    if (provider._tag === 'Err')
+      return writeResult(provider, command.json)
+    const bridge = startLocalBridge({
+      relayUrl: command.relayUrl,
+      token,
+      provider: provider.value,
+      ...(command.workerId ? { workerId: command.workerId } : {}),
+      ...(command.concurrency ? { maxConcurrency: command.concurrency } : {}),
+      onEvent(event) {
+        if (!command.json)
+          process.stderr.write(`${JSON.stringify(event)}\n`)
+      },
+    })
+    try {
+      await bridge.waitUntilConnected(15_000)
+    }
+    catch (error: unknown) {
+      await bridge.close({ force: true })
+      const message = error instanceof Error ? error.message : 'Failed to connect to bridge relay.'
+      return writeResult(err({ _tag: 'Transient', message }), command.json)
+    }
+    writeResult(ok({ connected: true, workerId: bridge.workerId, relayUrl: command.relayUrl, provider: provider.value.id }), command.json)
+    await new Promise<void>((resolveStop) => {
+      const stop = () => {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+        resolveStop()
+      }
+      process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
+    })
+    await bridge.close()
+    return 0
+  }
+  if (command._tag === 'Relay') {
+    const workerToken = process.env.OCTORUN_BRIDGE_SECRET?.trim()
+    const clientToken = process.env.OCTORUN_CLIENT_TOKEN?.trim()
+    if (!workerToken || !clientToken)
+      return writeResult(err({ _tag: 'Configuration', message: 'octorun relay requires OCTORUN_BRIDGE_SECRET and OCTORUN_CLIENT_TOKEN.' }), command.json)
+    const fallbackApiKey = process.env.OCTORUN_FALLBACK_API_KEY?.trim()
+    if (command.fallbackUrl && !fallbackApiKey)
+      return writeResult(err({ _tag: 'Configuration', message: 'relay --fallback-url requires OCTORUN_FALLBACK_API_KEY.' }), command.json)
+    const relay = await startBridgeRelay({
+      workerToken,
+      clientToken,
+      ...(command.host ? { host: command.host } : {}),
+      ...(command.port !== undefined ? { port: command.port } : {}),
+      ...(command.waitMs !== undefined ? { waitForWorkerMs: command.waitMs } : {}),
+      ...(command.fallbackUrl && fallbackApiKey ? { fallback: { baseUrl: command.fallbackUrl, apiKey: fallbackApiKey, ...(command.fallbackModel ? { model: command.fallbackModel } : {}) } } : {}),
+      onError: () => process.stderr.write('Bridge relay encountered a transport error.\n'),
+    })
+    writeResult(ok({ listening: relay.url, wsUrl: relay.wsUrl, fallback: Boolean(command.fallbackUrl) }), command.json)
+    await new Promise<void>((resolveStop) => {
+      const stop = () => {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+        resolveStop()
+      }
+      process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
+    })
+    await relay.close()
+    return 0
+  }
+  if (command._tag === 'Bench') {
+    const cases = await loadBenchSuite(resolve(command.suite))
+    if (cases._tag === 'Err')
+      return writeResult(cases, command.json)
+    const model = command.model ?? (command.provider === 'claude' ? 'claude-opus-5-5' : '')
+    const provider = command.provider === 'claude'
+      ? ok(createClaudeProvider({ command: command.command ?? 'claude', model, stateDir: resolvePaths().stateDir }))
+      : command.provider === 'acp'
+        ? command.command
+          ? ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}) }))
+          : err({ _tag: 'Configuration', message: 'bench --provider acp requires --command.' })
+        : createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model, apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
+    if (provider._tag === 'Err')
+      return writeResult(provider, command.json)
+    const catalog = await loadModelCatalog({ cachePath: join(resolvePaths().stateDir, 'models-cache.json') })
+    const modelSpec = catalog._tag === 'Ok' && model ? findModelSpec(catalog.value, model) : null
+    const summary = await runBenchSuite({ cases: cases.value, provider: provider.value, model: model || provider.value.id, modelSpec })
+    if (command.markdown && !command.json) {
+      process.stdout.write(formatBenchMarkdown(summary))
+      return summary.falseNegatives > 0 ? 1 : 0
+    }
+    return writeResult(ok(summary as unknown as JsonValue), command.json)
+  }
   if (command._tag === 'Init') {
     const result = await initConfig({
       path: command.output ?? command.configPath ?? resolvePaths().configPath,
@@ -144,8 +304,15 @@ async function main(args: string[]): Promise<number> {
     const secrets = resolveSecrets(config)
     if (secrets._tag === 'Err')
       return writeResult(secrets, command.json)
-    const diagnostic = ok({ ready: true, scope: 'local', configuration: 'valid', node: process.version, repositories: config.repositories.map(repository => repository.fullName), provider: { kind: config.provider._tag, model: config.provider.model, configured: true, authentication: 'not-checked' }, webhook: secrets.value.webhookSecret ? 'configured' : 'disabled', next: 'Run doctor --online to check GitHub access, then serve or poll.' })
-    return writeResult(config.provider._tag === 'Claude' ? withClaudeReadiness(diagnostic, await checkClaudeAuthentication({ command: config.provider.command })) : diagnostic, command.json, 'Doctor')
+    const diagnosticValue = { ready: true, scope: 'local', configuration: 'valid', node: process.version, repositories: config.repositories.map(repository => repository.fullName), provider: { kind: config.provider._tag, model: config.provider.model ?? null, configured: true, authentication: 'not-checked' }, webhook: secrets.value.webhookSecret ? 'configured' : 'disabled', next: 'Run doctor --online to check GitHub access, then serve or poll.' }
+    const diagnostic = ok(diagnosticValue)
+    if (config.provider._tag === 'Claude')
+      return writeResult(withClaudeReadiness(diagnostic, await checkClaudeAuthentication({ command: config.provider.command })), command.json, 'Doctor')
+    if (config.provider._tag === 'Acp') {
+      const acp = await checkAcpReadiness({ command: config.provider.command, args: config.provider.args })
+      return writeResult(ok({ ...diagnosticValue, ready: acp.ready, provider: { ...diagnosticValue.provider, authentication: acp.ready ? 'ready' : 'unavailable', agentName: acp.agentName, agentVersion: acp.agentVersion, message: acp.message } }), command.json, 'Doctor')
+    }
+    return writeResult(diagnostic, command.json, 'Doctor')
   }
   const request = commandRequest(command)
   if (request) {

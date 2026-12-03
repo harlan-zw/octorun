@@ -1,0 +1,21 @@
+services:
+  octorun:
+    build: .
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:3333:3333'
+    environment:
+      OCTORUN_GITHUB_PRIVATE_KEY: ${OCTORUN_GITHUB_PRIVATE_KEY:?Set OCTORUN_GITHUB_PRIVATE_KEY}
+      OCTORUN_WEBHOOK_SECRET: ${OCTORUN_WEBHOOK_SECRET:-}
+      OCTORUN_API_KEY: ${OCTORUN_API_KEY:-}
+    volumes:
+      - ./config:/config/octorun:ro
+      - octorun-state:/state/octorun
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  octorun-state:

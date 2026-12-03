@@ -1,0 +1,108 @@
+name: Octorun Pull Request Review
+description: Run adversarial pull request reviews with worktree inspection, optional sandboxed proofs, and merge-risk scoring using your own AI provider.
+author: Harlan Wilton
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  provider:
+    description: Agent provider kind (http, claude, or acp).
+    required: false
+    default: http
+  model:
+    description: Model identifier passed to the selected provider (optional for publish-file and relay-url).
+    required: false
+    default: ''
+  base-url:
+    description: OpenAI-compatible API base URL when provider is http.
+    required: false
+    default: https://api.openai.com/v1
+  relay-url:
+    description: Optional shortcut for base-url when using an octorun bridge relay.
+    required: false
+    default: ''
+  api-key:
+    description: API key or octorun bridge client token (pass via secrets).
+    required: false
+    default: ''
+  command:
+    description: Executable command when provider is claude or acp.
+    required: false
+    default: ''
+  proof-mode:
+    description: Sandboxed proof execution mode (off, node-permission, or bwrap).
+    required: false
+    default: node-permission
+  dry-run:
+    description: Run review without posting comments to GitHub.
+    required: false
+    default: 'false'
+  fail-on-actionable:
+    description: Exit non-zero when actionable findings are reported.
+    required: false
+    default: 'false'
+  output-file:
+    description: Write the verified review artifact JSON to this path for fork-safe publishing.
+    required: false
+    default: ''
+  publish-file:
+    description: Publish a previously generated review artifact JSON inside a trusted workflow_run job.
+    required: false
+    default: ''
+  github-token:
+    description: GitHub token with pull-requests write permission (read-only is sufficient for dry-run).
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js 24
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: '24'
+    - name: Run Octorun Action
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_RELAY_URL: ${{ inputs.relay-url }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_PROOF_MODE: ${{ inputs.proof-mode }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_FAIL_ON_ACTIONABLE: ${{ inputs.fail-on-actionable }}
+        INPUT_OUTPUT_FILE: ${{ inputs.output-file }}
+        INPUT_PUBLISH_FILE: ${{ inputs.publish-file }}
+      run: |
+        set -euo pipefail
+        ARGS=(action --proof-mode "$INPUT_PROOF_MODE")
+        if [ "$INPUT_DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
+        if [ "$INPUT_FAIL_ON_ACTIONABLE" = "true" ]; then ARGS+=(--fail-on-actionable); fi
+        if [ -n "$INPUT_OUTPUT_FILE" ]; then ARGS+=(--output-file "$INPUT_OUTPUT_FILE"); fi
+        if [ -n "$INPUT_PUBLISH_FILE" ]; then ARGS+=(--publish-file "$INPUT_PUBLISH_FILE"); fi
+
+        if [ -f "$ACTION_PATH/dist/action.mjs" ]; then
+          node "$ACTION_PATH/dist/action.mjs" "${ARGS[@]}"
+        elif [ -f "$ACTION_PATH/dist/cli.mjs" ] && [ -d "$ACTION_PATH/node_modules/yaml" ]; then
+          node "$ACTION_PATH/dist/cli.mjs" "${ARGS[@]}"
+        else
+          if [ ! -d "$ACTION_PATH/node_modules/yaml" ]; then
+            if command -v pnpm >/dev/null 2>&1 && [ -f "$ACTION_PATH/pnpm-lock.yaml" ]; then
+              pnpm --dir "$ACTION_PATH" install --prod --frozen-lockfile --ignore-scripts
+            elif [ -f "$ACTION_PATH/package-lock.json" ]; then
+              npm --prefix "$ACTION_PATH" ci --omit=dev --ignore-scripts
+            else
+              npm --prefix "$ACTION_PATH" install --omit=dev --no-audit --no-fund --ignore-scripts
+            fi
+          fi
+          if [ -f "$ACTION_PATH/dist/cli.mjs" ]; then
+            node "$ACTION_PATH/dist/cli.mjs" "${ARGS[@]}"
+          else
+            node --experimental-strip-types "$ACTION_PATH/src/cli.ts" "${ARGS[@]}"
+          fi
+        fi

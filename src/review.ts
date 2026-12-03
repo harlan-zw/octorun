@@ -1,6 +1,12 @@
-import type { AgentMessage, AgentProvider, AgentRequest, AgentResponse, Capability, EventTarget, JsonValue, Parser, Result, TaskContext, TaskFailure, TaskOutcome, TaskType, Usage, WorkflowDefinition } from './types.ts'
+import type { ProofMode } from './config.ts'
+import type { MergeRisk, MergeRiskPolicy } from './merge-risk.ts'
+import type { LoadedRepoContext } from './repo-config.ts'
+import type { AgentMessage, AgentProvider, AgentRequest, AgentResponse, AgentToolCall, AgentToolDefinition, AgentToolResult, Capability, EventTarget, JsonValue, Parser, Result, TaskContext, TaskFailure, TaskOutcome, TaskType, Usage, WorkflowDefinition } from './types.ts'
 import { createHash } from 'node:crypto'
+import { combineMergeRisk, DEFAULT_MERGE_RISK_POLICY, matchesGlob, mergeRiskFloor } from './merge-risk.ts'
+import { createReviewProofRunner } from './review-proof.ts'
 import { err, isJsonValue, ok } from './types.ts'
+import { createWorkspaceReviewTools, verifyWorkspaceClean } from './workspace.ts'
 
 export interface ReviewFile {
   path: string
@@ -8,6 +14,8 @@ export interface ReviewFile {
   status: string
   truncated: boolean
   previousPath?: string
+  additions?: number
+  deletions?: number
 }
 
 export interface ReviewSnapshot {
@@ -34,6 +42,11 @@ export interface ReviewSelection extends ReviewSnapshot {
   previous: PreviousReview | null
 }
 
+export interface ReviewPremise {
+  verdict: 'sound' | 'wrong'
+  reason: string
+}
+
 export interface ReviewCandidate {
   id: string
   path: string
@@ -45,11 +58,19 @@ export interface ReviewCandidate {
   evidence: string
   severity: 'critical' | 'high' | 'medium' | 'low'
   confidence: number
+  impact?: number
+  suggestion?: string
 }
 
 export interface ReviewFinding extends ReviewCandidate {
   fingerprint: string
-  evidenceKind: 'static'
+  evidenceKind: 'static' | 'proof'
+}
+
+export interface ReviewProofSummary {
+  sourceSha256: string
+  sandboxMode: Exclude<ProofMode, 'off'>
+  status: 'Passed' | 'Failed' | 'TimedOut' | 'LaunchFailed'
 }
 
 export interface ReviewReport {
@@ -65,12 +86,23 @@ export interface ReviewReport {
   omittedFiles: number
   omittedFindings: number
   previousFingerprints: string[]
+  premise?: ReviewPremise
+  mergeRisk?: MergeRisk
+  proof?: ReviewProofSummary
+}
+
+export interface ReviewWorkspaceLease {
+  path: string
+  proofMode: ProofMode
+  cleanup: () => Promise<void>
 }
 
 export interface ReviewDependencies {
   provider: AgentProvider
   snapshots: SnapshotReader
   previousReview?: (context: TaskContext) => Promise<PreviousReview | null>
+  prepareWorkspace?: (repository: string, target: Extract<EventTarget, { _tag: 'PullRequest' }>, signal: AbortSignal) => Promise<Result<ReviewWorkspaceLease | null>>
+  loadRepoContext?: (repository: string, signal: AbortSignal) => Promise<Result<LoadedRepoContext>>
 }
 
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -99,7 +131,14 @@ function failureUsage(error: TaskFailure): Usage {
   return (error as TaskFailure & { usage?: Usage }).usage ?? zeroUsage()
 }
 
-interface PlannedTurn { messages: AgentMessage[], maxOutputTokens: number }
+interface PlannedTurn {
+  messages: AgentMessage[]
+  maxOutputTokens: number
+  workspace?: string
+  tools?: AgentToolDefinition[]
+  onToolCall?: (call: AgentToolCall) => Promise<AgentToolResult>
+  maxToolSteps?: number
+}
 interface ReservedTurn { request: AgentRequest, reservationId: string }
 
 function inputTokenCeiling(turn: PlannedTurn, inputTokenOverhead: number): number {
@@ -169,10 +208,20 @@ export function parseReviewSnapshot(value: unknown): Result<ReviewSnapshot> {
   for (const file of value.files) {
     if (!object(file) || !boundedPath(file.path) || !(file.patch === null || text(file.patch, 1_048_576))
       || !text(file.status, 64) || typeof file.truncated !== 'boolean'
-      || (file.previousPath !== undefined && !boundedPath(file.previousPath))) {
+      || (file.previousPath !== undefined && !boundedPath(file.previousPath))
+      || (file.additions !== undefined && !integer(file.additions, 0, 10_000_000))
+      || (file.deletions !== undefined && !integer(file.deletions, 0, 10_000_000))) {
       return invalid('A changed file has an invalid path, patch, or size.')
     }
-    files.push({ path: file.path, patch: file.patch, status: file.status, truncated: file.truncated, ...(typeof file.previousPath === 'string' ? { previousPath: file.previousPath } : {}) })
+    files.push({
+      path: file.path,
+      patch: file.patch,
+      status: file.status,
+      truncated: file.truncated,
+      ...(typeof file.previousPath === 'string' ? { previousPath: file.previousPath } : {}),
+      ...(typeof file.additions === 'number' ? { additions: file.additions } : {}),
+      ...(typeof file.deletions === 'number' ? { deletions: file.deletions } : {}),
+    })
   }
   return ok({ headSha: value.headSha, baseSha: value.baseSha, title: value.title, body: value.body, files })
 }
@@ -223,10 +272,25 @@ export function parseReviewCandidates(value: unknown): Result<ReviewCandidate[]>
       || !integer(item.line, 1, 10_000_000) || (item.startLine !== undefined && !integer(item.startLine, Math.max(1, item.line - 19), item.line))
       || !text(item.title, 160) || !item.title.trim() || !text(item.body, 2500) || !item.body.trim()
       || !text(item.evidence, 1000) || !item.evidence.trim() || !['critical', 'high', 'medium', 'low'].includes(item.severity as string)
-      || !integer(item.confidence, 0, 100)) {
+      || !integer(item.confidence, 0, 100)
+      || (item.impact !== undefined && !integer(item.impact, 0, 100))
+      || (item.suggestion !== undefined && (!text(item.suggestion, 4000) || item.suggestion.includes('```')))) {
       return invalid('A review finding has invalid evidence, confidence, or location.')
     }
-    candidates.push({ id: item.id, path: item.path, side: item.side as ReviewCandidate['side'], line: item.line, title: item.title, body: item.body, evidence: item.evidence, severity: item.severity as ReviewCandidate['severity'], confidence: item.confidence, ...(typeof item.startLine === 'number' ? { startLine: item.startLine } : {}) })
+    candidates.push({
+      id: item.id,
+      path: item.path,
+      side: item.side as ReviewCandidate['side'],
+      line: item.line,
+      title: item.title,
+      body: item.body,
+      evidence: item.evidence,
+      severity: item.severity as ReviewCandidate['severity'],
+      confidence: item.confidence,
+      ...(typeof item.startLine === 'number' ? { startLine: item.startLine } : {}),
+      ...(typeof item.impact === 'number' ? { impact: item.impact } : {}),
+      ...(typeof item.suggestion === 'string' && item.suggestion.length > 0 ? { suggestion: item.suggestion } : {}),
+    })
   }
   return ok(candidates)
 }
@@ -430,12 +494,71 @@ function parseReviewInput(value: unknown): Result<ReviewInput> {
   return ok({ snapshot: snapshot.value, roles: roles as string[], maxFindings: (value.maxFindings as number | undefined) ?? 20, maxOutputTokens: (value.maxOutputTokens as number | undefined) ?? 4096, maxParallelReviewers: (value.maxParallelReviewers as number | undefined) ?? 2 })
 }
 
-interface ReviewOutput { candidates: ReviewCandidate[], reviewers: number }
+function parsePremise(value: unknown): Result<ReviewPremise | undefined> {
+  if (value === undefined)
+    return ok(undefined)
+  if (!object(value) || !['sound', 'wrong'].includes(String(value.verdict)) || !text(value.reason, 1000) || !value.reason.trim())
+    return invalid('Review premise requires verdict sound or wrong and a bounded reason.')
+  return ok({ verdict: value.verdict as ReviewPremise['verdict'], reason: value.reason.trim() })
+}
+
+function parseMergeRiskValue(value: unknown): Result<MergeRisk | undefined> {
+  if (value === undefined)
+    return ok(undefined)
+  if (!object(value))
+    return invalid('Merge risk must be an object.')
+  if (value._tag === 'Contained' || value.verdict === 'contained')
+    return ok({ _tag: 'Contained' })
+  const tag = value._tag === 'Reviewable' || value.verdict === 'reviewable'
+    ? 'Reviewable'
+    : value._tag === 'Sensitive' || value.verdict === 'sensitive'
+      ? 'Sensitive'
+      : null
+  if (tag === null || !text(value.reason, 1000) || !value.reason.trim())
+    return invalid('Reviewable or Sensitive merge risk requires a bounded reason.')
+  return ok({ _tag: tag, reason: value.reason.trim() })
+}
+
+function parseProofSummary(value: unknown): Result<ReviewProofSummary | undefined> {
+  if (value === undefined)
+    return ok(undefined)
+  if (!object(value) || !sha(value.sourceSha256) || !['node-permission', 'bwrap'].includes(String(value.sandboxMode))
+    || !['Passed', 'Failed', 'TimedOut', 'LaunchFailed'].includes(String(value.status))) {
+    return invalid('Review proof summary is invalid.')
+  }
+  return ok({ sourceSha256: value.sourceSha256, sandboxMode: value.sandboxMode as ReviewProofSummary['sandboxMode'], status: value.status as ReviewProofSummary['status'] })
+}
+
+interface ReviewOutput {
+  candidates: ReviewCandidate[]
+  reviewers: number
+  premise?: ReviewPremise
+  mergeRiskClaim?: MergeRisk
+  proof?: ReviewProofSummary
+}
+
 function parseReviewOutput(value: unknown): Result<ReviewOutput> {
   if (!object(value) || !integer(value.reviewers, 0, 4))
     return invalid('The reviewer result is invalid.')
   const candidates = parseReviewCandidates(value.candidates)
-  return candidates._tag === 'Err' ? candidates : ok({ candidates: candidates.value, reviewers: value.reviewers })
+  if (candidates._tag === 'Err')
+    return candidates
+  const premise = parsePremise(value.premise)
+  if (premise._tag === 'Err')
+    return premise
+  const mergeRiskClaim = parseMergeRiskValue(value.mergeRiskClaim)
+  if (mergeRiskClaim._tag === 'Err')
+    return mergeRiskClaim
+  const proof = parseProofSummary(value.proof)
+  if (proof._tag === 'Err')
+    return proof
+  return ok({
+    candidates: candidates.value,
+    reviewers: value.reviewers,
+    ...(premise.value === undefined ? {} : { premise: premise.value }),
+    ...(mergeRiskClaim.value === undefined ? {} : { mergeRiskClaim: mergeRiskClaim.value }),
+    ...(proof.value === undefined ? {} : { proof: proof.value }),
+  })
 }
 
 function parseVerifyInput(value: unknown): Result<{ snapshot: ReviewSelection, review: ReviewOutput }> {
@@ -459,8 +582,17 @@ function parseReport(value: unknown): Result<ReviewReport> {
   const candidates = parseReviewCandidates(value.findings)
   if (candidates._tag === 'Err')
     return candidates
-  if ((value.findings as unknown[]).some(item => !object(item) || !text(item.fingerprint, 128) || item.evidenceKind !== 'static'))
+  if ((value.findings as unknown[]).some(item => !object(item) || !text(item.fingerprint, 128) || !['static', 'proof'].includes(String(item.evidenceKind))))
     return invalid('The verified finding evidence is invalid.')
+  const premise = parsePremise(value.premise)
+  if (premise._tag === 'Err')
+    return premise
+  const mergeRisk = parseMergeRiskValue(value.mergeRisk)
+  if (mergeRisk._tag === 'Err')
+    return mergeRisk
+  const proof = parseProofSummary(value.proof)
+  if (proof._tag === 'Err')
+    return proof
   const scope = parseReviewScope(value.scope)
   if (scope._tag === 'Err')
     return scope
@@ -526,7 +658,7 @@ function parseConversation(value: unknown): Result<ConversationInput> {
   return ok({ conversation: { commentId: conversation.commentId, question: conversation.question, reviewedHeadSha: (conversation.reviewedHeadSha as string | null | undefined) ?? null, finding: (conversation.finding as JsonValue | undefined) ?? null, history: history as ConversationInput['conversation']['history'] } })
 }
 
-function conversationTurn(context: TaskContext, conversation: ConversationInput['conversation'], selected: ReviewSelection, preferredPath: string | null, inputTokenOverhead: Result<number>): Result<PlannedTurn> {
+function conversationTurn(context: TaskContext, conversation: ConversationInput['conversation'], selected: ReviewSelection, preferredPath: string | null, inputTokenOverhead: Result<number>, repoGuidance = ''): Result<PlannedTurn> {
   if (inputTokenOverhead._tag === 'Err')
     return inputTokenOverhead
   const current = structuredClone(selected)
@@ -534,7 +666,7 @@ function conversationTurn(context: TaskContext, conversation: ConversationInput[
   let omittedHistoryMessages = 0
   let omittedBodyCharacters = 0
   let omittedTitleCharacters = 0
-  const system: AgentMessage = { role: 'system', content: `${inertInstructions}\n${githubCommentStyle}\nStart with the answer to the question in this review thread. Distinguish the reviewed commit from the current commit. Use the relevant file and recent replies. If needed evidence is missing or the finding is unsupported, say so. Answer this question only. Never start a full review or offer an automatic repair.` }
+  const system: AgentMessage = { role: 'system', content: `${inertInstructions}\n${githubCommentStyle}\nStart with the answer to the question in this review thread. Distinguish the reviewed commit from the current commit. Use the relevant file and recent replies. If needed evidence is missing or the finding is unsupported, say so. Answer this question only. Never start a full review or offer an automatic repair.${repoGuidance}` }
   const turn = (): PlannedTurn => ({ messages: [system, { role: 'user', content: JSON.stringify({ ...conversation, history, current, omittedHistoryMessages, omittedBodyCharacters, omittedTitleCharacters }) }], maxOutputTokens: 2048 })
   const remaining = context.run.definition.limits.maxTokens - context.run.usage.inputTokens - context.run.usage.outputTokens
   const mandatory: PlannedTurn = { messages: [system, { role: 'user', content: JSON.stringify({ ...conversation, history: [], current: { ...selected, title: '', body: '', files: [], coverage: 'incomplete', omittedFiles: selected.omittedFiles + selected.files.length }, omittedHistoryMessages: conversation.history.length, omittedBodyCharacters: selected.body.length, omittedTitleCharacters: selected.title.length }) }], maxOutputTokens: 128 }
@@ -639,6 +771,38 @@ function summaryTurn(context: TaskContext, changes: ClassifiedChanges, instructi
   return ok(planned)
 }
 
+function countPatchDeltas(patch: string | null): { additions: number, deletions: number } {
+  if (!patch)
+    return { additions: 0, deletions: 0 }
+  let additions = 0
+  let deletions = 0
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++'))
+      additions++
+    else if (line.startsWith('-') && !line.startsWith('---'))
+      deletions++
+  }
+  return { additions, deletions }
+}
+
+function repoGuidanceSuffix(context: LoadedRepoContext | null): string {
+  if (!context)
+    return ''
+  const parts: string[] = []
+  if (context.config.review.instructions)
+    parts.push(`Repository review instructions (from trusted default branch):\n${context.config.review.instructions}`)
+  if (context.learnings)
+    parts.push(`Repository review learnings (from trusted default branch):\n${context.learnings}`)
+  if (context.agentsInstructions)
+    parts.push(`Repository AGENTS.md guidance (from trusted default branch):\n${context.agentsInstructions}`)
+  return parts.length ? `\n\n${parts.join('\n\n')}` : ''
+}
+
+function renderFindingComment(finding: ReviewFinding): string {
+  const suggestionBlock = finding.suggestion ? `\n\n\`\`\`suggestion\n${finding.suggestion}\n\`\`\`` : ''
+  return `**${finding.title}** (${finding.severity}, ${finding.confidence}% confidence)\n\n${finding.body}\n\nEvidence: ${finding.evidence.replace(/`/g, '\\`')}${suggestionBlock}`
+}
+
 export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskType[] {
   const overhead = dependencies.provider.inputTokenOverhead === undefined ? 256 : dependencies.provider.inputTokenOverhead
   const inputTokenOverhead = integer(overhead, 0, 65_536) ? ok(overhead) : invalid('Agent provider input token overhead must be an integer from 0 to 65536.')
@@ -647,56 +811,149 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     return selected._tag === 'Err' ? { _tag: 'Failed', error: selected.error } : { _tag: 'Succeeded', output: json(selected.value) }
   })
   const adversarial = makeTask('review.adversarial', ['agent:invoke'], parseReviewInput, outputParser(parseReviewOutput), async (context, input) => {
-    if (!input.snapshot.files.some(file => file.patch))
+    const loadedRepo = dependencies.loadRepoContext ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal) : ok(null)
+    if (loadedRepo._tag === 'Err')
+      return { _tag: 'Failed', error: loadedRepo.error }
+    const repoContext = loadedRepo.value
+    const ignorePatterns = repoContext?.config.review.ignorePaths ?? []
+    const filteredSnapshot: ReviewSelection = ignorePatterns.length > 0
+      ? { ...input.snapshot, files: input.snapshot.files.filter(file => !ignorePatterns.some(pattern => matchesGlob(pattern, file.path))) }
+      : input.snapshot
+    if (!filteredSnapshot.files.some(file => file.patch))
       return { _tag: 'Succeeded', output: { candidates: [], reviewers: 0 }, usage: zeroUsage() }
+
+    const lease = dependencies.prepareWorkspace && context.event.target._tag === 'PullRequest'
+      ? await dependencies.prepareWorkspace(context.event.repository.fullName, context.event.target, context.signal)
+      : ok(null)
+    if (lease._tag === 'Err')
+      return { _tag: 'Failed', error: lease.error }
+
+    const proofRunner = lease.value && lease.value.proofMode !== 'off'
+      ? createReviewProofRunner({ workspace: lease.value.path, mode: lease.value.proofMode })
+      : null
+    const toolBundle = lease.value
+      ? createWorkspaceReviewTools({
+          workspace: lease.value.path,
+          ...(proofRunner
+            ? {
+                runProof: async (source: string) => {
+                  const res = await proofRunner.run(source)
+                  if (res._tag === 'Err')
+                    return res
+                  return ok({
+                    outcome: res.value.outcome._tag,
+                    output: res.value.outcome._tag === 'LaunchFailed' ? res.value.outcome.reason : res.value.outcome.output,
+                    sourceSha256: res.value.sourceSha256,
+                    sandboxMode: res.value.sandboxMode,
+                  })
+                },
+              }
+            : {}),
+        })
+      : null
+
+    const guidance = repoGuidanceSuffix(repoContext)
+    const toolNotice = toolBundle
+      ? `You have read-only workspace tools (\`review_read\`, \`review_search\`${proofRunner ? ', and one `review_proof` invocation' : ''}). Inspect callers outside the diff when needed. Never modify files.`
+      : inertInstructions
+
     let usage = zeroUsage()
     const candidates: ReviewCandidate[] = []
-    // Each bounded batch reserves input and output tokens before it invokes a provider.
-    for (let offset = 0; offset < input.roles.length; offset += input.maxParallelReviewers) {
-      const roles = input.roles.slice(offset, offset + input.maxParallelReviewers)
-      const planned = await reserveTurns(context, roles.map(role => ({
-        messages: [
-          { role: 'system', content: `${inertInstructions}\n${githubCommentStyle}\nReview as a ${role} specialist. Report only concrete defects introduced by the diff. In each finding, name the defect, say when it occurs, and explain what breaks. Return JSON {"findings":[{"path":"file","side":"RIGHT","line":1,"title":"short title","body":"concrete trigger and impact","evidence":"exact changed source text","severity":"high","confidence":90}]}. Allowed sides: LEFT, RIGHT. Allowed severities: critical, high, medium, low. Use an empty array when there are no actionable findings. Do not report style preferences. Maximum ${input.maxFindings} findings.` },
-          { role: 'user', content: JSON.stringify(reviewEvidence(input.snapshot)) },
-        ],
-        maxOutputTokens: input.maxOutputTokens,
-      })), usage, inputTokenOverhead)
-      if (planned._tag === 'Err')
-        return { _tag: 'Failed', error: planned.error, usage }
-      const results = await Promise.all(planned.value.map(async (request, index) => ({ role: roles[index]!, result: await generateReservedTurn(context, dependencies.provider, request) })))
-      let failure: TaskFailure | null = null
-      for (const { role, result } of results) {
-        if (result._tag === 'Err') {
-          usage = addUsage(usage, failureUsage(result.error))
-          failure ??= result.error
-          continue
+    let premise: ReviewPremise | undefined
+    let mergeRiskClaim: MergeRisk | undefined
+    try {
+      // Each bounded batch reserves input and output tokens before it invokes a provider.
+      for (let offset = 0; offset < input.roles.length; offset += input.maxParallelReviewers) {
+        const roles = input.roles.slice(offset, offset + input.maxParallelReviewers)
+        const planned = await reserveTurns(context, roles.map(role => ({
+          messages: [
+            { role: 'system', content: `${toolNotice}\n${githubCommentStyle}\nReview as a ${role} specialist. Report only concrete defects introduced by the diff. In each finding, name the defect, say when it occurs, and explain what breaks. Return JSON {"premise":{"verdict":"sound","reason":"short reason"},"mergeRisk":{"verdict":"contained","reason":"short reason"},"findings":[{"path":"file","side":"RIGHT","line":1,"title":"short title","body":"concrete trigger and impact","evidence":"exact changed source text","severity":"high","confidence":90,"impact":85,"suggestion":"optional single-hunk replacement line(s) without backtick fences"}]}. premise, mergeRisk, impact, and suggestion are optional. Allowed sides: LEFT, RIGHT. Allowed severities: critical, high, medium, low. Allowed mergeRisk verdicts: contained, reviewable, sensitive. Use an empty findings array when there are no actionable findings. Do not report style preferences. Maximum ${input.maxFindings} findings.${guidance}` },
+            { role: 'user', content: JSON.stringify(reviewEvidence(filteredSnapshot)) },
+          ],
+          maxOutputTokens: input.maxOutputTokens,
+          ...(lease.value ? { workspace: lease.value.path } : {}),
+          ...(toolBundle ? { tools: toolBundle.tools, onToolCall: toolBundle.onToolCall, maxToolSteps: 8 } : {}),
+        })), usage, inputTokenOverhead)
+        if (planned._tag === 'Err')
+          return { _tag: 'Failed', error: planned.error, usage }
+        const results = await Promise.all(planned.value.map(async (request, index) => ({ role: roles[index]!, result: await generateReservedTurn(context, dependencies.provider, request) })))
+        let failure: TaskFailure | null = null
+        for (const { role, result } of results) {
+          if (result._tag === 'Err') {
+            usage = addUsage(usage, failureUsage(result.error))
+            failure ??= result.error
+            continue
+          }
+          usage = addUsage(usage, result.value.usage)
+          const response = parseJsonResponse(result.value.text)
+          const findings = object(response) && Array.isArray(response.findings)
+            ? parseReviewCandidates(response.findings.map((finding, index) => object(finding) ? { ...finding, id: `${role}-${index}` } : finding))
+            : invalid('The agent provider returned invalid review JSON.')
+          if (findings._tag === 'Err' || findings.value.length > input.maxFindings) {
+            failure ??= { _tag: 'Permanent', message: 'The agent provider returned invalid or excessive review findings.' }
+          }
+          else {
+            candidates.push(...findings.value)
+            if (object(response)) {
+              const parsedPremise = parsePremise(response.premise)
+              if (parsedPremise._tag === 'Ok' && parsedPremise.value) {
+                if (!premise || parsedPremise.value.verdict === 'wrong')
+                  premise = parsedPremise.value
+              }
+              const parsedRisk = parseMergeRiskValue(response.mergeRisk)
+              if (parsedRisk._tag === 'Ok' && parsedRisk.value)
+                mergeRiskClaim = mergeRiskClaim ? combineMergeRisk(mergeRiskClaim, parsedRisk.value) : parsedRisk.value
+            }
+          }
         }
-        usage = addUsage(usage, result.value.usage)
-        const response = parseJsonResponse(result.value.text)
-        const findings = object(response) && Array.isArray(response.findings)
-          ? parseReviewCandidates(response.findings.map((finding, index) => object(finding) ? { ...finding, id: `${role}-${index}` } : finding))
-          : invalid('The agent provider returned invalid review JSON.')
-        if (findings._tag === 'Err' || findings.value.length > input.maxFindings)
-          failure ??= { _tag: 'Permanent', message: 'The agent provider returned invalid or excessive review findings.' }
-        else
-          candidates.push(...findings.value)
+        if (failure)
+          return { _tag: 'Failed', error: failure, usage }
       }
-      if (failure)
-        return { _tag: 'Failed', error: failure, usage }
+      if (lease.value) {
+        const clean = await verifyWorkspaceClean(lease.value.path)
+        if (clean._tag === 'Err')
+          return { _tag: 'Failed', error: clean.error, usage }
+      }
     }
-    return { _tag: 'Succeeded', output: json({ candidates, reviewers: input.roles.length }), usage }
+    finally {
+      if (lease.value)
+        await lease.value.cleanup()
+    }
+    const receipt = proofRunner?.receipt() ?? null
+    const proof: ReviewProofSummary | undefined = receipt
+      ? { sourceSha256: receipt.sourceSha256, sandboxMode: receipt.sandboxMode, status: receipt.outcome._tag }
+      : undefined
+    return {
+      _tag: 'Succeeded',
+      output: json({
+        candidates,
+        reviewers: input.roles.length,
+        ...(premise === undefined ? {} : { premise }),
+        ...(mergeRiskClaim === undefined ? {} : { mergeRiskClaim }),
+        ...(proof === undefined ? {} : { proof }),
+      }),
+      usage,
+    }
   })
   const verify = makeTask('review.verify', ['agent:invoke'], parseVerifyInput, outputParser(parseReport), async (context, input) => {
+    const loadedRepo = dependencies.loadRepoContext ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal) : ok(null)
+    if (loadedRepo._tag === 'Err')
+      return { _tag: 'Failed', error: loadedRepo.error }
+    const mergeRiskPolicy: MergeRiskPolicy = loadedRepo.value?.config.review.mergeRisk ?? DEFAULT_MERGE_RISK_POLICY
     const checked = verifyReviewFindings(input.snapshot, input.review.candidates)
+    const proofPassed = input.review.proof?.status === 'Passed'
     let usage = zeroUsage()
     const priority = { critical: 0, high: 1, medium: 2, low: 3 }
-    const bounded = checked.findings.sort((left, right) => priority[left.severity] - priority[right.severity] || right.confidence - left.confidence).slice(0, 50)
+    const bounded = checked.findings
+      .map(finding => proofPassed ? { ...finding, evidenceKind: 'proof' as const } : finding)
+      .sort((left, right) => priority[left.severity] - priority[right.severity] || right.confidence - left.confidence)
+      .slice(0, 50)
     const omittedFindings = checked.findings.length - bounded.length
     let findings = bounded
     if (findings.length) {
       const response = await generateTurn(context, dependencies.provider, {
         messages: [
-          { role: 'system', content: `${inertInstructions}\nIndependently challenge every candidate. Keep only evidence-backed defects with a concrete failing condition. Keep one finding per root cause. Return JSON {"accepted":["candidate-id"]}. Reject duplicate, speculative, pre-existing, or unsupported concerns. This is static inspection, not executed proof.` },
+          { role: 'system', content: `${inertInstructions}\nIndependently challenge every candidate. Keep only evidence-backed defects with a concrete failing condition. Keep one finding per root cause. Return JSON {"accepted":["candidate-id"]}. Reject duplicate, speculative, pre-existing, or unsupported concerns. ${proofPassed ? 'A controller proof script passed during review; still verify each finding matches the diff.' : 'This is static inspection, not executed proof.'}${repoGuidanceSuffix(loadedRepo.value)}` },
           { role: 'user', content: JSON.stringify({ snapshot: reviewEvidence(input.snapshot), findings }) },
         ],
         maxOutputTokens: 2048,
@@ -724,6 +981,19 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     const active = [...new Map([...carried, ...findings].map(finding => [finding.fingerprint, finding])).values()].sort((left, right) => priority[left.severity] - priority[right.severity] || right.confidence - left.confidence)
     const omittedActive = Math.max(0, active.length - 50)
     findings = active.slice(0, 50)
+    const floor = mergeRiskFloor(input.snapshot.files.map((file) => {
+      const deltas = file.additions !== undefined && file.deletions !== undefined
+        ? { additions: file.additions, deletions: file.deletions }
+        : countPatchDeltas(file.patch)
+      return {
+        path: file.path,
+        status: file.status,
+        additions: deltas.additions,
+        deletions: deltas.deletions,
+        ...(file.previousPath === undefined ? {} : { previousPath: file.previousPath }),
+      }
+    }), mergeRiskPolicy)
+    const mergeRisk = input.review.mergeRiskClaim ? combineMergeRisk(floor, input.review.mergeRiskClaim) : floor
     const report: ReviewReport = {
       headSha: input.snapshot.headSha,
       baseSha: input.snapshot.baseSha,
@@ -737,6 +1007,9 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       omittedFiles: input.snapshot.omittedFiles,
       omittedFindings: omittedFindings + omittedActive,
       previousFingerprints,
+      mergeRisk,
+      ...(input.review.premise === undefined ? {} : { premise: input.review.premise }),
+      ...(input.review.proof === undefined ? {} : { proof: input.review.proof }),
     }
     return { _tag: 'Succeeded', output: json(report), usage }
   })
@@ -747,13 +1020,14 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     const outcome = count ? `${count} finding${count === 1 ? '' : 's'} to address.` : report.outcome === 'clean' ? 'No findings to address.' : 'Review incomplete.'
     const previous = report.repeated ? `\nOctorun already reported ${report.repeated} of these.` : ''
     const scope = report.coverage === 'incomplete' ? '\nSome changes were unavailable or the review hit a limit.' : ''
+    const approach = report.premise?.verdict === 'wrong' ? `\n${report.premise.reason}` : ''
     const selection = report.scope._tag === 'Incremental' ? `Changes since commit \`${report.scope.sinceHeadSha.slice(0, 12)}\` touch ${report.scope.changedPaths.length} file${report.scope.changedPaths.length === 1 ? '' : 's'}.` : 'Compared with the base branch.'
     const summary = await context.publish('overview', {
       _tag: 'Comment',
       repository: context.event.repository.fullName,
       number: context.event.target.number,
       namespace: 'review',
-      body: `### ${context.run.definition.name}\n\n${outcome}${previous}${scope}\n\nCommit \`${report.headSha.slice(0, 12)}\`. ${selection}\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
+      body: `### ${context.run.definition.name}\n\n${outcome}${previous}${scope}${approach}\n\nCommit \`${report.headSha.slice(0, 12)}\`. ${selection}\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
     })
     if (summary._tag === 'Err')
       return { _tag: 'Failed', error: summary.error }
@@ -765,7 +1039,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
         number: context.event.target.number,
         headSha: report.headSha,
         body: `${fresh.length} new finding${fresh.length === 1 ? '' : 's'} from reading the diff.`,
-        comments: fresh.map(finding => ({ fingerprint: finding.fingerprint, path: finding.path, line: finding.line, side: finding.side, body: `**${finding.title}** (${finding.severity}, ${finding.confidence}% confidence)\n\n${finding.body}\n\nEvidence: ${finding.evidence.replace(/`/g, '\\`')}`, ...(finding.startLine !== undefined && finding.startLine < finding.line ? { startLine: finding.startLine } : {}) })),
+        comments: fresh.map(finding => ({ fingerprint: finding.fingerprint, path: finding.path, line: finding.line, side: finding.side, body: renderFindingComment(finding), ...(finding.startLine !== undefined && finding.startLine < finding.line ? { startLine: finding.startLine } : {}) })),
       })
       if (review._tag === 'Err')
         return { _tag: 'Failed', error: review.error }
@@ -773,12 +1047,15 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     return { _tag: 'Succeeded', output: { publications: fresh.length ? 2 : 1 } }
   })
   const conversation = makeTask('review.conversation', ['repository:read', 'agent:invoke', 'github:comment'], parseConversation, parsePublished, async (context, { conversation }) => {
+    const loadedRepo = dependencies.loadRepoContext ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal) : ok(null)
+    if (loadedRepo._tag === 'Err')
+      return { _tag: 'Failed', error: loadedRepo.error }
     const finding = object(conversation.finding) ? conversation.finding : null
     const preferred = finding && boundedPath(finding.path) ? { path: finding.path, line: integer(finding.line, 1, 10_000_000) ? finding.line : null } : undefined
     const selected = await selectSnapshot(dependencies, context, { maxFiles: 40, maxCharacters: 60_000, full: true }, preferred)
     if (selected._tag === 'Err')
       return { _tag: 'Failed', error: selected.error }
-    const planned = conversationTurn(context, conversation, selected.value, preferred?.path ?? null, inputTokenOverhead)
+    const planned = conversationTurn(context, conversation, selected.value, preferred?.path ?? null, inputTokenOverhead, repoGuidanceSuffix(loadedRepo.value))
     if (planned._tag === 'Err')
       return { _tag: 'Failed', error: planned.error }
     const response = await generateTurn(context, dependencies.provider, planned.value, inputTokenOverhead)

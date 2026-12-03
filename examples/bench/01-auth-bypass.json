@@ -1,0 +1,29 @@
+{
+  "id": "01-auth-bypass-prefix",
+  "description": "Path prefix check allows /admin-public to bypass /admin guard",
+  "expectedPremise": "sound",
+  "expectedMergeRisk": "Sensitive",
+  "expectedFindings": [
+    {
+      "path": "src/auth/guard.ts",
+      "keyword": "prefix",
+      "minSeverity": "high"
+    }
+  ],
+  "snapshot": {
+    "headSha": "1111111111111111111111111111111111111111",
+    "baseSha": "2222222222222222222222222222222222222222",
+    "title": "Allow public health route without auth",
+    "body": "Skip token validation for /public endpoints.",
+    "files": [
+      {
+        "path": "src/auth/guard.ts",
+        "status": "modified",
+        "truncated": false,
+        "additions": 3,
+        "deletions": 1,
+        "patch": "@@ -1,4 +1,6 @@\n export function requiresAuth(pathname: string): boolean {\n-  return pathname.startsWith('/admin/')\n+  if (pathname.startsWith('/public'))\n+    return false\n+  return !pathname.startsWith('/public')\n }\n"
+      }
+    ]
+  }
+}

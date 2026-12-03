@@ -1,0 +1,38 @@
+name: Octorun Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: octorun-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pull request
+        uses: actions/checkout@v4
+
+      - name: Run Octorun review
+        uses: harlan-zw/octorun@v0.2.0
+        with:
+          # Direct API key mode (default):
+          model: gpt-5
+          api-key: ${{ secrets.OCTORUN_API_KEY }}
+
+          # Optional: route turns to your local subscription via `octorun bridge` relay.
+          # Set repository variable OCTORUN_RELAY_URL (for example https://your-relay.workers.dev/v1)
+          # and secret OCTORUN_CLIENT_TOKEN instead of OCTORUN_API_KEY.
+          relay-url: ${{ vars.OCTORUN_RELAY_URL }}
+
+          proof-mode: node-permission
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}
