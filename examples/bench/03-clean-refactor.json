@@ -1,0 +1,37 @@
+{
+  "id": "03-clean-refactor",
+  "description": "Clean pure helper extraction with unit test should produce zero findings and Contained merge risk",
+  "expectedPremise": "sound",
+  "expectedMergeRisk": "Contained",
+  "expectedFindings": [],
+  "forbiddenFindings": [
+    {
+      "path": "src/math.ts",
+      "keyword": "clamp"
+    }
+  ],
+  "snapshot": {
+    "headSha": "5555555555555555555555555555555555555555",
+    "baseSha": "6666666666666666666666666666666666666666",
+    "title": "Extract clamp helper",
+    "body": "Pure refactor with unit test coverage.",
+    "files": [
+      {
+        "path": "src/math.ts",
+        "status": "modified",
+        "truncated": false,
+        "additions": 3,
+        "deletions": 0,
+        "patch": "@@ -1,2 +1,5 @@\n export function clamp(value: number, min: number, max: number): number {\n   return Math.min(max, Math.max(min, value))\n }\n"
+      },
+      {
+        "path": "test/math.test.ts",
+        "status": "added",
+        "truncated": false,
+        "additions": 5,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,5 @@\n+import { expect, it } from 'vitest'\n+import { clamp } from '../src/math.ts'\n+it('clamps bounds', () => {\n+  expect(clamp(10, 0, 5)).toBe(5)\n+})\n"
+      }
+    ]
+  }
+}

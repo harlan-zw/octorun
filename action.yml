@@ -1,0 +1,69 @@
+name: Octorun Pull Request Review
+description: Run adversarial pull request reviews with worktree inspection, optional sandboxed proofs, and merge-risk scoring using your own AI provider.
+author: Harlan Wilton
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  provider:
+    description: Agent provider kind (http, claude, or acp).
+    required: false
+    default: http
+  model:
+    description: Model identifier passed to the selected provider.
+    required: true
+  base-url:
+    description: OpenAI-compatible API base URL when provider is http.
+    required: false
+    default: https://api.openai.com/v1
+  api-key:
+    description: API key for OpenAI-compatible providers (pass via secrets).
+    required: false
+    default: ''
+  command:
+    description: Executable command when provider is claude or acp.
+    required: false
+    default: ''
+  proof-mode:
+    description: Sandboxed proof execution mode (off, node-permission, or bwrap).
+    required: false
+    default: node-permission
+  dry-run:
+    description: Run review without posting comments to GitHub.
+    required: false
+    default: 'false'
+  fail-on-actionable:
+    description: Exit non-zero when actionable findings are reported.
+    required: false
+    default: 'false'
+  github-token:
+    description: GitHub token with pull-requests write permission.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js 24
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+      with:
+        node-version: '24'
+    - name: Run Octorun Action
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_COMMAND: ${{ inputs.command }}
+      run: |
+        ARGS=(action --proof-mode "${{ inputs.proof-mode }}")
+        if [ "${{ inputs.dry-run }}" = "true" ]; then ARGS+=(--dry-run); fi
+        if [ "${{ inputs.fail-on-actionable }}" = "true" ]; then ARGS+=(--fail-on-actionable); fi
+        if [ -f "${{ github.action_path }}/dist/cli.mjs" ]; then
+          node "${{ github.action_path }}/dist/cli.mjs" "${ARGS[@]}"
+        else
+          node --experimental-strip-types "${{ github.action_path }}/src/cli.ts" "${ARGS[@]}"
+        fi
