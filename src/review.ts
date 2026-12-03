@@ -380,17 +380,31 @@ export function verifyReviewFindings(snapshot: ReviewSnapshot, candidates: Revie
 }
 
 function parseJsonResponse(text: string): unknown {
-  let source = text.trim()
-  if ((source.startsWith('```json\n') || source.startsWith('```\n')) && source.endsWith('\n```'))
-    source = source.slice(source.indexOf('\n') + 1, -4)
+  const source = text.trim()
   if (source.length > 100_000)
     return null
-  try {
-    return JSON.parse(source)
+  const tryParse = (candidate: string): unknown => {
+    try {
+      return JSON.parse(candidate)
+    }
+    catch {
+      return null
+    }
   }
-  catch {
-    return null
+  const direct = tryParse(source)
+  if (direct !== null)
+    return direct
+  const fenced = /```(?:json)?\r?\n([\s\S]*?)\r?\n```/.exec(source)
+  if (fenced?.[1]) {
+    const parsedFence = tryParse(fenced[1].trim())
+    if (parsedFence !== null)
+      return parsedFence
   }
+  const firstBrace = source.indexOf('{')
+  const lastBrace = source.lastIndexOf('}')
+  if (firstBrace >= 0 && lastBrace > firstBrace)
+    return tryParse(source.slice(firstBrace, lastBrace + 1))
+  return null
 }
 
 function makeTask<T>(id: string, capabilities: Capability[], parse: (value: unknown) => Result<T>, output: Parser<JsonValue>, execute: (context: TaskContext, input: T) => Promise<TaskOutcome>): TaskType {
@@ -1084,7 +1098,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     if (baselineStatus._tag === 'Err') {
       if (lease.value)
         await lease.value.cleanup()
-      return { _tag: 'Failed', error: baselineStatus.error }
+      return { _tag: 'Err', error: baselineStatus.error, usage: initialUsage }
     }
 
     const proofRunner = lease.value && lease.value.proofMode !== 'off'
@@ -1486,7 +1500,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     if (findings.length) {
       const response = await generateTurn(context, dependencies.provider, {
         messages: [
-          { role: 'system', content: `${inertInstructions}\nIndependently challenge every candidate. Keep only evidence-backed defects with a concrete failing condition. Keep one finding per root cause. Return JSON {"accepted":["candidate-id"]}. Reject duplicate, speculative, pre-existing, or unsupported concerns. ${proofPassed ? 'A controller proof script passed during review; still verify each finding matches the diff.' : 'This is static inspection, not executed proof.'}${repoGuidanceSuffix(loadedRepo.value)}` },
+          { role: 'system', content: `${inertInstructions}\nIndependently challenge every candidate. Keep only evidence-backed defects with a concrete failing condition. Keep one finding per root cause. Return ONLY valid JSON with no surrounding prose: {"accepted":["candidate-id"]}. Use each finding's exact "id" value. Reject duplicate, speculative, pre-existing, or unsupported concerns. ${proofPassed ? 'A controller proof script passed during review; still verify each finding matches the diff.' : 'This is static inspection, not executed proof.'}${repoGuidanceSuffix(loadedRepo.value)}` },
           { role: 'user', content: JSON.stringify({ snapshot: reviewEvidence(input.snapshot), findings }) },
         ],
         maxOutputTokens: 2048,
