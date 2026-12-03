@@ -3,8 +3,10 @@ import type { CliCommand } from './cli-arguments.ts'
 import type { JsonObject, JsonValue, Result } from './types.ts'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { providerFromActionEnv, readGitHubActionEvent, runGitHubAction } from './action.ts'
+import { runActionFromEnv } from './action.ts'
 import { formatBenchMarkdown, loadBenchSuite, runBenchSuite } from './bench.ts'
+import { startBridgeRelay } from './bridge-relay.ts'
+import { startLocalBridge } from './bridge.ts'
 import { parseCliArguments } from './cli-arguments.ts'
 import { initConfig, readConfig, resolvePaths, resolveSecrets } from './config.ts'
 import { requestControl, startControlServer } from './control.ts'
@@ -31,6 +33,11 @@ Usage: octorun [--config FILE] [--json] COMMAND
   run --repository OWNER/REPO --pr N [--workflow ID] [--request-id ID]
   plan --repository OWNER/REPO --pr N [--workflow ID]
   action [--dry-run] [--fail-on-actionable] [--proof-mode off|node-permission|bwrap]
+         [--relay-url URL] [--output-file FILE | --publish-file FILE]
+  bridge --relay URL [--provider claude|acp|http] [--model MODEL]
+         [--command BIN] [--base-url URL] [--worker-id ID] [--concurrency N]
+  relay [--host HOST] [--port PORT] [--wait-ms MS]
+        [--fallback-url URL] [--fallback-model MODEL]
   bench --suite DIR [--provider http|claude|acp] [--model MODEL] [--markdown]
   models [QUERY]                    Inspect models.dev pricing and limits
   status                            Show controller and queue state
@@ -154,31 +161,94 @@ async function main(args: string[]): Promise<number> {
     return writeResult(ok({ source: catalog.value.source, fetchedAt: catalog.value.fetchedAt, count: matches.length, models: matches } as unknown as JsonValue), command.json)
   }
   if (command._tag === 'Action') {
-    const token = process.env.GITHUB_TOKEN?.trim()
-    const eventPath = process.env.GITHUB_EVENT_PATH?.trim()
-    if (!token || !eventPath)
-      return writeResult(err({ _tag: 'Configuration', message: 'octorun action requires GITHUB_TOKEN and GITHUB_EVENT_PATH.' }), command.json)
-    const eventInfo = await readGitHubActionEvent(eventPath, process.env.GITHUB_REPOSITORY)
-    if (eventInfo._tag === 'Err')
-      return writeResult(eventInfo, command.json)
-    const provider = providerFromActionEnv(process.env)
-    if (provider._tag === 'Err')
-      return writeResult(provider, command.json)
-    const outcome = await runGitHubAction({
-      repository: eventInfo.value.repository,
-      pullRequestNumber: eventInfo.value.pullRequestNumber,
-      token,
-      ...(process.env.GITHUB_API_URL ? { apiUrl: process.env.GITHUB_API_URL } : {}),
-      ...(process.env.GITHUB_WORKSPACE ? { workspacePath: process.env.GITHUB_WORKSPACE } : {}),
-      proofMode: command.proofMode,
-      provider: provider.value,
-      postToGitHub: !command.dryRun,
+    const env: NodeJS.ProcessEnv = command.relayUrl ? { ...process.env, INPUT_RELAY_URL: command.relayUrl } : process.env
+    const outcome = await runActionFromEnv(env, {
+      dryRun: command.dryRun,
       failOnActionable: command.failOnActionable,
+      proofMode: command.proofMode,
+      ...(command.outputFile ? { outputFile: command.outputFile } : {}),
+      ...(command.publishFile ? { publishFile: command.publishFile } : {}),
     })
     if (outcome._tag === 'Err')
       return writeResult(outcome, command.json)
     const code = writeResult(ok(outcome.value as unknown as JsonValue), command.json)
     return outcome.value.shouldFail ? 1 : code
+  }
+  if (command._tag === 'Bridge') {
+    const token = process.env.OCTORUN_BRIDGE_SECRET?.trim()
+    if (!token)
+      return writeResult(err({ _tag: 'Configuration', message: 'octorun bridge requires OCTORUN_BRIDGE_SECRET.' }), command.json)
+    const model = command.model ?? (command.provider === 'claude' ? 'claude-opus-5-5' : '')
+    const provider = command.provider === 'claude'
+      ? ok(createClaudeProvider({ command: command.command ?? 'claude', model, stateDir: resolvePaths().stateDir }))
+      : command.provider === 'acp'
+        ? command.command
+          ? ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}), allowTools: true, readOnly: true }))
+          : err({ _tag: 'Configuration', message: 'bridge --provider acp requires --command.' })
+        : createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model, apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
+    if (provider._tag === 'Err')
+      return writeResult(provider, command.json)
+    const bridge = startLocalBridge({
+      relayUrl: command.relayUrl,
+      token,
+      provider: provider.value,
+      ...(command.workerId ? { workerId: command.workerId } : {}),
+      ...(command.concurrency ? { maxConcurrency: command.concurrency } : {}),
+      onEvent(event) {
+        if (!command.json)
+          process.stderr.write(`${JSON.stringify(event)}\n`)
+      },
+    })
+    try {
+      await bridge.waitUntilConnected(15_000)
+    }
+    catch (error: unknown) {
+      await bridge.close({ force: true })
+      const message = error instanceof Error ? error.message : 'Failed to connect to bridge relay.'
+      return writeResult(err({ _tag: 'Transient', message }), command.json)
+    }
+    writeResult(ok({ connected: true, workerId: bridge.workerId, relayUrl: command.relayUrl, provider: provider.value.id }), command.json)
+    await new Promise<void>((resolveStop) => {
+      const stop = () => {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+        resolveStop()
+      }
+      process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
+    })
+    await bridge.close()
+    return 0
+  }
+  if (command._tag === 'Relay') {
+    const workerToken = process.env.OCTORUN_BRIDGE_SECRET?.trim()
+    const clientToken = process.env.OCTORUN_CLIENT_TOKEN?.trim()
+    if (!workerToken || !clientToken)
+      return writeResult(err({ _tag: 'Configuration', message: 'octorun relay requires OCTORUN_BRIDGE_SECRET and OCTORUN_CLIENT_TOKEN.' }), command.json)
+    const fallbackApiKey = process.env.OCTORUN_FALLBACK_API_KEY?.trim()
+    if (command.fallbackUrl && !fallbackApiKey)
+      return writeResult(err({ _tag: 'Configuration', message: 'relay --fallback-url requires OCTORUN_FALLBACK_API_KEY.' }), command.json)
+    const relay = await startBridgeRelay({
+      workerToken,
+      clientToken,
+      ...(command.host ? { host: command.host } : {}),
+      ...(command.port !== undefined ? { port: command.port } : {}),
+      ...(command.waitMs !== undefined ? { waitForWorkerMs: command.waitMs } : {}),
+      ...(command.fallbackUrl && fallbackApiKey ? { fallback: { baseUrl: command.fallbackUrl, apiKey: fallbackApiKey, ...(command.fallbackModel ? { model: command.fallbackModel } : {}) } } : {}),
+      onError: () => process.stderr.write('Bridge relay encountered a transport error.\n'),
+    })
+    writeResult(ok({ listening: relay.url, wsUrl: relay.wsUrl, fallback: Boolean(command.fallbackUrl) }), command.json)
+    await new Promise<void>((resolveStop) => {
+      const stop = () => {
+        process.off('SIGINT', stop)
+        process.off('SIGTERM', stop)
+        resolveStop()
+      }
+      process.once('SIGINT', stop)
+      process.once('SIGTERM', stop)
+    })
+    await relay.close()
+    return 0
   }
   if (command._tag === 'Bench') {
     const cases = await loadBenchSuite(resolve(command.suite))

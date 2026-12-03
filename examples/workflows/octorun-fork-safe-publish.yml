@@ -1,0 +1,37 @@
+# Stage 2 of the fork-safe two-workflow pattern for public repositories.
+# Runs in a trusted workflow_run context with zero checkout of pull request code.
+# Octorun parses the artifact JSON, confirms the repository matches GITHUB_REPOSITORY,
+# and verifies the pull request head commit on GitHub still matches artifact.headSha before posting.
+
+name: Octorun Publish (Fork-Safe)
+
+on:
+  workflow_run:
+    workflows: [Octorun Review (Fork-Safe)]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified review artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: octorun-review
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+          path: .octorun-artifact
+
+      - name: Publish review to GitHub
+        uses: harlan-zw/octorun@v0.2.0
+        with:
+          publish-file: .octorun-artifact/octorun-review.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}

@@ -17,15 +17,18 @@ export type CliCommand = CommonOptions & (
   | { _tag: 'Backup', destination: string }
   | { _tag: 'Restore', source: string }
   | { _tag: 'Prune', before: string }
-  | { _tag: 'Action', dryRun: boolean, failOnActionable: boolean, proofMode: ProofMode }
+  | { _tag: 'Action', dryRun: boolean, failOnActionable: boolean, proofMode: ProofMode, outputFile?: string, publishFile?: string, relayUrl?: string }
+  | { _tag: 'Bridge', relayUrl: string, provider: 'http' | 'claude' | 'acp', model?: string, command?: string, baseUrl?: string, workerId?: string, concurrency?: number }
+  | { _tag: 'Relay', host?: string, port?: number, waitMs?: number, fallbackUrl?: string, fallbackModel?: string }
   | { _tag: 'Bench', suite: string, provider: 'http' | 'claude' | 'acp', model?: string, command?: string, baseUrl?: string, markdown: boolean }
   | { _tag: 'Models', query?: string }
 )
 
 const failure = (message: string): Result<never> => err({ _tag: 'Configuration', message })
-const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'model', 'base-url', 'command', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before', 'suite', 'query', 'app-name', 'org', 'webhook-url', 'proof-mode'])
+const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'model', 'base-url', 'command', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before', 'suite', 'query', 'app-name', 'org', 'webhook-url', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay', 'worker-id', 'concurrency', 'host', 'port', 'wait-ms', 'fallback-url', 'fallback-model'])
 const booleanOptions = new Set(['json', 'help', 'version', 'online', 'manifest', 'enable-write', 'dry-run', 'fail-on-actionable', 'markdown'])
 const number = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null
+const nonNegativeNumber = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null
 
 export function parseCliArguments(args: string[]): Result<CliCommand> {
   args = args.map(argument => argument === '-h' ? '--help' : argument === '-v' ? '--version' : argument === '-c' ? '--config' : argument)
@@ -84,7 +87,9 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     restore: [],
     drain: [],
     prune: ['before'],
-    action: ['dry-run', 'fail-on-actionable', 'proof-mode'],
+    action: ['dry-run', 'fail-on-actionable', 'proof-mode', 'output-file', 'publish-file', 'relay-url'],
+    bridge: ['relay', 'provider', 'model', 'command', 'base-url', 'worker-id', 'concurrency'],
+    relay: ['host', 'port', 'wait-ms', 'fallback-url', 'fallback-model'],
     bench: ['suite', 'provider', 'model', 'command', 'base-url', 'markdown'],
     models: ['query'],
   }
@@ -135,7 +140,58 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     const mode = values['proof-mode'] ?? 'off'
     if (!['off', 'node-permission', 'bwrap'].includes(mode))
       return failure('action --proof-mode must be off, node-permission, or bwrap.')
-    return ok({ ...common, _tag: 'Action', dryRun: flags.has('dry-run'), failOnActionable: flags.has('fail-on-actionable'), proofMode: mode as ProofMode })
+    if (values['output-file'] && values['publish-file'])
+      return failure('Use either action --output-file or --publish-file, not both.')
+    return ok({
+      ...common,
+      _tag: 'Action',
+      dryRun: flags.has('dry-run'),
+      failOnActionable: flags.has('fail-on-actionable'),
+      proofMode: mode as ProofMode,
+      ...(values['output-file'] ? { outputFile: values['output-file'] } : {}),
+      ...(values['publish-file'] ? { publishFile: values['publish-file'] } : {}),
+      ...(values['relay-url'] ? { relayUrl: values['relay-url'] } : {}),
+    })
+  }
+  if (command === 'bridge') {
+    if (!values.relay)
+      return failure('bridge needs --relay URL pointing to an octorun bridge relay.')
+    const selected = values.provider ?? 'claude'
+    if (!['http', 'claude', 'acp'].includes(selected))
+      return failure('bridge --provider must be http, claude, or acp.')
+    if (selected === 'acp' && !values.command)
+      return failure('bridge --provider acp needs --command.')
+    const concurrency = values.concurrency !== undefined ? number(values.concurrency) : undefined
+    if (values.concurrency !== undefined && (!concurrency || concurrency > 64))
+      return failure('bridge --concurrency must be an integer between 1 and 64.')
+    return ok({
+      ...common,
+      _tag: 'Bridge',
+      relayUrl: values.relay,
+      provider: selected as 'http' | 'claude' | 'acp',
+      ...(values.model ? { model: values.model } : {}),
+      ...(values.command ? { command: values.command } : {}),
+      ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
+      ...(values['worker-id'] ? { workerId: values['worker-id'] } : {}),
+      ...(concurrency !== undefined && concurrency !== null ? { concurrency } : {}),
+    })
+  }
+  if (command === 'relay') {
+    const port = values.port !== undefined ? nonNegativeNumber(values.port) : undefined
+    if (port !== undefined && (port === null || port > 65535))
+      return failure('relay --port must be an integer between 0 and 65535.')
+    const waitMs = values['wait-ms'] !== undefined ? nonNegativeNumber(values['wait-ms']) : undefined
+    if (waitMs !== undefined && (waitMs === null || waitMs > 300_000))
+      return failure('relay --wait-ms must be an integer between 0 and 300000.')
+    return ok({
+      ...common,
+      _tag: 'Relay',
+      ...(values.host ? { host: values.host } : {}),
+      ...(port !== undefined ? { port } : {}),
+      ...(waitMs !== undefined ? { waitMs } : {}),
+      ...(values['fallback-url'] ? { fallbackUrl: values['fallback-url'] } : {}),
+      ...(values['fallback-model'] ? { fallbackModel: values['fallback-model'] } : {}),
+    })
   }
   if (command === 'bench') {
     if (!values.suite)
