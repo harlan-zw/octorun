@@ -1,9 +1,40 @@
 import type { ProofMode } from './config.ts'
+import type { DirectionMode } from './direction.ts'
+import type { CheckExecutionMode, SpecializedCheckId } from './gate.ts'
 import type { MergeRiskPolicy } from './merge-risk.ts'
 import type { Result } from './types.ts'
 import { parseDocument } from 'yaml'
+import { COMPILED_SPECIALIZED_CHECKS, SPECIALIZED_CHECK_IDS } from './gate.ts'
 import { DEFAULT_MERGE_RISK_POLICY } from './merge-risk.ts'
 import { err, ok } from './types.ts'
+
+export interface RepoGateConfig {
+  enabled: boolean
+  skipProseOnly: boolean
+  sanityMaxFiles: number
+  sanityMaxLines: number
+  directionMode: DirectionMode
+  directionMinLines: number
+  directionAlways: boolean
+}
+
+export interface RepoCheckConfig {
+  id: SpecializedCheckId
+  paths: string[]
+  mode: CheckExecutionMode
+  always: boolean
+  metrics: string[]
+}
+
+export const DEFAULT_REPO_GATE_CONFIG: RepoGateConfig = {
+  enabled: false,
+  skipProseOnly: true,
+  sanityMaxFiles: 3,
+  sanityMaxLines: 40,
+  directionMode: 'shadow',
+  directionMinLines: 80,
+  directionAlways: false,
+}
 
 export interface RepoReviewConfig {
   instructions?: string
@@ -26,6 +57,8 @@ export interface RepoConfig {
   version: 1
   review: RepoReviewConfig
   repair: RepoRepairConfig
+  gate?: RepoGateConfig
+  checks?: RepoCheckConfig[]
 }
 
 export const DEFAULT_REPO_CONFIG: RepoConfig = {
@@ -75,6 +108,84 @@ function parseMergeRisk(value: unknown): Result<MergeRiskPolicy> {
   return ok({ maximumChangedFiles, maximumChangedLines, sensitivePaths, containedPaths, requireTestChange })
 }
 
+function parseGateConfig(value: unknown): Result<RepoGateConfig> {
+  if (!isRecord(value))
+    return invalid('.octorun.yaml gate must be an object.')
+  const unknown = allowedKeys(value, ['enabled', 'skipProseOnly', 'sanityMaxFiles', 'sanityMaxLines', 'directionMode', 'directionMinLines', 'directionAlways'])
+  if (unknown)
+    return invalid(`Unknown .octorun.yaml gate setting: ${unknown}.`)
+  const enabled = value.enabled ?? true
+  const skipProseOnly = value.skipProseOnly ?? DEFAULT_REPO_GATE_CONFIG.skipProseOnly
+  const sanityMaxFiles = value.sanityMaxFiles ?? DEFAULT_REPO_GATE_CONFIG.sanityMaxFiles
+  const sanityMaxLines = value.sanityMaxLines ?? DEFAULT_REPO_GATE_CONFIG.sanityMaxLines
+  const directionMode = value.directionMode ?? DEFAULT_REPO_GATE_CONFIG.directionMode
+  const directionMinLines = value.directionMinLines ?? DEFAULT_REPO_GATE_CONFIG.directionMinLines
+  const directionAlways = value.directionAlways ?? DEFAULT_REPO_GATE_CONFIG.directionAlways
+  if (typeof enabled !== 'boolean' || typeof skipProseOnly !== 'boolean' || typeof directionAlways !== 'boolean')
+    return invalid('gate boolean settings must be true or false.')
+  if (typeof sanityMaxFiles !== 'number' || !Number.isSafeInteger(sanityMaxFiles) || sanityMaxFiles < 0 || sanityMaxFiles > 50)
+    return invalid('gate.sanityMaxFiles must be an integer between 0 and 50.')
+  if (typeof sanityMaxLines !== 'number' || !Number.isSafeInteger(sanityMaxLines) || sanityMaxLines < 0 || sanityMaxLines > 5_000)
+    return invalid('gate.sanityMaxLines must be an integer between 0 and 5000.')
+  if (typeof directionMinLines !== 'number' || !Number.isSafeInteger(directionMinLines) || directionMinLines < 0 || directionMinLines > 50_000)
+    return invalid('gate.directionMinLines must be an integer between 0 and 50000.')
+  if (typeof directionMode !== 'string' || !['off', 'shadow', 'live'].includes(directionMode))
+    return invalid('gate.directionMode must be off, shadow, or live.')
+  return ok({
+    enabled,
+    skipProseOnly,
+    sanityMaxFiles,
+    sanityMaxLines,
+    directionMode: directionMode as DirectionMode,
+    directionMinLines,
+    directionAlways,
+  })
+}
+
+function parseRepoChecks(value: unknown): Result<RepoCheckConfig[]> {
+  if (!Array.isArray(value) || value.length > 10)
+    return invalid('.octorun.yaml checks must be a list of up to 10 compiled checks.')
+  const seen = new Set<string>()
+  const checks: RepoCheckConfig[] = []
+  for (const entry of value) {
+    if (!isRecord(entry))
+      return invalid('Each .octorun.yaml checks entry must be an object.')
+    const unknown = allowedKeys(entry, ['id', 'paths', 'mode', 'always', 'metrics'])
+    if (unknown)
+      return invalid(`Unknown .octorun.yaml check setting: ${unknown}.`)
+    const id = entry.id
+    if (typeof id !== 'string' || !SPECIALIZED_CHECK_IDS.includes(id as SpecializedCheckId))
+      return invalid(`Unsupported compiled check id: ${String(id)}. Supported: ${SPECIALIZED_CHECK_IDS.join(', ')}.`)
+    if (seen.has(id))
+      return invalid(`Duplicate compiled check id: ${id}.`)
+    seen.add(id)
+    const paths = entry.paths ?? []
+    if (!stringList(paths, 100))
+      return invalid(`checks[${id}].paths must be a list of up to 100 glob patterns.`)
+    const mode = entry.mode ?? 'live'
+    if (typeof mode !== 'string' || !['shadow', 'live'].includes(mode))
+      return invalid(`checks[${id}].mode must be shadow or live.`)
+    const always = entry.always ?? false
+    if (typeof always !== 'boolean')
+      return invalid(`checks[${id}].always must be a boolean.`)
+    const metrics = entry.metrics ?? []
+    if (!stringList(metrics, 10, 64))
+      return invalid(`checks[${id}].metrics must be a list of up to 10 metric names.`)
+    const definition = COMPILED_SPECIALIZED_CHECKS[id as SpecializedCheckId]
+    const invalidMetric = (metrics as string[]).find(metric => !definition.allowedMetrics.includes(metric))
+    if (invalidMetric !== undefined)
+      return invalid(`Unsupported metric ${invalidMetric} for check ${id}. Allowed: ${definition.allowedMetrics.join(', ')}.`)
+    checks.push({
+      id: id as SpecializedCheckId,
+      paths: paths as string[],
+      mode: mode as CheckExecutionMode,
+      always,
+      metrics: [...new Set(metrics as string[])],
+    })
+  }
+  return ok(checks)
+}
+
 /**
  * Parses trusted default-branch `.octorun.yaml`.
  *
@@ -95,7 +206,7 @@ export function parseRepoConfig(text: string): Result<RepoConfig> {
   }
   if (!isRecord(raw))
     return invalid('.octorun.yaml must be a YAML mapping.')
-  const unknownRoot = allowedKeys(raw, ['version', 'review', 'repair'])
+  const unknownRoot = allowedKeys(raw, ['version', 'review', 'repair', 'gate', 'checks'])
   if (unknownRoot)
     return invalid(`Unknown .octorun.yaml setting: ${unknownRoot}.`)
   if (raw.version !== undefined && raw.version !== 1)
@@ -177,7 +288,29 @@ export function parseRepoConfig(text: string): Result<RepoConfig> {
     }
   }
 
-  return ok({ version: 1, review, repair })
+  let gate: RepoGateConfig | undefined
+  if (raw.gate !== undefined) {
+    const parsedGate = parseGateConfig(raw.gate)
+    if (parsedGate._tag === 'Err')
+      return parsedGate
+    gate = parsedGate.value
+  }
+
+  let checks: RepoCheckConfig[] | undefined
+  if (raw.checks !== undefined) {
+    const parsedChecks = parseRepoChecks(raw.checks)
+    if (parsedChecks._tag === 'Err')
+      return parsedChecks
+    checks = parsedChecks.value
+  }
+
+  return ok({
+    version: 1,
+    review,
+    repair,
+    ...(gate === undefined ? {} : { gate }),
+    ...(checks === undefined ? {} : { checks }),
+  })
 }
 
 export interface LoadedRepoContext {
