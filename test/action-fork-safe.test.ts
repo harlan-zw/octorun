@@ -431,4 +431,44 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
       expect(tampered.error._tag).toBe('Configuration')
     expect(networkCalls).toBe(0)
   })
+
+  it('waits out a transient provider retry instead of exiting in state Waiting', async () => {
+    const headSha = '7'.repeat(40)
+    const baseSha = '8'.repeat(40)
+    const github = createMockGitHubFetch({
+      repository: 'acme/retry-repo',
+      pullRequestNumber: 21,
+      headSha,
+      baseSha,
+    })
+    let calls = 0
+    const outcome = await runGitHubAction({
+      repository: 'acme/retry-repo',
+      pullRequestNumber: 21,
+      token: 'ghs_ro',
+      postToGitHub: false,
+      fetch: github.fetch,
+      provider: {
+        id: 'mock-transient',
+        async generate() {
+          calls++
+          if (calls === 1) {
+            return {
+              _tag: 'Err',
+              error: {
+                _tag: 'Transient',
+                message: 'Temporary bridge hiccup',
+                retryAt: new Date(Date.now() + 80).toISOString(),
+              },
+            }
+          }
+          return ok({ text: JSON.stringify({ findings: [] }), usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } })
+        },
+      },
+    })
+    expect(outcome._tag).toBe('Ok')
+    expect(calls).toBeGreaterThanOrEqual(2)
+    if (outcome._tag === 'Ok')
+      expect(outcome.value.report.outcome).toBe('clean')
+  })
 })
