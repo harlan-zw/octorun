@@ -8,9 +8,10 @@ import { dirname, resolve } from 'node:path'
 import { parseRepositoryName } from './github-auth.ts'
 import { createGitHubPublisher, overviewMarker, publicationMarker } from './github-publication.ts'
 import { createGitHubClient, createGitHubSnapshotReader } from './github.ts'
+import { loadTrustedProjectValues } from './project-values.ts'
 import { createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider } from './providers.ts'
 import { loadTrustedRepoContext } from './repo-config.ts'
-import { adversarialReviewPreset, createReviewTaskTypes, parseReviewReport } from './review.ts'
+import { adversarialReviewPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport } from './review.ts'
 import { createRunner } from './runner.ts'
 import { openStore } from './store.ts'
 import { err, ok } from './types.ts'
@@ -60,6 +61,7 @@ export interface GitHubActionOptions {
   provider: AgentProvider
   postToGitHub?: boolean
   failOnActionable?: boolean
+  useGate?: boolean
   outputFile?: string
   statePath?: string
   fetch?: typeof globalThis.fetch
@@ -397,13 +399,20 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     const defaultSha = repoMetadata._tag === 'Ok'
       ? await client.readWorkflow(options.repository, '.octorun.yaml').then(res => res._tag === 'Ok' ? res.value.sha : snapshot.value.baseSha)
       : snapshot.value.baseSha
+    const loadedRepo = await loadTrustedRepoContext(path => client.readFile(options.repository, path, defaultSha))
+    if (loadedRepo._tag === 'Err')
+      return loadedRepo
+    const useGate = options.useGate === true
+      || loadedRepo.value.config.gate?.enabled === true
+      || (loadedRepo.value.config.checks?.length ?? 0) > 0
 
     const workspacePath = options.workspacePath ? resolve(options.workspacePath) : undefined
     const proofMode: ProofMode = options.proofMode ?? 'off'
     const taskTypes = createReviewTaskTypes({
       provider: options.provider,
       snapshots: createGitHubSnapshotReader(client),
-      loadRepoContext: repository => loadTrustedRepoContext(path => client.readFile(repository, path, defaultSha)),
+      loadRepoContext: async () => loadedRepo,
+      loadProjectValues: repository => loadTrustedProjectValues(path => client.readFile(repository, path, defaultSha)),
       ...(workspacePath
         ? {
             prepareWorkspace: async () => ok({
@@ -430,7 +439,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       concurrency: 1,
     })
 
-    const workflow = adversarialReviewPreset()
+    const workflow = useGate ? gatedReviewPreset() : adversarialReviewPreset()
     const capabilities: ('repository:read' | 'agent:invoke' | 'github:comment' | 'github:review' | 'github:check')[] = ['repository:read', 'agent:invoke', 'github:comment', 'github:review']
     const started = runner.start({
       event: {

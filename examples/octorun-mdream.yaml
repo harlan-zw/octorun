@@ -1,0 +1,32 @@
+# Example repository configuration for harlan-zw/mdream.
+# Trusted default-branch `.octorun.yaml` enables the Stage 0 PR Gate,
+# Stage 1 Direction check, and Stage 2 bundle-cpu review on runtime code.
+version: 1
+
+review:
+  roles:
+    - correctness
+    - security
+  ignorePaths:
+    - 'dist/**'
+    - '**/*.snap'
+
+gate:
+  enabled: true
+  skipProseOnly: true
+  sanityMaxFiles: 3
+  sanityMaxLines: 40
+  directionMode: shadow
+  directionMinLines: 80
+
+checks:
+  - id: bundle-cpu
+    paths:
+      - 'packages/**'
+      - 'crates/**'
+    mode: live
+    metrics:
+      - bundle-size
+      - cpu-time
+      - allocations
+      - tree-shaking

@@ -1,9 +1,16 @@
 import type { ProofMode } from './config.ts'
+import type { DirectionAssessment, DirectionMode } from './direction.ts'
+import type { PlannedCheck, PlannedCheckId, ReviewPlan } from './gate.ts'
 import type { MergeRisk, MergeRiskPolicy } from './merge-risk.ts'
+import type { ProjectValuesContext } from './project-values.ts'
 import type { LoadedRepoContext } from './repo-config.ts'
 import type { AgentMessage, AgentProvider, AgentRequest, AgentResponse, AgentToolCall, AgentToolDefinition, AgentToolResult, Capability, EventTarget, JsonValue, Parser, Result, TaskContext, TaskFailure, TaskOutcome, TaskType, Usage, WorkflowDefinition } from './types.ts'
 import { createHash } from 'node:crypto'
+import { DIRECTION_SYSTEM_PROMPT, directionHoldsAutomation, directionShortCircuitsStage2, formatDirectionLines, parseDirectionPayload, parseStoredDirection } from './direction.ts'
+import { COMPILED_SPECIALIZED_CHECKS, planPullRequestReview, SANITY_ROLE_PROMPT, SPECIALIZED_CHECK_IDS } from './gate.ts'
 import { combineMergeRisk, DEFAULT_MERGE_RISK_POLICY, matchesGlob, mergeRiskFloor } from './merge-risk.ts'
+import { formatProjectValuesContext } from './project-values.ts'
+import { DEFAULT_REPO_GATE_CONFIG } from './repo-config.ts'
 import { createReviewProofRunner } from './review-proof.ts'
 import { err, isJsonValue, ok } from './types.ts'
 import { captureWorkspaceStatus, createWorkspaceReviewTools, verifyWorkspaceClean } from './workspace.ts'
@@ -73,6 +80,21 @@ export interface ReviewProofSummary {
   status: 'Passed' | 'Failed' | 'TimedOut' | 'LaunchFailed'
 }
 
+export interface ReviewPlanSummary {
+  checksRun: PlannedCheckId[]
+  skippedByGate: boolean
+  skipReason: string | null
+  shortCircuitedByDirection: boolean
+  mergeProofEligible: boolean
+}
+
+export interface DirectionTaskOutput {
+  skipped: boolean
+  shortCircuitStage2: boolean
+  mode: DirectionMode
+  assessment: DirectionAssessment | null
+}
+
 export interface ReviewReport {
   headSha: string
   baseSha: string
@@ -89,6 +111,9 @@ export interface ReviewReport {
   premise?: ReviewPremise
   mergeRisk?: MergeRisk
   proof?: ReviewProofSummary
+  direction?: DirectionAssessment
+  directionMode?: DirectionMode
+  plan?: ReviewPlanSummary
 }
 
 export interface ReviewWorkspaceLease {
@@ -103,6 +128,7 @@ export interface ReviewDependencies {
   previousReview?: (context: TaskContext) => Promise<PreviousReview | null>
   prepareWorkspace?: (repository: string, target: Extract<EventTarget, { _tag: 'PullRequest' }>, signal: AbortSignal) => Promise<Result<ReviewWorkspaceLease | null>>
   loadRepoContext?: (repository: string, signal: AbortSignal) => Promise<Result<LoadedRepoContext>>
+  loadProjectValues?: (repository: string, signal: AbortSignal) => Promise<Result<ProjectValuesContext>>
 }
 
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -529,16 +555,110 @@ function parseProofSummary(value: unknown): Result<ReviewProofSummary | undefine
   return ok({ sourceSha256: value.sourceSha256, sandboxMode: value.sandboxMode as ReviewProofSummary['sandboxMode'], status: value.status as ReviewProofSummary['status'] })
 }
 
+const PLANNED_CHECK_IDS = new Set<string>(['direction', 'sanity', 'adversarial', ...SPECIALIZED_CHECK_IDS])
+const DIRECTION_MODES = new Set<string>(['off', 'shadow', 'live'])
+
+function isPlannedCheckId(value: unknown): value is PlannedCheckId {
+  return typeof value === 'string' && PLANNED_CHECK_IDS.has(value)
+}
+
+function parsePlannedCheck(value: unknown): Result<PlannedCheck> {
+  if (!object(value) || !isPlannedCheckId(value.id) || (value.stage !== 1 && value.stage !== 2)
+    || (value.mode !== 'shadow' && value.mode !== 'live') || !text(value.reason, 500) || !value.reason.trim()
+    || !Array.isArray(value.matchedPaths) || value.matchedPaths.length > 3000 || value.matchedPaths.some(path => !boundedPath(path))
+    || (value.metrics !== undefined && (!Array.isArray(value.metrics) || value.metrics.length > 12 || value.metrics.some(metric => !text(metric, 64) || !metric.trim())))) {
+    return invalid('A planned check entry is invalid.')
+  }
+  return ok({
+    id: value.id,
+    stage: value.stage,
+    mode: value.mode,
+    reason: value.reason.trim(),
+    matchedPaths: value.matchedPaths as string[],
+    ...(value.metrics !== undefined ? { metrics: value.metrics as string[] } : {}),
+  })
+}
+
+function parseReviewPlan(value: unknown): Result<ReviewPlan> {
+  if (!object(value) || !sha(value.headSha) || typeof value.skipAll !== 'boolean'
+    || !(value.skipReason === null || (text(value.skipReason, 500) && value.skipReason.trim().length > 0))
+    || typeof value.runDirection !== 'boolean' || !DIRECTION_MODES.has(String(value.directionMode))
+    || !Array.isArray(value.stage1) || value.stage1.length > 4
+    || !Array.isArray(value.stage2) || value.stage2.length > 12
+    || typeof value.mergeProofEligible !== 'boolean') {
+    return invalid('The review gate plan is invalid.')
+  }
+  const stage1: PlannedCheck[] = []
+  for (const item of value.stage1) {
+    const parsed = parsePlannedCheck(item)
+    if (parsed._tag === 'Err')
+      return parsed
+    stage1.push(parsed.value)
+  }
+  const stage2: PlannedCheck[] = []
+  for (const item of value.stage2) {
+    const parsed = parsePlannedCheck(item)
+    if (parsed._tag === 'Err')
+      return parsed
+    stage2.push(parsed.value)
+  }
+  return ok({
+    headSha: value.headSha,
+    skipAll: value.skipAll,
+    skipReason: value.skipReason === null ? null : value.skipReason.trim(),
+    runDirection: value.runDirection,
+    directionMode: value.directionMode as DirectionMode,
+    stage1,
+    stage2,
+    mergeProofEligible: value.mergeProofEligible,
+  })
+}
+
+function parseDirectionTaskOutput(value: unknown): Result<DirectionTaskOutput> {
+  if (!object(value) || typeof value.skipped !== 'boolean' || typeof value.shortCircuitStage2 !== 'boolean'
+    || !DIRECTION_MODES.has(String(value.mode))) {
+    return invalid('The direction task output is invalid.')
+  }
+  if (value.assessment === null)
+    return ok({ skipped: value.skipped, shortCircuitStage2: value.shortCircuitStage2, mode: value.mode as DirectionMode, assessment: null })
+  const assessment = parseStoredDirection(value.assessment)
+  if (assessment._tag === 'Err')
+    return assessment
+  return ok({ skipped: value.skipped, shortCircuitStage2: value.shortCircuitStage2, mode: value.mode as DirectionMode, assessment: assessment.value })
+}
+
+function parseReviewPlanSummary(value: unknown): Result<ReviewPlanSummary | undefined> {
+  if (value === undefined)
+    return ok(undefined)
+  if (!object(value) || !Array.isArray(value.checksRun) || value.checksRun.length > 16 || value.checksRun.some(id => !isPlannedCheckId(id))
+    || typeof value.skippedByGate !== 'boolean'
+    || !(value.skipReason === null || (text(value.skipReason, 500) && value.skipReason.trim().length > 0))
+    || typeof value.shortCircuitedByDirection !== 'boolean'
+    || typeof value.mergeProofEligible !== 'boolean') {
+    return invalid('The review plan summary is invalid.')
+  }
+  return ok({
+    checksRun: value.checksRun as PlannedCheckId[],
+    skippedByGate: value.skippedByGate,
+    skipReason: value.skipReason === null ? null : value.skipReason.trim(),
+    shortCircuitedByDirection: value.shortCircuitedByDirection,
+    mergeProofEligible: value.mergeProofEligible,
+  })
+}
+
 interface ReviewOutput {
   candidates: ReviewCandidate[]
   reviewers: number
   premise?: ReviewPremise
   mergeRiskClaim?: MergeRisk
   proof?: ReviewProofSummary
+  checksRun?: PlannedCheckId[]
+  skippedByGate?: boolean
+  shortCircuitedByDirection?: boolean
 }
 
 function parseReviewOutput(value: unknown): Result<ReviewOutput> {
-  if (!object(value) || !integer(value.reviewers, 0, 4))
+  if (!object(value) || !integer(value.reviewers, 0, 12))
     return invalid('The reviewer result is invalid.')
   const candidates = parseReviewCandidates(value.candidates)
   if (candidates._tag === 'Err')
@@ -552,23 +672,45 @@ function parseReviewOutput(value: unknown): Result<ReviewOutput> {
   const proof = parseProofSummary(value.proof)
   if (proof._tag === 'Err')
     return proof
+  if (value.checksRun !== undefined && (!Array.isArray(value.checksRun) || value.checksRun.length > 16 || value.checksRun.some(id => !isPlannedCheckId(id))))
+    return invalid('Reviewer checksRun list is invalid.')
+  if (value.skippedByGate !== undefined && typeof value.skippedByGate !== 'boolean')
+    return invalid('Reviewer skippedByGate must be boolean.')
+  if (value.shortCircuitedByDirection !== undefined && typeof value.shortCircuitedByDirection !== 'boolean')
+    return invalid('Reviewer shortCircuitedByDirection must be boolean.')
   return ok({
     candidates: candidates.value,
     reviewers: value.reviewers,
     ...(premise.value === undefined ? {} : { premise: premise.value }),
     ...(mergeRiskClaim.value === undefined ? {} : { mergeRiskClaim: mergeRiskClaim.value }),
     ...(proof.value === undefined ? {} : { proof: proof.value }),
+    ...(value.checksRun === undefined ? {} : { checksRun: value.checksRun as PlannedCheckId[] }),
+    ...(value.skippedByGate === undefined ? {} : { skippedByGate: value.skippedByGate }),
+    ...(value.shortCircuitedByDirection === undefined ? {} : { shortCircuitedByDirection: value.shortCircuitedByDirection }),
   })
 }
 
-function parseVerifyInput(value: unknown): Result<{ snapshot: ReviewSelection, review: ReviewOutput }> {
+function parseVerifyInput(value: unknown): Result<{ snapshot: ReviewSelection, review: ReviewOutput, plan?: ReviewPlan, direction?: DirectionTaskOutput }> {
   if (!object(value))
     return invalid('Verification input must contain a snapshot and reviewer result.')
   const snapshot = parseSelection(value.snapshot)
   if (snapshot._tag === 'Err')
     return snapshot
   const review = parseReviewOutput(value.review)
-  return review._tag === 'Err' ? review : ok({ snapshot: snapshot.value, review: review.value })
+  if (review._tag === 'Err')
+    return review
+  const plan = value.plan === undefined ? ok(undefined) : parseReviewPlan(value.plan)
+  if (plan._tag === 'Err')
+    return plan
+  const direction = value.direction === undefined ? ok(undefined) : parseDirectionTaskOutput(value.direction)
+  if (direction._tag === 'Err')
+    return direction
+  return ok({
+    snapshot: snapshot.value,
+    review: review.value,
+    ...(plan.value === undefined ? {} : { plan: plan.value }),
+    ...(direction.value === undefined ? {} : { direction: direction.value }),
+  })
 }
 
 function parseReport(value: unknown): Result<ReviewReport> {
@@ -593,6 +735,14 @@ function parseReport(value: unknown): Result<ReviewReport> {
   const proof = parseProofSummary(value.proof)
   if (proof._tag === 'Err')
     return proof
+  const direction = value.direction === undefined ? ok(undefined) : parseStoredDirection(value.direction)
+  if (direction._tag === 'Err')
+    return direction
+  if (value.directionMode !== undefined && !DIRECTION_MODES.has(String(value.directionMode)))
+    return invalid('The review direction mode is invalid.')
+  const plan = parseReviewPlanSummary(value.plan)
+  if (plan._tag === 'Err')
+    return plan
   const scope = parseReviewScope(value.scope)
   if (scope._tag === 'Err')
     return scope
@@ -601,8 +751,9 @@ function parseReport(value: unknown): Result<ReviewReport> {
     || JSON.stringify(value.fingerprints) !== JSON.stringify(findings.map(finding => finding.fingerprint))) {
     return invalid('The review findings do not match their fingerprints.')
   }
+  const directionActionable = value.directionMode === 'live' && direction.value?._tag === 'Misaligned'
   if ((value.coverage === 'complete' && (value.omittedFiles !== 0 || value.omittedFindings !== 0))
-    || (value.outcome === 'actionable') !== (findings.length > 0)
+    || (value.outcome === 'actionable') !== (findings.length > 0 || directionActionable)
     || (value.outcome === 'clean' && value.coverage !== 'complete')
     || (value.outcome === 'incomplete' && value.coverage !== 'incomplete')
     || value.repeated !== findings.filter(finding => (value.previousFingerprints as string[]).includes(finding.fingerprint)).length) {
@@ -798,6 +949,111 @@ function repoGuidanceSuffix(context: LoadedRepoContext | null): string {
   return parts.length ? `\n\n${parts.join('\n\n')}` : ''
 }
 
+interface GateInput {
+  snapshot: ReviewSelection
+}
+
+function parseGateInput(value: unknown): Result<GateInput> {
+  if (!object(value))
+    return invalid('Gate input must contain a snapshot.')
+  const snapshot = parseSelection(value.snapshot)
+  return snapshot._tag === 'Err' ? snapshot : ok({ snapshot: snapshot.value })
+}
+
+interface DirectionInput {
+  snapshot: ReviewSelection
+  plan: ReviewPlan
+  maxOutputTokens: number
+}
+
+function parseDirectionInput(value: unknown): Result<DirectionInput> {
+  if (!object(value))
+    return invalid('Direction input must contain a snapshot and gate plan.')
+  const snapshot = parseSelection(value.snapshot)
+  if (snapshot._tag === 'Err')
+    return snapshot
+  const plan = parseReviewPlan(value.plan)
+  if (plan._tag === 'Err')
+    return plan
+  if (value.maxOutputTokens !== undefined && !integer(value.maxOutputTokens, 256, 4096))
+    return invalid('Direction maxOutputTokens must be an integer from 256 to 4096.')
+  return ok({
+    snapshot: snapshot.value,
+    plan: plan.value,
+    maxOutputTokens: (value.maxOutputTokens as number | undefined) ?? 1536,
+  })
+}
+
+interface PlannedReviewInput {
+  snapshot: ReviewSelection
+  plan: ReviewPlan
+  direction?: DirectionTaskOutput
+  roles: string[]
+  maxFindings: number
+  maxOutputTokens: number
+  maxParallelReviewers: number
+}
+
+function parsePlannedReviewInput(value: unknown): Result<PlannedReviewInput> {
+  if (!object(value))
+    return invalid('Planned review input must contain a snapshot and gate plan.')
+  const snapshot = parseSelection(value.snapshot)
+  if (snapshot._tag === 'Err')
+    return snapshot
+  const plan = parseReviewPlan(value.plan)
+  if (plan._tag === 'Err')
+    return plan
+  const direction = value.direction === undefined ? ok(undefined) : parseDirectionTaskOutput(value.direction)
+  if (direction._tag === 'Err')
+    return direction
+  const roles = value.roles ?? ['correctness', 'security']
+  if (!Array.isArray(roles) || roles.length < 1 || roles.length > 4 || roles.some(role => !['correctness', 'security', 'regression', 'maintainability'].includes(role))
+    || new Set(roles).size !== roles.length
+    || (value.maxFindings !== undefined && !integer(value.maxFindings, 1, 50))
+    || (value.maxOutputTokens !== undefined && !integer(value.maxOutputTokens, 256, 8192))
+    || (value.maxParallelReviewers !== undefined && !integer(value.maxParallelReviewers, 1, 4))) {
+    return invalid('Planned reviewer roles, finding limits, or token limits are invalid.')
+  }
+  return ok({
+    snapshot: snapshot.value,
+    plan: plan.value,
+    ...(direction.value === undefined ? {} : { direction: direction.value }),
+    roles: roles as string[],
+    maxFindings: (value.maxFindings as number | undefined) ?? 20,
+    maxOutputTokens: (value.maxOutputTokens as number | undefined) ?? 4096,
+    maxParallelReviewers: (value.maxParallelReviewers as number | undefined) ?? 2,
+  })
+}
+
+function directionEvidence(snapshot: ReviewSelection) {
+  let remainingPatchChars = 24_000
+  const files = snapshot.files.map((file) => {
+    const deltas = file.additions !== undefined && file.deletions !== undefined
+      ? { additions: file.additions, deletions: file.deletions }
+      : countPatchDeltas(file.patch)
+    const patch = file.patch && remainingPatchChars > 0
+      ? file.patch.slice(0, remainingPatchChars)
+      : null
+    if (patch)
+      remainingPatchChars -= patch.length
+    return {
+      path: file.path,
+      ...(file.previousPath === undefined ? {} : { previousPath: file.previousPath }),
+      status: file.status,
+      additions: deltas.additions,
+      deletions: deltas.deletions,
+      ...(patch ? { patch } : {}),
+    }
+  })
+  return {
+    headSha: snapshot.headSha,
+    baseSha: snapshot.baseSha,
+    title: snapshot.title,
+    body: snapshot.body.slice(0, 4_000),
+    files,
+  }
+}
+
 function renderFindingComment(finding: ReviewFinding): string {
   const suggestionBlock = finding.suggestion ? `\n\n\`\`\`suggestion\n${finding.suggestion}\n\`\`\`` : ''
   return `**${finding.title}** (${finding.severity}, ${finding.confidence}% confidence)\n\n${finding.body}\n\nEvidence: ${finding.evidence.replace(/`/g, '\\`')}${suggestionBlock}`
@@ -810,23 +1066,19 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     const selected = await selectSnapshot(dependencies, context, input)
     return selected._tag === 'Err' ? { _tag: 'Failed', error: selected.error } : { _tag: 'Succeeded', output: json(selected.value) }
   })
-  const adversarial = makeTask('review.adversarial', ['agent:invoke'], parseReviewInput, outputParser(parseReviewOutput), async (context, input) => {
-    const loadedRepo = dependencies.loadRepoContext ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal) : ok(null)
-    if (loadedRepo._tag === 'Err')
-      return { _tag: 'Failed', error: loadedRepo.error }
-    const repoContext = loadedRepo.value
-    const ignorePatterns = repoContext?.config.review.ignorePaths ?? []
-    const filteredSnapshot: ReviewSelection = ignorePatterns.length > 0
-      ? { ...input.snapshot, files: input.snapshot.files.filter(file => !ignorePatterns.some(pattern => matchesGlob(pattern, file.path))) }
-      : input.snapshot
-    if (!filteredSnapshot.files.some(file => file.patch))
-      return { _tag: 'Succeeded', output: { candidates: [], reviewers: 0 }, usage: zeroUsage() }
 
+  async function runAdversarialPass(
+    context: TaskContext,
+    filteredSnapshot: ReviewSelection,
+    repoContext: LoadedRepoContext | null,
+    options: { roles: string[], maxFindings: number, maxOutputTokens: number, maxParallelReviewers: number },
+    initialUsage: Usage,
+  ): Promise<{ _tag: 'Ok', candidates: ReviewCandidate[], reviewers: number, premise?: ReviewPremise, mergeRiskClaim?: MergeRisk, proof?: ReviewProofSummary, usage: Usage } | { _tag: 'Err', error: TaskFailure, usage: Usage }> {
     const lease = dependencies.prepareWorkspace && context.event.target._tag === 'PullRequest'
       ? await dependencies.prepareWorkspace(context.event.repository.fullName, context.event.target, context.signal)
       : ok(null)
     if (lease._tag === 'Err')
-      return { _tag: 'Failed', error: lease.error }
+      return { _tag: 'Err', error: lease.error, usage: initialUsage }
 
     const baselineStatus = lease.value ? await captureWorkspaceStatus(lease.value.path) : ok('')
     if (baselineStatus._tag === 'Err') {
@@ -864,25 +1116,25 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       ? `You have read-only workspace tools (\`review_read\`, \`review_search\`${proofRunner ? ', and one `review_proof` invocation' : ''}). Inspect callers outside the diff when needed. Never modify files.`
       : inertInstructions
 
-    let usage = zeroUsage()
+    let usage = initialUsage
     const candidates: ReviewCandidate[] = []
     let premise: ReviewPremise | undefined
     let mergeRiskClaim: MergeRisk | undefined
     try {
       // Each bounded batch reserves input and output tokens before it invokes a provider.
-      for (let offset = 0; offset < input.roles.length; offset += input.maxParallelReviewers) {
-        const roles = input.roles.slice(offset, offset + input.maxParallelReviewers)
+      for (let offset = 0; offset < options.roles.length; offset += options.maxParallelReviewers) {
+        const roles = options.roles.slice(offset, offset + options.maxParallelReviewers)
         const planned = await reserveTurns(context, roles.map(role => ({
           messages: [
-            { role: 'system', content: `${toolNotice}\n${githubCommentStyle}\nReview as a ${role} specialist. Report only concrete defects introduced by the diff. In each finding, name the defect, say when it occurs, and explain what breaks. Return JSON {"premise":{"verdict":"sound","reason":"short reason"},"mergeRisk":{"verdict":"contained","reason":"short reason"},"findings":[{"path":"file","side":"RIGHT","line":1,"title":"short title","body":"concrete trigger and impact","evidence":"exact changed source text","severity":"high","confidence":90,"impact":85,"suggestion":"optional single-hunk replacement line(s) without backtick fences"}]}. premise, mergeRisk, impact, and suggestion are optional. Allowed sides: LEFT, RIGHT. Allowed severities: critical, high, medium, low. Allowed mergeRisk verdicts: contained, reviewable, sensitive. Use an empty findings array when there are no actionable findings. Do not report style preferences. Maximum ${input.maxFindings} findings.${guidance}` },
+            { role: 'system', content: `${toolNotice}\n${githubCommentStyle}\nReview as a ${role} specialist. Report only concrete defects introduced by the diff. In each finding, name the defect, say when it occurs, and explain what breaks. Return JSON {"premise":{"verdict":"sound","reason":"short reason"},"mergeRisk":{"verdict":"contained","reason":"short reason"},"findings":[{"path":"file","side":"RIGHT","line":1,"title":"short title","body":"concrete trigger and impact","evidence":"exact changed source text","severity":"high","confidence":90,"impact":85,"suggestion":"optional single-hunk replacement line(s) without backtick fences"}]}. premise, mergeRisk, impact, and suggestion are optional. Allowed sides: LEFT, RIGHT. Allowed severities: critical, high, medium, low. Allowed mergeRisk verdicts: contained, reviewable, sensitive. Use an empty findings array when there are no actionable findings. Do not report style preferences. Maximum ${options.maxFindings} findings.${guidance}` },
             { role: 'user', content: JSON.stringify(reviewEvidence(filteredSnapshot)) },
           ],
-          maxOutputTokens: input.maxOutputTokens,
+          maxOutputTokens: options.maxOutputTokens,
           ...(lease.value ? { workspace: lease.value.path } : {}),
           ...(toolBundle ? { tools: toolBundle.tools, onToolCall: toolBundle.onToolCall, maxToolSteps: 8 } : {}),
         })), usage, inputTokenOverhead)
         if (planned._tag === 'Err')
-          return { _tag: 'Failed', error: planned.error, usage }
+          return { _tag: 'Err', error: planned.error, usage }
         const results = await Promise.all(planned.value.map(async (request, index) => ({ role: roles[index]!, result: await generateReservedTurn(context, dependencies.provider, request) })))
         let failure: TaskFailure | null = null
         for (const { role, result } of results) {
@@ -896,7 +1148,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
           const findings = object(response) && Array.isArray(response.findings)
             ? parseReviewCandidates(response.findings.map((finding, index) => object(finding) ? { ...finding, id: `${role}-${index}` } : finding))
             : invalid('The agent provider returned invalid review JSON.')
-          if (findings._tag === 'Err' || findings.value.length > input.maxFindings) {
+          if (findings._tag === 'Err' || findings.value.length > options.maxFindings) {
             failure ??= { _tag: 'Permanent', message: 'The agent provider returned invalid or excessive review findings.' }
           }
           else {
@@ -914,12 +1166,12 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
           }
         }
         if (failure)
-          return { _tag: 'Failed', error: failure, usage }
+          return { _tag: 'Err', error: failure, usage }
       }
       if (lease.value) {
         const clean = await verifyWorkspaceClean(lease.value.path, baselineStatus.value)
         if (clean._tag === 'Err')
-          return { _tag: 'Failed', error: clean.error, usage }
+          return { _tag: 'Err', error: clean.error, usage }
       }
     }
     finally {
@@ -931,10 +1183,283 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       ? { sourceSha256: receipt.sourceSha256, sandboxMode: receipt.sandboxMode, status: receipt.outcome._tag }
       : undefined
     return {
+      _tag: 'Ok',
+      candidates,
+      reviewers: options.roles.length,
+      ...(premise === undefined ? {} : { premise }),
+      ...(mergeRiskClaim === undefined ? {} : { mergeRiskClaim }),
+      ...(proof === undefined ? {} : { proof }),
+      usage,
+    }
+  }
+
+  const gate = makeTask('review.gate', [], parseGateInput, outputParser(parseReviewPlan), async (context, input) => {
+    const loadedRepo = dependencies.loadRepoContext ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal) : ok(null)
+    if (loadedRepo._tag === 'Err')
+      return { _tag: 'Failed', error: loadedRepo.error }
+    const repoContext = loadedRepo.value
+    const ignorePatterns = repoContext?.config.review.ignorePaths ?? []
+    const files = (ignorePatterns.length > 0
+      ? input.snapshot.files.filter(file => !ignorePatterns.some(pattern => matchesGlob(pattern, file.path)))
+      : input.snapshot.files
+    ).map((file) => {
+      const deltas = file.additions !== undefined && file.deletions !== undefined
+        ? { additions: file.additions, deletions: file.deletions }
+        : countPatchDeltas(file.patch)
+      return {
+        path: file.path,
+        status: file.status,
+        additions: deltas.additions,
+        deletions: deltas.deletions,
+        ...(file.previousPath === undefined ? {} : { previousPath: file.previousPath }),
+      }
+    })
+    const plan = planPullRequestReview({
+      headSha: input.snapshot.headSha,
+      title: input.snapshot.title,
+      files,
+      gate: repoContext?.config.gate ?? DEFAULT_REPO_GATE_CONFIG,
+      checks: repoContext?.config.checks ?? [],
+      mergeRiskPolicy: repoContext?.config.review.mergeRisk ?? DEFAULT_MERGE_RISK_POLICY,
+    })
+    return { _tag: 'Succeeded', output: json(plan), usage: zeroUsage() }
+  })
+
+  const direction = makeTask('review.direction', ['agent:invoke'], parseDirectionInput, outputParser(parseDirectionTaskOutput), async (context, input) => {
+    if (input.plan.skipAll || !input.plan.runDirection || input.plan.directionMode === 'off') {
+      const skipped: DirectionTaskOutput = {
+        skipped: true,
+        shortCircuitStage2: false,
+        mode: input.plan.directionMode,
+        assessment: null,
+      }
+      return { _tag: 'Succeeded', output: json(skipped), usage: zeroUsage() }
+    }
+    const loadedValues = dependencies.loadProjectValues
+      ? await dependencies.loadProjectValues(context.event.repository.fullName, context.signal)
+      : ok(null)
+    if (loadedValues._tag === 'Err')
+      return { _tag: 'Failed', error: loadedValues.error }
+    const values = loadedValues.value
+    const valuesPrompt = formatProjectValuesContext(values)
+    const response = await generateTurn(context, dependencies.provider, {
+      messages: [
+        { role: 'system', content: `${inertInstructions}\n${DIRECTION_SYSTEM_PROMPT}${valuesPrompt ? `\n\n${valuesPrompt}` : ''}` },
+        { role: 'user', content: JSON.stringify(directionEvidence(input.snapshot)) },
+      ],
+      maxOutputTokens: input.maxOutputTokens,
+    }, inputTokenOverhead)
+    if (response._tag === 'Err')
+      return { _tag: 'Failed', error: response.error, usage: failureUsage(response.error) }
+    const parsed = parseDirectionPayload(parseJsonResponse(response.value.text), values?.valuesSource)
+    if (parsed._tag === 'Err')
+      return failed(`The agent provider returned invalid direction JSON: ${parsed.error.message}`, response.value.usage)
+    const output: DirectionTaskOutput = {
+      skipped: false,
+      shortCircuitStage2: directionShortCircuitsStage2(parsed.value, input.plan.directionMode),
+      mode: input.plan.directionMode,
+      assessment: parsed.value,
+    }
+    return { _tag: 'Succeeded', output: json(output), usage: response.value.usage }
+  })
+
+  const adversarial = makeTask('review.adversarial', ['agent:invoke'], parseReviewInput, outputParser(parseReviewOutput), async (context, input) => {
+    const loadedRepo = dependencies.loadRepoContext ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal) : ok(null)
+    if (loadedRepo._tag === 'Err')
+      return { _tag: 'Failed', error: loadedRepo.error }
+    const repoContext = loadedRepo.value
+    const ignorePatterns = repoContext?.config.review.ignorePaths ?? []
+    const filteredSnapshot: ReviewSelection = ignorePatterns.length > 0
+      ? { ...input.snapshot, files: input.snapshot.files.filter(file => !ignorePatterns.some(pattern => matchesGlob(pattern, file.path))) }
+      : input.snapshot
+    if (!filteredSnapshot.files.some(file => file.patch))
+      return { _tag: 'Succeeded', output: { candidates: [], reviewers: 0 }, usage: zeroUsage() }
+
+    const pass = await runAdversarialPass(context, filteredSnapshot, repoContext, {
+      roles: input.roles,
+      maxFindings: input.maxFindings,
+      maxOutputTokens: input.maxOutputTokens,
+      maxParallelReviewers: input.maxParallelReviewers,
+    }, zeroUsage())
+    if (pass._tag === 'Err')
+      return { _tag: 'Failed', error: pass.error, usage: pass.usage }
+    return {
+      _tag: 'Succeeded',
+      output: json({
+        candidates: pass.candidates,
+        reviewers: pass.reviewers,
+        ...(pass.premise === undefined ? {} : { premise: pass.premise }),
+        ...(pass.mergeRiskClaim === undefined ? {} : { mergeRiskClaim: pass.mergeRiskClaim }),
+        ...(pass.proof === undefined ? {} : { proof: pass.proof }),
+      }),
+      usage: pass.usage,
+    }
+  })
+
+  const planned = makeTask('review.planned', ['agent:invoke'], parsePlannedReviewInput, outputParser(parseReviewOutput), async (context, input) => {
+    const checksRun: PlannedCheckId[] = input.direction && !input.direction.skipped && input.direction.assessment ? ['direction'] : []
+    if (input.plan.skipAll) {
+      return {
+        _tag: 'Succeeded',
+        output: json({
+          candidates: [],
+          reviewers: 0,
+          checksRun,
+          skippedByGate: true,
+          shortCircuitedByDirection: false,
+        }),
+        usage: zeroUsage(),
+      }
+    }
+    if (input.direction?.shortCircuitStage2) {
+      return {
+        _tag: 'Succeeded',
+        output: json({
+          candidates: [],
+          reviewers: 0,
+          checksRun,
+          skippedByGate: false,
+          shortCircuitedByDirection: true,
+        }),
+        usage: zeroUsage(),
+      }
+    }
+
+    const loadedRepo = dependencies.loadRepoContext ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal) : ok(null)
+    if (loadedRepo._tag === 'Err')
+      return { _tag: 'Failed', error: loadedRepo.error }
+    const repoContext = loadedRepo.value
+    const ignorePatterns = repoContext?.config.review.ignorePaths ?? []
+    const filteredSnapshot: ReviewSelection = ignorePatterns.length > 0
+      ? { ...input.snapshot, files: input.snapshot.files.filter(file => !ignorePatterns.some(pattern => matchesGlob(pattern, file.path))) }
+      : input.snapshot
+    if (!filteredSnapshot.files.some(file => file.patch)) {
+      return {
+        _tag: 'Succeeded',
+        output: json({
+          candidates: [],
+          reviewers: 0,
+          checksRun,
+          skippedByGate: false,
+          shortCircuitedByDirection: false,
+        }),
+        usage: zeroUsage(),
+      }
+    }
+
+    let usage = zeroUsage()
+    const candidates: ReviewCandidate[] = []
+    let reviewers = 0
+    let premise: ReviewPremise | undefined
+    let mergeRiskClaim: MergeRisk | undefined
+    let proof: ReviewProofSummary | undefined
+    const guidance = repoGuidanceSuffix(repoContext)
+
+    for (const check of input.plan.stage2) {
+      if (check.id === 'adversarial') {
+        const roles = repoContext?.config.review.roles.length ? repoContext.config.review.roles : input.roles
+        const pass = await runAdversarialPass(context, filteredSnapshot, repoContext, {
+          roles,
+          maxFindings: input.maxFindings,
+          maxOutputTokens: input.maxOutputTokens,
+          maxParallelReviewers: input.maxParallelReviewers,
+        }, usage)
+        if (pass._tag === 'Err')
+          return { _tag: 'Failed', error: pass.error, usage: pass.usage }
+        usage = pass.usage
+        reviewers += pass.reviewers
+        candidates.push(...pass.candidates)
+        if (pass.premise && (!premise || pass.premise.verdict === 'wrong'))
+          premise = pass.premise
+        if (pass.mergeRiskClaim)
+          mergeRiskClaim = mergeRiskClaim ? combineMergeRisk(mergeRiskClaim, pass.mergeRiskClaim) : pass.mergeRiskClaim
+        if (pass.proof)
+          proof = pass.proof
+        checksRun.push('adversarial')
+        continue
+      }
+
+      if (check.id === 'sanity') {
+        const reserved = await reserveTurns(context, [{
+          messages: [
+            { role: 'system', content: `${inertInstructions}\n${githubCommentStyle}\n${SANITY_ROLE_PROMPT}\nReturn JSON {"mergeRisk":{"verdict":"contained","reason":"short reason"},"findings":[{"path":"file","side":"RIGHT","line":1,"title":"short title","body":"concrete trigger and impact","evidence":"exact changed source text","severity":"high","confidence":90,"impact":85,"suggestion":"optional single-hunk replacement line(s) without backtick fences"}]}. mergeRisk, impact, and suggestion are optional. Use an empty findings array when there are no actionable findings. Maximum ${input.maxFindings} findings.${guidance}` },
+            { role: 'user', content: JSON.stringify(reviewEvidence(filteredSnapshot)) },
+          ],
+          maxOutputTokens: Math.min(input.maxOutputTokens, 2048),
+        }], usage, inputTokenOverhead)
+        if (reserved._tag === 'Err')
+          return { _tag: 'Failed', error: reserved.error, usage }
+        const result = await generateReservedTurn(context, dependencies.provider, reserved.value[0]!)
+        if (result._tag === 'Err')
+          return { _tag: 'Failed', error: result.error, usage: addUsage(usage, failureUsage(result.error)) }
+        usage = addUsage(usage, result.value.usage)
+        const response = parseJsonResponse(result.value.text)
+        const findings = object(response) && Array.isArray(response.findings)
+          ? parseReviewCandidates(response.findings.map((finding, index) => object(finding) ? { ...finding, id: `sanity-${index}` } : finding))
+          : invalid('The agent provider returned invalid sanity review JSON.')
+        if (findings._tag === 'Err' || findings.value.length > input.maxFindings)
+          return failed('The agent provider returned invalid or excessive sanity review findings.', usage)
+        candidates.push(...findings.value)
+        if (object(response)) {
+          const parsedRisk = parseMergeRiskValue(response.mergeRisk)
+          if (parsedRisk._tag === 'Ok' && parsedRisk.value)
+            mergeRiskClaim = mergeRiskClaim ? combineMergeRisk(mergeRiskClaim, parsedRisk.value) : parsedRisk.value
+        }
+        reviewers += 1
+        checksRun.push('sanity')
+        continue
+      }
+
+      if (check.id === 'direction')
+        continue
+
+      const definition = COMPILED_SPECIALIZED_CHECKS[check.id]
+      const matchedSet = new Set(check.matchedPaths)
+      const scopedFiles = filteredSnapshot.files.filter(file => matchedSet.has(file.path) && file.patch !== null)
+      if (scopedFiles.length === 0)
+        continue
+      const scopedSnapshot: ReviewSelection = { ...filteredSnapshot, files: scopedFiles }
+      const metrics = check.metrics?.length ? check.metrics : [...definition.defaultMetrics]
+      const reserved = await reserveTurns(context, [{
+        messages: [
+          { role: 'system', content: `${inertInstructions}\n${githubCommentStyle}\n${definition.focusPrompt(metrics)}\nReturn JSON {"mergeRisk":{"verdict":"contained","reason":"short reason"},"findings":[{"path":"file","side":"RIGHT","line":1,"title":"short title","body":"concrete trigger and impact","evidence":"exact changed source text","severity":"high","confidence":90,"impact":85,"suggestion":"optional single-hunk replacement line(s) without backtick fences"}]}. mergeRisk, impact, and suggestion are optional. Allowed sides: LEFT, RIGHT. Allowed severities: critical, high, medium, low. Use an empty findings array when there are no actionable findings. Maximum ${input.maxFindings} findings.${guidance}` },
+          { role: 'user', content: JSON.stringify(reviewEvidence(scopedSnapshot)) },
+        ],
+        maxOutputTokens: Math.min(input.maxOutputTokens, 3072),
+      }], usage, inputTokenOverhead)
+      if (reserved._tag === 'Err')
+        return { _tag: 'Failed', error: reserved.error, usage }
+      const result = await generateReservedTurn(context, dependencies.provider, reserved.value[0]!)
+      if (result._tag === 'Err')
+        return { _tag: 'Failed', error: result.error, usage: addUsage(usage, failureUsage(result.error)) }
+      usage = addUsage(usage, result.value.usage)
+      const response = parseJsonResponse(result.value.text)
+      const findings = object(response) && Array.isArray(response.findings)
+        ? parseReviewCandidates(response.findings.map((finding, index) => object(finding) ? { ...finding, id: `${check.id}-${index}` } : finding))
+        : invalid(`The agent provider returned invalid ${check.id} review JSON.`)
+      if (findings._tag === 'Err' || findings.value.length > input.maxFindings)
+        return failed(`The agent provider returned invalid or excessive ${check.id} findings.`, usage)
+      // Shadow-mode specialized checks execute for telemetry without mutating actionable findings or mergeRisk.
+      if (check.mode === 'live') {
+        candidates.push(...findings.value)
+        if (object(response)) {
+          const parsedRisk = parseMergeRiskValue(response.mergeRisk)
+          if (parsedRisk._tag === 'Ok' && parsedRisk.value)
+            mergeRiskClaim = mergeRiskClaim ? combineMergeRisk(mergeRiskClaim, parsedRisk.value) : parsedRisk.value
+        }
+      }
+      reviewers += 1
+      checksRun.push(check.id)
+    }
+
+    return {
       _tag: 'Succeeded',
       output: json({
         candidates,
-        reviewers: input.roles.length,
+        reviewers,
+        checksRun,
+        skippedByGate: false,
+        shortCircuitedByDirection: false,
         ...(premise === undefined ? {} : { premise }),
         ...(mergeRiskClaim === undefined ? {} : { mergeRiskClaim }),
         ...(proof === undefined ? {} : { proof }),
@@ -942,6 +1467,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       usage,
     }
   })
+
   const verify = makeTask('review.verify', ['agent:invoke'], parseVerifyInput, outputParser(parseReport), async (context, input) => {
     const loadedRepo = dependencies.loadRepoContext ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal) : ok(null)
     if (loadedRepo._tag === 'Err')
@@ -1001,12 +1527,27 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       }
     }), mergeRiskPolicy)
     const mergeRisk = input.review.mergeRiskClaim ? combineMergeRisk(floor, input.review.mergeRiskClaim) : floor
+    const directionAssessment = input.direction?.assessment ?? undefined
+    const directionMode = input.direction?.mode ?? input.plan?.directionMode
+    const directionActionable = directionMode === 'live' && directionAssessment?._tag === 'Misaligned'
+    const planSummary: ReviewPlanSummary | undefined = input.plan
+      ? {
+          checksRun: input.review.checksRun ?? [
+            ...(input.direction && !input.direction.skipped && input.direction.assessment ? ['direction' as const] : []),
+            ...(!input.plan.skipAll && !input.direction?.shortCircuitStage2 ? input.plan.stage2.map(check => check.id) : []),
+          ],
+          skippedByGate: input.plan.skipAll,
+          skipReason: input.plan.skipReason,
+          shortCircuitedByDirection: input.direction?.shortCircuitStage2 === true,
+          mergeProofEligible: input.plan.mergeProofEligible && !directionHoldsAutomation(directionAssessment, input.plan.directionMode),
+        }
+      : undefined
     const report: ReviewReport = {
       headSha: input.snapshot.headSha,
       baseSha: input.snapshot.baseSha,
       scope: input.snapshot.scope,
       coverage: omittedFindings + omittedActive ? 'incomplete' : input.snapshot.coverage,
-      outcome: findings.length ? 'actionable' : input.snapshot.coverage === 'complete' && omittedFindings + omittedActive === 0 ? 'clean' : 'incomplete',
+      outcome: findings.length || directionActionable ? 'actionable' : input.snapshot.coverage === 'complete' && omittedFindings + omittedActive === 0 ? 'clean' : 'incomplete',
       findings,
       fingerprints: findings.map(finding => finding.fingerprint),
       repeated: findings.filter(finding => previousFingerprints.includes(finding.fingerprint)).length,
@@ -1017,6 +1558,9 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       mergeRisk,
       ...(input.review.premise === undefined ? {} : { premise: input.review.premise }),
       ...(input.review.proof === undefined ? {} : { proof: input.review.proof }),
+      ...(directionAssessment === undefined ? {} : { direction: directionAssessment }),
+      ...(directionMode === undefined ? {} : { directionMode }),
+      ...(planSummary === undefined ? {} : { plan: planSummary }),
     }
     return { _tag: 'Succeeded', output: json(report), usage }
   })
@@ -1024,17 +1568,28 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     if (context.event.target._tag !== 'PullRequest' || context.event.target.headSha !== report.headSha)
       return failed('The review result does not match this pull request snapshot.')
     const count = report.findings.length
-    const outcome = count ? `${count} finding${count === 1 ? '' : 's'} to address.` : report.outcome === 'clean' ? 'No findings to address.' : 'Review incomplete.'
+    const directionBlocked = report.directionMode === 'live' && report.direction?._tag === 'Misaligned'
+    const outcome = report.plan?.skippedByGate
+      ? `Review skipped by gate. ${report.plan.skipReason ?? 'No deep review required.'}`
+      : count
+        ? `${count} finding${count === 1 ? '' : 's'} to address.`
+        : directionBlocked
+          ? 'Direction check flagged this pull request before deep review.'
+          : report.outcome === 'clean'
+            ? 'No findings to address.'
+            : 'Review incomplete.'
     const previous = report.repeated ? `\nOctorun already reported ${report.repeated} of these.` : ''
     const scope = report.coverage === 'incomplete' ? '\nSome changes were unavailable or the review hit a limit.' : ''
     const approach = report.premise?.verdict === 'wrong' ? `\n${report.premise.reason}` : ''
+    const directionLines = formatDirectionLines(report.direction, report.directionMode ?? 'live')
+    const directionNote = directionLines.length ? `\n${directionLines.join('\n')}` : ''
     const selection = report.scope._tag === 'Incremental' ? `Changes since commit \`${report.scope.sinceHeadSha.slice(0, 12)}\` touch ${report.scope.changedPaths.length} file${report.scope.changedPaths.length === 1 ? '' : 's'}.` : 'Compared with the base branch.'
     const summary = await context.publish('overview', {
       _tag: 'Comment',
       repository: context.event.repository.fullName,
       number: context.event.target.number,
       namespace: 'review',
-      body: `### ${context.run.definition.name}\n\n${outcome}${previous}${scope}${approach}\n\nCommit \`${report.headSha.slice(0, 12)}\`. ${selection}\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
+      body: `### ${context.run.definition.name}\n\n${outcome}${previous}${scope}${approach}${directionNote}\n\nCommit \`${report.headSha.slice(0, 12)}\`. ${selection}\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
     })
     if (summary._tag === 'Err')
       return { _tag: 'Failed', error: summary.error }
@@ -1122,7 +1677,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     const published = await context.publish('summary', { _tag: 'Comment', repository: context.event.repository.fullName, number: context.event.target.number, namespace: 'change-summary', body: summary.text })
     return published._tag === 'Err' ? { _tag: 'Failed', error: published.error } : { _tag: 'Succeeded', output: { publications: 1 } }
   })
-  return [snapshot, adversarial, verify, publish, conversation, classify, summarize, comment]
+  return [snapshot, gate, direction, adversarial, planned, verify, publish, conversation, classify, summarize, comment]
 }
 
 function preset(id: string, name: string, tasks: WorkflowDefinition['tasks']): WorkflowDefinition {
@@ -1142,6 +1697,17 @@ export function adversarialReviewPreset(): WorkflowDefinition {
     { id: 'snapshot', uses: 'review.snapshot', with: {} },
     { id: 'reviewers', uses: 'review.adversarial', with: { snapshot: { $ref: 'tasks.snapshot.output' } } },
     { id: 'verify', uses: 'review.verify', with: { snapshot: { $ref: 'tasks.snapshot.output' }, review: { $ref: 'tasks.reviewers.output' } } },
+    { id: 'publish', uses: 'review.publish', with: { report: { $ref: 'tasks.verify.output' } } },
+  ])
+}
+
+export function gatedReviewPreset(): WorkflowDefinition {
+  return preset('gated-review', 'Gated review', [
+    { id: 'snapshot', uses: 'review.snapshot', with: {} },
+    { id: 'gate', uses: 'review.gate', with: { snapshot: { $ref: 'tasks.snapshot.output' } } },
+    { id: 'direction', uses: 'review.direction', with: { snapshot: { $ref: 'tasks.snapshot.output' }, plan: { $ref: 'tasks.gate.output' } } },
+    { id: 'reviewers', uses: 'review.planned', with: { snapshot: { $ref: 'tasks.snapshot.output' }, plan: { $ref: 'tasks.gate.output' }, direction: { $ref: 'tasks.direction.output' } } },
+    { id: 'verify', uses: 'review.verify', with: { snapshot: { $ref: 'tasks.snapshot.output' }, review: { $ref: 'tasks.reviewers.output' }, plan: { $ref: 'tasks.gate.output' }, direction: { $ref: 'tasks.direction.output' } } },
     { id: 'publish', uses: 'review.publish', with: { report: { $ref: 'tasks.verify.output' } } },
   ])
 }
