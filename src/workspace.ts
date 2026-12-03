@@ -1,6 +1,7 @@
 import type { AgentToolCall, AgentToolDefinition, AgentToolResult, Result } from './types.ts'
 import { execFile } from 'node:child_process'
-import { lstat, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { lstat, mkdtemp, readdir, readFile, readlink, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
@@ -253,14 +254,51 @@ export async function prepareGitWorktree(options: {
   })
 }
 
-/** Captures git porcelain status for a review workspace so post-review cleanliness checks only flag new changes. */
-export async function captureWorkspaceStatus(workspacePath: string): Promise<Result<string>> {
-  return execute('git', ['-C', workspacePath, 'status', '--porcelain=v1'], { timeout: 15_000 })
-    .then(result => ok(result.stdout.trim()))
-    .catch(() => err({ _tag: 'Transient', message: 'Unable to verify git worktree cleanliness.' }))
+async function hashWorkspaceEntry(workspacePath: string, relativePath: string): Promise<string> {
+  const fullPath = resolve(workspacePath, relativePath)
+  try {
+    const info = await lstat(fullPath)
+    if (info.isSymbolicLink()) {
+      const target = await readlink(fullPath)
+      return `link:${createHash('sha256').update(target).digest('hex')}`
+    }
+    if (info.isDirectory())
+      return 'dir'
+    const content = await readFile(fullPath)
+    return `file:${info.size}:${createHash('sha256').update(content).digest('hex')}`
+  }
+  catch {
+    return 'missing'
+  }
 }
 
-/** Checks that a read-only review worktree still matches its pre-review git status (clean by default). */
+/** Captures git status and content hashes for dirty/untracked entries so post-review checks detect any mutation. */
+export async function captureWorkspaceStatus(workspacePath: string): Promise<Result<string>> {
+  const status = await execute('git', ['-C', workspacePath, 'status', '--porcelain=v1', '--untracked-files=all', '-z'], { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 })
+    .then(result => ok(result.stdout))
+    .catch(() => err({ _tag: 'Transient', message: 'Unable to verify git worktree cleanliness.' }))
+  if (status._tag === 'Err')
+    return status
+  if (status.value.length === 0)
+    return ok('')
+  const tokens = status.value.split('\0')
+  const entries: string[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (!token || token.length < 4)
+      continue
+    const code = token.slice(0, 2)
+    const entryPath = token.slice(3)
+    // Renamed/copied records in `-z` format emit an extra NUL-terminated original path.
+    if (code.includes('R') || code.includes('C'))
+      i++
+    const fingerprint = await hashWorkspaceEntry(workspacePath, entryPath)
+    entries.push(`${code}\t${entryPath}\t${fingerprint}`)
+  }
+  return ok(entries.join('\n'))
+}
+
+/** Checks that a read-only review worktree still matches its pre-review git status and content hashes (clean by default). */
 export async function verifyWorkspaceClean(workspacePath: string, baseline = ''): Promise<Result<void>> {
   const status = await captureWorkspaceStatus(workspacePath)
   if (status._tag === 'Err')
