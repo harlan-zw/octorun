@@ -23,7 +23,7 @@ Run the standalone controller when you need webhooks and SQLite state.
 ## Setup
 
 Octorun requires Node.js 24 or newer.
-`@harlan-zw/octorun` is currently distributed through GitHub Releases (`v0.2.1`) and source checkouts, with no npm registry package yet.
+`@harlan-zw/octorun` is currently distributed through GitHub Releases (`v0.2.3`) and source checkouts, with no npm registry package yet.
 
 ### Option 1: GitHub Actions with an API key (fastest)
 
@@ -61,7 +61,7 @@ jobs:
           persist-credentials: false
 
       - name: Run Octorun review
-        uses: harlan-zw/octorun@1640ca99803a21aef34f258985cdd9af31fbb1d8 # v0.2.1
+        uses: harlan-zw/octorun@v0.2.3 # Pin to the full release commit SHA in production
         with:
           provider: http
           model: gpt-5
@@ -78,10 +78,10 @@ jobs:
 Use this path to review pull requests with your local `claude`, `codex`, or `ollama` setup.
 Read [COMPLIANCE.md](COMPLIANCE.md) before connecting a personal subscription to CI.
 
-Install the `octorun` CLI globally from the `v0.2.1` GitHub tag:
+Install the `octorun` CLI globally from the `v0.2.3` GitHub tag:
 
 ```bash
-pnpm add --global github:harlan-zw/octorun#v0.2.1
+pnpm add --global github:harlan-zw/octorun#v0.2.3
 octorun version
 ```
 
