@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  createStaticTokenGitHubClient,
   publishActionArtifact,
   runGitHubAction,
   writeActionArtifact,
@@ -14,7 +13,6 @@ import {
   createGitHubClient,
   findingMarker,
   publicationMarker,
-  resolveFixedOctorunThreads,
 } from '../src/github.ts'
 import { findingFingerprint } from '../src/review.ts'
 import { ok } from '../src/types.ts'
@@ -73,6 +71,7 @@ function buildActionReviewFetch(options: {
   baseSha: string
   graphqlResponse: (payload: { query: string, variables?: Record<string, unknown> }) => Response
   relayResponse?: () => Response
+  fork?: boolean
 }) {
   const [owner, name] = options.repository.split('/')
   const repo = { id: 77, full_name: options.repository, default_branch: 'main', private: false, archived: false }
@@ -112,7 +111,7 @@ function buildActionReviewFetch(options: {
         updated_at: '2026-12-04T00:00:00Z',
         user: actor,
         labels: [],
-        head: { sha: options.headSha, repo },
+        head: { sha: options.headSha, repo: options.fork ? { ...repo, id: 78, full_name: 'contributor/repo', fork: true } : repo },
         base: { sha: options.baseSha, repo },
       }), { status: 200 })
     }
@@ -224,599 +223,140 @@ describe('gitHubClient.graphql', () => {
   })
 })
 
-describe('resolveFixedOctorunThreads', () => {
-  it('resolves fixed Octorun threads on Full + complete reviews while keeping active, human, CodeRabbit, and already-resolved threads untouched', async () => {
-    const fixedFp = findingFingerprint({ path: 'src/auth.ts', side: 'RIGHT', evidence: 'startsWith("/public")' })
-    const activeFp = findingFingerprint({ path: 'src/db.ts', side: 'RIGHT', evidence: 'SELECT * FROM ' })
-    const resolvedThreadIds: string[] = []
+const headSha = 'a'.repeat(40)
+const baseSha = 'b'.repeat(40)
+const existingFingerprint = findingFingerprint({ path: 'src/auth.ts', side: 'RIGHT', evidence: 'unsafe()' })
 
-    const mock = createGraphQLFetch((call) => {
-      if (call.query.includes('reviewThreads')) {
-        return new Response(JSON.stringify({
-          data: {
-            repository: {
-              pullRequest: {
-                reviewThreads: {
-                  pageInfo: { hasNextPage: false, endCursor: null },
-                  nodes: [
-                    // Fixed Octorun thread — GraphQL login 'github-actions' matches REST 'github-actions[bot]'
-                    {
-                      id: 'PRRT_fixed_1',
-                      isResolved: false,
-                      path: 'src/auth.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Prefix allowlist bypass', fixedFp, 'pub-old'),
-                          author: { login: 'github-actions' },
-                          databaseId: 101,
-                        }],
-                      },
-                    },
-                    // Still-active Octorun thread — must remain open
-                    {
-                      id: 'PRRT_active_2',
-                      isResolved: false,
-                      path: 'src/db.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('SQL injection risk', activeFp, 'pub-old'),
-                          author: { login: 'github-actions' },
-                          databaseId: 102,
-                        }],
-                      },
-                    },
-                    // Already-resolved Octorun thread — must NOT be mutated
-                    {
-                      id: 'PRRT_already_resolved_3',
-                      isResolved: true,
-                      path: 'src/auth.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Old resolved finding', fixedFp, 'pub-0'),
-                          author: { login: 'github-actions' },
-                          databaseId: 103,
-                        }],
-                      },
-                    },
-                    // Human review thread — even if it quotes markers, author is not the bot
-                    {
-                      id: 'PRRT_human_4',
-                      isResolved: false,
-                      path: 'src/auth.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Can we rename this helper?', fixedFp, 'pub-spoof'),
-                          author: { login: 'alice' },
-                          databaseId: 104,
-                        }],
-                      },
-                    },
-                    // CodeRabbit review thread — different bot login and no Octorun markers
-                    {
-                      id: 'PRRT_coderabbit_5',
-                      isResolved: false,
-                      path: 'src/auth.ts',
-                      comments: {
-                        nodes: [{
-                          body: 'Consider simplifying this condition.\n\n<!-- coderabbit:comment -->',
-                          author: { login: 'coderabbitai' },
-                          databaseId: 105,
-                        }],
-                      },
-                    },
-                    // Same bot login but without Octorun markers (e.g., another GitHub Actions workflow)
-                    {
-                      id: 'PRRT_other_action_6',
-                      isResolved: false,
-                      path: 'src/auth.ts',
-                      comments: {
-                        nodes: [{
-                          body: 'Lint warning from another workflow',
-                          author: { login: 'github-actions' },
-                          databaseId: 106,
-                        }],
-                      },
-                    },
-                  ],
-                },
-              },
-            },
+function cleanReport(): ReviewReport {
+  return {
+    headSha,
+    baseSha,
+    scope: { _tag: 'Full', reason: 'initial' },
+    coverage: 'complete',
+    outcome: 'clean',
+    findings: [],
+    fingerprints: [],
+    repeated: 0,
+    rejected: 0,
+    omittedFiles: 0,
+    omittedFindings: 0,
+    previousFingerprints: [existingFingerprint],
+  }
+}
+
+function publicationFixture(threadHead = headSha, fork = false) {
+  const resolutions: unknown[] = []
+  const mock = buildActionReviewFetch({
+    repository: 'acme/repo',
+    pullRequestNumber: 14,
+    headSha,
+    baseSha,
+    fork,
+    relayResponse: () => new Response(JSON.stringify({ ok: true, report: cleanReport() })),
+    graphqlResponse: (payload) => {
+      if (payload.query.includes('reviewThreads')) {
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: {
+          headRefOid: threadHead,
+          baseRefOid: baseSha,
+          reviewThreads: {
+            pageInfo: { hasNextPage: false, endCursor: null },
+            nodes: [{
+              id: 'PRRT_existing',
+              isResolved: false,
+              path: 'src/auth.ts',
+              comments: { nodes: [{
+                body: octorunThreadBody('Existing defect', existingFingerprint),
+                author: { login: 'github-actions' },
+                databaseId: 501,
+                originalCommit: { oid: threadHead },
+                commit: { oid: threadHead },
+              }] },
+            }],
           },
-        }), { status: 200 })
+        } } } }))
       }
-      if (call.query.includes('resolveReviewThread')) {
-        const threadId = String(call.variables?.threadId ?? '')
-        resolvedThreadIds.push(threadId)
-        return new Response(JSON.stringify({
-          data: {
-            resolveReviewThread: {
-              thread: { id: threadId, isResolved: true },
-            },
-          },
-        }), { status: 200 })
-      }
-      return new Response(JSON.stringify({ errors: [{ message: 'Unexpected query' }] }), { status: 400 })
-    })
+      resolutions.push(payload)
+      return new Response(JSON.stringify({ data: { resolveReviewThread: { thread: {
+        id: payload.variables?.threadId,
+        isResolved: true,
+      } } } }))
+    },
+  })
+  return { ...mock, resolutions }
+}
 
-    const client = createStaticTokenGitHubClient({ token: 'ghs_test', fetch: mock.fetch })
-    const result = await resolveFixedOctorunThreads({
-      client,
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      activeFingerprints: [activeFp],
-      coverage: 'complete',
-      scope: { _tag: 'Full' },
-    })
+async function publishReport(report: ReviewReport, fixture: ReturnType<typeof publicationFixture>) {
+  const dir = await mkdtemp(join(tmpdir(), 'octorun-resolution-boundary-'))
+  dirs.push(dir)
+  const artifactPath = join(dir, 'review.json')
+  expect(await writeActionArtifact(artifactPath, {
+    repository: 'acme/repo',
+    pullRequestNumber: 14,
+    headSha,
+    baseSha,
+    report,
+  })).toMatchObject({ _tag: 'Ok' })
+  const result = await publishActionArtifact({
+    artifactPath,
+    token: 'fixture-token',
+    expectedRepository: 'acme/repo',
+    fetch: fixture.fetch,
+  })
+  expect(result).toMatchObject({ _tag: 'Ok', value: { published: true } })
+}
 
-    expect(result).toEqual(ok({ resolved: 1, skipped: 1 }))
-    expect(resolvedThreadIds).toEqual(['PRRT_fixed_1'])
+describe('review publication preserves existing findings', () => {
+  it('does not let a schema-valid fork artifact resolve an existing thread', async () => {
+    const fixture = publicationFixture(headSha, true)
+    await publishReport(cleanReport(), fixture)
+    expect(fixture.resolutions).toEqual([])
   })
 
-  it('on Incremental + complete resolves ONLY threads on changedPaths and leaves untouched files open', async () => {
-    const changedFp = findingFingerprint({ path: 'src/changed.ts', side: 'RIGHT', evidence: 'bugA()' })
-    const untouchedFp = findingFingerprint({ path: 'src/untouched.ts', side: 'RIGHT', evidence: 'bugB()' })
-    const resolvedThreadIds: string[] = []
-
-    const mock = createGraphQLFetch((call) => {
-      if (call.query.includes('reviewThreads')) {
-        return new Response(JSON.stringify({
-          data: {
-            repository: {
-              pullRequest: {
-                reviewThreads: {
-                  pageInfo: { hasNextPage: false, endCursor: null },
-                  nodes: [
-                    {
-                      id: 'PRRT_changed',
-                      isResolved: false,
-                      path: 'src/changed.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Fixed bug in changed file', changedFp),
-                          author: { login: 'github-actions' },
-                          databaseId: 201,
-                        }],
-                      },
-                    },
-                    {
-                      id: 'PRRT_untouched',
-                      isResolved: false,
-                      path: 'src/untouched.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Existing finding in untouched file', untouchedFp),
-                          author: { login: 'github-actions' },
-                          databaseId: 202,
-                        }],
-                      },
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        }), { status: 200 })
-      }
-      const threadId = String(call.variables?.threadId ?? '')
-      resolvedThreadIds.push(threadId)
-      return new Response(JSON.stringify({
-        data: { resolveReviewThread: { thread: { id: threadId, isResolved: true } } },
-      }), { status: 200 })
-    })
-
-    const client = createStaticTokenGitHubClient({ token: 'ghs_test', fetch: mock.fetch })
-    const result = await resolveFixedOctorunThreads({
-      client,
+  it.each(['direct', 'job'] as const)('keeps unchanged findings open after an empty %s review', async (mode) => {
+    const fixture = publicationFixture()
+    const result = await runGitHubAction({
       repository: 'acme/repo',
       pullRequestNumber: 14,
-      activeFingerprints: [],
-      coverage: 'complete',
-      scope: { _tag: 'Incremental', changedPaths: ['src/changed.ts'] },
-    })
-
-    expect(result).toEqual(ok({ resolved: 1, skipped: 1 }))
-    expect(resolvedThreadIds).toEqual(['PRRT_changed'])
-  })
-
-  it('makes ZERO GraphQL calls and resolves nothing when coverage is incomplete', async () => {
-    const mock = createGraphQLFetch(() => {
-      throw new Error('GraphQL must not be called when coverage is incomplete')
-    })
-    const client = createStaticTokenGitHubClient({ token: 'ghs_test', fetch: mock.fetch })
-    const result = await resolveFixedOctorunThreads({
-      client,
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      activeFingerprints: [],
-      coverage: 'incomplete',
-      scope: { _tag: 'Full' },
-    })
-
-    expect(result).toEqual(ok({ resolved: 0, skipped: 0 }))
-    expect(mock.calls).toHaveLength(0)
-  })
-
-  it('paginates across 2 pages of reviewThreads and resolves fixed threads from both pages', async () => {
-    const fpPage1 = findingFingerprint({ path: 'src/a.ts', side: 'RIGHT', evidence: 'issueA()' })
-    const fpPage2 = findingFingerprint({ path: 'src/b.ts', side: 'RIGHT', evidence: 'issueB()' })
-    const cursors: Array<unknown> = []
-    const resolvedThreadIds: string[] = []
-
-    const mock = createGraphQLFetch((call) => {
-      if (call.query.includes('reviewThreads')) {
-        cursors.push(call.variables?.cursor ?? null)
-        if (!call.variables?.cursor) {
-          return new Response(JSON.stringify({
-            data: {
-              repository: {
-                pullRequest: {
-                  reviewThreads: {
-                    pageInfo: { hasNextPage: true, endCursor: 'CURSOR_PAGE_2' },
-                    nodes: [{
-                      id: 'PRRT_page1',
-                      isResolved: false,
-                      path: 'src/a.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Page 1 finding', fpPage1),
-                          author: { login: 'github-actions' },
-                          databaseId: 301,
-                        }],
-                      },
-                    }],
-                  },
-                },
-              },
-            },
-          }), { status: 200 })
-        }
-        return new Response(JSON.stringify({
-          data: {
-            repository: {
-              pullRequest: {
-                reviewThreads: {
-                  pageInfo: { hasNextPage: false, endCursor: null },
-                  nodes: [{
-                    id: 'PRRT_page2',
-                    isResolved: false,
-                    path: 'src/b.ts',
-                    comments: {
-                      nodes: [{
-                        body: octorunThreadBody('Page 2 finding', fpPage2),
-                        author: { login: 'github-actions' },
-                        databaseId: 302,
-                      }],
-                    },
-                  }],
-                },
-              },
-            },
-          },
-        }), { status: 200 })
-      }
-      const threadId = String(call.variables?.threadId ?? '')
-      resolvedThreadIds.push(threadId)
-      return new Response(JSON.stringify({
-        data: { resolveReviewThread: { thread: { id: threadId, isResolved: true } } },
-      }), { status: 200 })
-    })
-
-    const client = createStaticTokenGitHubClient({ token: 'ghs_test', fetch: mock.fetch })
-    const result = await resolveFixedOctorunThreads({
-      client,
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      activeFingerprints: [],
-      coverage: 'complete',
-      scope: { _tag: 'Full' },
-    })
-
-    expect(cursors).toEqual([null, 'CURSOR_PAGE_2'])
-    expect(result).toEqual(ok({ resolved: 2, skipped: 0 }))
-    expect(resolvedThreadIds).toEqual(['PRRT_page1', 'PRRT_page2'])
-  })
-
-  it('returns a non-fatal warning on GraphQL Authorization / 403 errors', async () => {
-    const fixedFp = findingFingerprint({ path: 'src/auth.ts', side: 'RIGHT', evidence: 'bad()' })
-
-    const query403Mock = createGraphQLFetch(() => new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 }))
-    const query403Client = createStaticTokenGitHubClient({ token: 'ghs_ro', fetch: query403Mock.fetch })
-    const query403 = await resolveFixedOctorunThreads({
-      client: query403Client,
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      activeFingerprints: [],
-      coverage: 'complete',
-      scope: { _tag: 'Full' },
-    })
-    expect(query403._tag).toBe('Ok')
-    if (query403._tag === 'Ok') {
-      expect(query403.value.resolved).toBe(0)
-      expect(query403.value.warning).toContain('403')
-    }
-
-    const mutationForbiddenMock = createGraphQLFetch((call) => {
-      if (call.query.includes('reviewThreads')) {
-        return new Response(JSON.stringify({
-          data: {
-            repository: {
-              pullRequest: {
-                reviewThreads: {
-                  pageInfo: { hasNextPage: false, endCursor: null },
-                  nodes: [{
-                    id: 'PRRT_blocked',
-                    isResolved: false,
-                    path: 'src/auth.ts',
-                    comments: {
-                      nodes: [{
-                        body: octorunThreadBody('Fixed finding', fixedFp),
-                        author: { login: 'github-actions' },
-                        databaseId: 401,
-                      }],
-                    },
-                  }],
-                },
-              },
-            },
-          },
-        }), { status: 200 })
-      }
-      return new Response(JSON.stringify({
-        errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }],
-      }), { status: 200 })
-    })
-    const mutationClient = createStaticTokenGitHubClient({ token: 'ghs_limited', fetch: mutationForbiddenMock.fetch })
-    const mutationRes = await resolveFixedOctorunThreads({
-      client: mutationClient,
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      activeFingerprints: [],
-      coverage: 'complete',
-      scope: { _tag: 'Full' },
-    })
-    expect(mutationRes._tag).toBe('Ok')
-    if (mutationRes._tag === 'Ok') {
-      expect(mutationRes.value.resolved).toBe(0)
-      expect(mutationRes.value.warning).toContain('Resource not accessible by integration')
-    }
-  })
-
-  it('wires thread resolution into publishActionArtifact and runGitHubAction without failing on GraphQL 403', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-resolve-action-'))
-    dirs.push(dir)
-    const artifactPath = join(dir, 'review.json')
-    const headSha = 'a'.repeat(40)
-    const baseSha = 'b'.repeat(40)
-    const fixedFp = findingFingerprint({ path: 'src/auth.ts', side: 'RIGHT', evidence: 'startsWith("/public")' })
-
-    const cleanReport: ReviewReport = {
-      headSha,
-      baseSha,
-      scope: { _tag: 'Full', reason: 'initial' },
-      coverage: 'complete',
-      outcome: 'clean',
-      findings: [],
-      fingerprints: [],
-      repeated: 0,
-      rejected: 0,
-      omittedFiles: 0,
-      omittedFindings: 0,
-      previousFingerprints: [fixedFp],
-    }
-
-    const written = await writeActionArtifact(artifactPath, {
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      headSha,
-      baseSha,
-      report: cleanReport,
-    })
-    expect(written._tag).toBe('Ok')
-
-    // 1. Fork-safe publishActionArtifact resolves the fixed thread and sets resolvedThreads: 1
-    const forkSafeMock = buildActionReviewFetch({
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      headSha,
-      baseSha,
-      graphqlResponse: (payload) => {
-        if (payload.query.includes('reviewThreads')) {
-          return new Response(JSON.stringify({
-            data: {
-              repository: {
-                pullRequest: {
-                  reviewThreads: {
-                    pageInfo: { hasNextPage: false, endCursor: null },
-                    nodes: [{
-                      id: 'PRRT_fixed_fork',
-                      isResolved: false,
-                      path: 'src/auth.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Old prefix bug', fixedFp),
-                          author: { login: 'github-actions' },
-                          databaseId: 501,
-                        }],
-                      },
-                    }],
-                  },
-                },
-              },
-            },
-          }), { status: 200 })
-        }
-        return new Response(JSON.stringify({
-          data: { resolveReviewThread: { thread: { id: payload.variables?.threadId, isResolved: true } } },
-        }), { status: 200 })
-      },
-    })
-
-    const forkSafeOutcome = await publishActionArtifact({
-      artifactPath,
-      token: 'ghs_trusted',
-      expectedRepository: 'acme/repo',
-      fetch: forkSafeMock.fetch,
-    })
-    expect(forkSafeOutcome._tag).toBe('Ok')
-    if (forkSafeOutcome._tag === 'Ok') {
-      expect(forkSafeOutcome.value.published).toBe(true)
-      expect(forkSafeOutcome.value.resolvedThreads).toBe(1)
-    }
-
-    // 2. Fork-safe publishActionArtifact succeeds even if GraphQL returns HTTP 403
-    const forbiddenForkSafeMock = buildActionReviewFetch({
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      headSha,
-      baseSha,
-      graphqlResponse: () => new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 }),
-    })
-    const forbiddenForkSafe = await publishActionArtifact({
-      artifactPath,
-      token: 'ghs_limited',
-      expectedRepository: 'acme/repo',
-      fetch: forbiddenForkSafeMock.fetch,
-    })
-    expect(forbiddenForkSafe._tag).toBe('Ok')
-    if (forbiddenForkSafe._tag === 'Ok') {
-      expect(forbiddenForkSafe.value.published).toBe(true)
-      expect(forbiddenForkSafe.value.resolvedThreads).toBeUndefined()
-    }
-
-    // 3. runGitHubAction Job-Dispatch mode resolves fixed thread and reports resolvedThreads: 1
-    const jobDispatchMock = buildActionReviewFetch({
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      headSha,
-      baseSha,
-      relayResponse: () => new Response(JSON.stringify({ ok: true, report: cleanReport }), { status: 200 }),
-      graphqlResponse: (payload) => {
-        if (payload.query.includes('reviewThreads')) {
-          return new Response(JSON.stringify({
-            data: {
-              repository: {
-                pullRequest: {
-                  reviewThreads: {
-                    pageInfo: { hasNextPage: false, endCursor: null },
-                    nodes: [{
-                      id: 'PRRT_fixed_job',
-                      isResolved: false,
-                      path: 'src/auth.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Old prefix bug', fixedFp),
-                          author: { login: 'github-actions' },
-                          databaseId: 502,
-                        }],
-                      },
-                    }],
-                  },
-                },
-              },
-            },
-          }), { status: 200 })
-        }
-        return new Response(JSON.stringify({
-          data: { resolveReviewThread: { thread: { id: payload.variables?.threadId, isResolved: true } } },
-        }), { status: 200 })
-      },
-    })
-    const jobOutcome = await runGitHubAction({
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      token: 'ghs_job',
-      relayUrl: 'https://relay.example.net',
-      relayToken: 'oct_client_token',
-      relayMode: 'job',
+      token: 'fixture-token',
+      full: true,
       postToGitHub: true,
-      fetch: jobDispatchMock.fetch,
-    })
-    expect(jobOutcome._tag).toBe('Ok')
-    if (jobOutcome._tag === 'Ok') {
-      expect(jobOutcome.value.published).toBe(true)
-      expect(jobOutcome.value.resolvedThreads).toBe(1)
-    }
-
-    // 4. runGitHubAction direct mode resolves fixed thread and survives GraphQL 403
-    const directMock = buildActionReviewFetch({
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      headSha,
-      baseSha,
-      graphqlResponse: (payload) => {
-        if (payload.query.includes('reviewThreads')) {
-          return new Response(JSON.stringify({
-            data: {
-              repository: {
-                pullRequest: {
-                  reviewThreads: {
-                    pageInfo: { hasNextPage: false, endCursor: null },
-                    nodes: [{
-                      id: 'PRRT_fixed_direct',
-                      isResolved: false,
-                      path: 'src/auth.ts',
-                      comments: {
-                        nodes: [{
-                          body: octorunThreadBody('Old prefix bug', fixedFp),
-                          author: { login: 'github-actions' },
-                          databaseId: 503,
-                        }],
-                      },
-                    }],
-                  },
-                },
-              },
+      fetch: fixture.fetch,
+      ...(mode === 'job'
+        ? { relayUrl: 'https://relay.example.net', relayToken: 'fixture-relay', relayMode: 'job' as const }
+        : { provider: {
+            id: 'empty-provider',
+            async generate() {
+              return ok({ text: JSON.stringify({ findings: [] }), usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } })
             },
-          }), { status: 200 })
-        }
-        return new Response(JSON.stringify({
-          data: { resolveReviewThread: { thread: { id: payload.variables?.threadId, isResolved: true } } },
-        }), { status: 200 })
-      },
+          } }),
     })
-    const directOutcome = await runGitHubAction({
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      token: 'ghs_direct',
-      postToGitHub: true,
-      fetch: directMock.fetch,
-      provider: {
-        id: 'mock-clean',
-        async generate() {
-          return ok({ text: JSON.stringify({ findings: [] }), usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } })
-        },
-      },
-    })
-    expect(directOutcome._tag).toBe('Ok')
-    if (directOutcome._tag === 'Ok') {
-      expect(directOutcome.value.published).toBe(true)
-      expect(directOutcome.value.resolvedThreads).toBe(1)
-    }
+    expect(result).toMatchObject({ _tag: 'Ok', value: {
+      published: true,
+      report: { headSha, baseSha, coverage: 'complete', findings: [] },
+    } })
+    expect(fixture.resolutions).toEqual([])
+  })
 
-    const directForbiddenMock = buildActionReviewFetch({
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      headSha,
-      baseSha,
-      graphqlResponse: () => new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 }),
-    })
-    const directForbiddenOutcome = await runGitHubAction({
-      repository: 'acme/repo',
-      pullRequestNumber: 14,
-      token: 'ghs_direct_limited',
-      postToGitHub: true,
-      fetch: directForbiddenMock.fetch,
-      provider: {
-        id: 'mock-clean',
-        async generate() {
-          return ok({ text: JSON.stringify({ findings: [] }), usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } })
-        },
-      },
-    })
-    expect(directForbiddenOutcome._tag).toBe('Ok')
-    if (directForbiddenOutcome._tag === 'Ok') {
-      expect(directForbiddenOutcome.value.published).toBe(true)
-      expect(directForbiddenOutcome.value.resolvedThreads).toBeUndefined()
+  it.each(['gate', 'direction', 'ignored path'])('keeps unassessed findings open after %s exclusion', async (reason) => {
+    const fixture = publicationFixture()
+    const report = cleanReport()
+    if (reason !== 'ignored path') {
+      report.plan = {
+        checksRun: reason === 'direction' ? ['direction'] : [],
+        skippedByGate: reason === 'gate',
+        skipReason: reason === 'gate' ? 'No detailed review required.' : null,
+        shortCircuitedByDirection: reason === 'direction',
+        mergeProofEligible: false,
+      }
     }
+    // An ignored path is absent from the report, with no assessment provenance.
+    await publishReport(report, fixture)
+    expect(fixture.resolutions).toEqual([])
+  })
+
+  it('does not resolve a newer-head thread returned after older review publication', async () => {
+    const fixture = publicationFixture('c'.repeat(40))
+    await publishReport(cleanReport(), fixture)
+    expect(fixture.resolutions).toEqual([])
   })
 })

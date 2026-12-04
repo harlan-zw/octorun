@@ -10,8 +10,7 @@ import { err, ok } from './types.ts'
 export { createGitHubAppAuth } from './github-auth.ts'
 export { authorizeGitHubCommand, parseGitHubCommand } from './github-commands.ts'
 export { normalizeGitHubWebhook, pollGitHubEvents, verifyWebhookSignature } from './github-events.ts'
-export type { ResolveThreadsOptions, ResolveThreadsResult } from './github-publication.ts'
-export { createGitHubPublisher, findingMarker, overviewMarker, publicationMarker, resolveFixedOctorunThreads } from './github-publication.ts'
+export { createGitHubPublisher, findingMarker, overviewMarker, publicationMarker } from './github-publication.ts'
 
 export interface PullRequestSnapshot {
   repository: RepositoryRef
