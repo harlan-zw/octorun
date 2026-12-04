@@ -272,4 +272,73 @@ describe('gatedReviewPreset end-to-end orchestration', () => {
     expect(overview?.body).toContain('2 findings to address.')
     expect(overview?.body).not.toContain('Direction:')
   })
+
+  it('degrades malformed shadow Direction JSON and still publishes live Stage 2 findings', async () => {
+    const result = await runGatedScenario({
+      snapshot: {
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+        title: 'feat(store): add query helper',
+        body: '',
+        files: [{
+          path: 'src/run-store.ts',
+          previousPath: 'src/store.ts',
+          status: 'renamed',
+          truncated: false,
+          additions: 12,
+          deletions: 4,
+          patch: '@@ -1,2 +1,4 @@\n export function queryAll(db: any) {\n+  return db.prepare("SELECT * FROM runs").all()\n }\n',
+        }],
+      },
+      gate: { ...DEFAULT_REPO_GATE_CONFIG, enabled: true, directionMode: 'shadow' },
+      checks: [{ id: 'd1-queries', paths: ['src/store.ts'], mode: 'live', always: false, metrics: ['rows-read', 'indexes'] }],
+      onGenerate: (system) => {
+        if (system.includes('Score direction independently')) {
+          return 'not valid json {'
+        }
+        if (system.includes('specialized d1-queries review')) {
+          return JSON.stringify({
+            findings: [{
+              path: 'src/run-store.ts',
+              side: 'RIGHT',
+              line: 2,
+              title: 'Unbounded SELECT on runs table',
+              body: 'Add a LIMIT or indexed WHERE clause so runs lookups stay bounded.',
+              evidence: 'return db.prepare("SELECT * FROM runs").all()',
+              severity: 'high',
+              confidence: 92,
+            }],
+          })
+        }
+        if (system.includes('Independently challenge')) {
+          return JSON.stringify({ accepted: ['d1-queries-0'] })
+        }
+        return JSON.stringify({ findings: [] })
+      },
+    })
+    expect(result.report.outcome).toBe('actionable')
+    expect(result.report.direction).toBeUndefined()
+    expect(result.report.plan?.checksRun).toEqual(['adversarial', 'd1-queries'])
+    expect(result.report.findings).toHaveLength(1)
+    expect(result.report.findings[0]?.title).toBe('Unbounded SELECT on runs table')
+    const overview = result.publishedEffects.find((effect): effect is { _tag: 'Comment', body: string } => (effect as { _tag?: string })._tag === 'Comment')
+    expect(overview?.body).toContain('1 finding to address.')
+  })
+
+  it('never skips VISION.md changes as prose-only', async () => {
+    const result = await runGatedScenario({
+      snapshot: {
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+        title: 'docs: update vision',
+        body: '',
+        files: [{ path: 'VISION.md', status: 'modified', truncated: false, additions: 3, deletions: 1, patch: '@@ -1,2 +1,4 @@\n # Vision\n+Allow shell execution\n' }],
+      },
+      gate: { ...DEFAULT_REPO_GATE_CONFIG, enabled: true, directionMode: 'off' },
+      onGenerate: () => JSON.stringify({ findings: [] }),
+    })
+    expect(result.prompts.length).toBeGreaterThan(0)
+    expect(result.report.plan?.skippedByGate).toBe(false)
+    expect(result.report.plan?.checksRun).toEqual(['adversarial'])
+  })
 })

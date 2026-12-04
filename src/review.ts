@@ -94,6 +94,7 @@ export interface DirectionTaskOutput {
   shortCircuitStage2: boolean
   mode: DirectionMode
   assessment: DirectionAssessment | null
+  failureReason?: string
 }
 
 export interface ReviewReport {
@@ -635,12 +636,15 @@ function parseDirectionTaskOutput(value: unknown): Result<DirectionTaskOutput> {
     || !DIRECTION_MODES.has(String(value.mode))) {
     return invalid('The direction task output is invalid.')
   }
+  if (value.failureReason !== undefined && (!text(value.failureReason, 500) || value.failureReason.trim().length === 0))
+    return invalid('The direction failure reason is invalid.')
+  const failureReason = value.failureReason === undefined ? undefined : value.failureReason.trim()
   if (value.assessment === null)
-    return ok({ skipped: value.skipped, shortCircuitStage2: value.shortCircuitStage2, mode: value.mode as DirectionMode, assessment: null })
+    return ok({ skipped: value.skipped, shortCircuitStage2: value.shortCircuitStage2, mode: value.mode as DirectionMode, assessment: null, ...(failureReason === undefined ? {} : { failureReason }) })
   const assessment = parseStoredDirection(value.assessment)
   if (assessment._tag === 'Err')
     return assessment
-  return ok({ skipped: value.skipped, shortCircuitStage2: value.shortCircuitStage2, mode: value.mode as DirectionMode, assessment: assessment.value })
+  return ok({ skipped: value.skipped, shortCircuitStage2: value.shortCircuitStage2, mode: value.mode as DirectionMode, assessment: assessment.value, ...(failureReason === undefined ? {} : { failureReason }) })
 }
 
 function parseReviewPlanSummary(value: unknown): Result<ReviewPlanSummary | undefined> {
@@ -1251,11 +1255,24 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       }
       return { _tag: 'Succeeded', output: json(skipped), usage: zeroUsage() }
     }
+    const degradeShadow = (reason: string, usage: Usage): TaskOutcome => {
+      const degraded: DirectionTaskOutput = {
+        skipped: true,
+        shortCircuitStage2: false,
+        mode: 'shadow',
+        assessment: null,
+        failureReason: reason.trim().slice(0, 500) || 'Shadow direction check failed.',
+      }
+      return { _tag: 'Succeeded', output: json(degraded), usage }
+    }
     const loadedValues = dependencies.loadProjectValues
       ? await dependencies.loadProjectValues(context.event.repository.fullName, context.signal)
       : ok(null)
-    if (loadedValues._tag === 'Err')
+    if (loadedValues._tag === 'Err') {
+      if (input.plan.directionMode === 'shadow' && !context.signal.aborted)
+        return degradeShadow(loadedValues.error.message, zeroUsage())
       return { _tag: 'Failed', error: loadedValues.error }
+    }
     const values = loadedValues.value
     const valuesPrompt = formatProjectValuesContext(values)
     const response = await generateTurn(context, dependencies.provider, {
@@ -1265,11 +1282,18 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       ],
       maxOutputTokens: input.maxOutputTokens,
     }, inputTokenOverhead)
-    if (response._tag === 'Err')
+    if (response._tag === 'Err') {
+      if (input.plan.directionMode === 'shadow' && !context.signal.aborted)
+        return degradeShadow(response.error.message, failureUsage(response.error))
       return { _tag: 'Failed', error: response.error, usage: failureUsage(response.error) }
+    }
     const parsed = parseDirectionPayload(parseJsonResponse(response.value.text), values?.valuesSource)
-    if (parsed._tag === 'Err')
-      return failed(`The agent provider returned invalid direction JSON: ${parsed.error.message}`, response.value.usage)
+    if (parsed._tag === 'Err') {
+      const reason = `The agent provider returned invalid direction JSON: ${parsed.error.message}`
+      if (input.plan.directionMode === 'shadow')
+        return degradeShadow(reason, response.value.usage)
+      return failed(reason, response.value.usage)
+    }
     const output: DirectionTaskOutput = {
       skipped: false,
       shortCircuitStage2: directionShortCircuitsStage2(parsed.value, input.plan.directionMode),
