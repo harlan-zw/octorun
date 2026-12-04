@@ -136,8 +136,8 @@ docker compose up -d
 docker compose logs -f octorun-bridge
 ```
 
-If your host UID differs from `10001`, pass `--build-arg UID=$(id -u) --build-arg GID=$(id -g)` when building.
-Matching IDs let the container read and refresh files in `~/.claude` and `~/.codex`.
+If your host UID differs from `10001`, set `OCTORUN_UID=$(id -u) OCTORUN_GID=$(id -g)` for both `docker compose build` and `docker compose up -d`.
+Matching IDs let the container read and refresh files in `~/.claude`, `~/.codex`, and the `tmpfs` state directory.
 
 ### Run directly with `docker run`
 
@@ -149,7 +149,7 @@ docker run --rm -it \
   --cap-drop=ALL \
   --security-opt=no-new-privileges \
   --tmpfs /tmp:rw,noexec,nosuid \
-  --tmpfs /home/octorun/.local/state:rw,nosuid,uid=10001,gid=10001,mode=0700 \
+  --tmpfs "/home/octorun/.local/state:rw,nosuid,uid=${OCTORUN_UID:-10001},gid=${OCTORUN_GID:-10001},mode=0700" \
   --env-file "$HOME/.config/octorun/bridge.env" \
   -v "$HOME/.claude:/home/octorun/.claude" \
   -v "$HOME/.codex:/home/octorun/.codex" \
