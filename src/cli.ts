@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import type { BridgeProviderKind, BridgeProviderStatus } from './bridge-protocol.ts'
 import type { CliCommand } from './cli-arguments.ts'
-import type { JsonObject, JsonValue, Result } from './types.ts'
+import type { AgentProvider, JsonObject, JsonValue, Result } from './types.ts'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { runActionFromEnv } from './action.ts'
@@ -10,10 +11,12 @@ import { startLocalBridge } from './bridge.ts'
 import { parseCliArguments } from './cli-arguments.ts'
 import { initConfig, readConfig, resolvePaths, resolveSecrets } from './config.ts'
 import { requestControl, startControlServer } from './control.ts'
+import { createAgyCliProvider, createCodexCliProvider, createFailoverProvider, createOllamaProvider, detectLocalAgents, runNativeAgentLogin, toBridgeProviderStatuses } from './local-agents.ts'
 import { startManifestSetupServer } from './manifest-init.ts'
 import { checkAcpReadiness, checkClaudeAuthentication, createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, findModelSpec, loadModelCatalog, withClaudeReadiness } from './providers.ts'
 import { startServer } from './server.ts'
 import { createOctorun } from './service.ts'
+import { runSetupPlan } from './setup.ts'
 import { restoreStoreBackup } from './store.ts'
 import { err, ok } from './types.ts'
 
@@ -32,9 +35,13 @@ Usage: octorun [--config FILE] [--json] COMMAND
   poll [--backfill existing]         Recover observations and process work
   run --repository OWNER/REPO --pr N [--workflow ID] [--request-id ID]
   plan --repository OWNER/REPO --pr N [--workflow ID]
+  setup [--mode bridge|action-claude|action-api] [--relay URL] [--repository OWNER/REPO]
+        [--write-env] [--write-workflow] [--env-file FILE] [--workflow-file FILE]
+  auth [claude|codex|agy|ollama]    Check local agent logins or launch native CLI login
   action [--dry-run] [--fail-on-actionable] [--proof-mode off|node-permission|bwrap]
-         [--relay-url URL] [--output-file FILE | --publish-file FILE]
-  bridge --relay URL [--provider claude|acp|http] [--model MODEL]
+         [--relay-url URL] [--relay-mode job|chat] [--output-file FILE | --publish-file FILE]
+  bridge --relay URL [--provider claude|agy|codex|ollama|acp|http]
+         [--providers claude,agy,codex,ollama] [--no-chat-proxy] [--model MODEL]
          [--command BIN] [--base-url URL] [--worker-id ID] [--concurrency N]
   relay [--host HOST] [--port PORT] [--wait-ms MS]
         [--fallback-url URL] [--fallback-model MODEL]
@@ -160,14 +167,59 @@ async function main(args: string[]): Promise<number> {
       .map(([key, spec]) => ({ id: key, name: spec.name, toolCall: spec.toolCall, reasoning: spec.reasoning, cost: spec.cost, limit: spec.limit }))
     return writeResult(ok({ source: catalog.value.source, fetchedAt: catalog.value.fetchedAt, count: matches.length, models: matches } as unknown as JsonValue), command.json)
   }
+  if (command._tag === 'Setup') {
+    const plan = await runSetupPlan({
+      ...(command.mode ? { mode: command.mode } : {}),
+      ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
+      ...(command.repository ? { repository: command.repository } : {}),
+      ...(command.model ? { model: command.model } : {}),
+      ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}),
+      ...(command.proofMode ? { proofMode: command.proofMode } : {}),
+      ...(command.envFile ? { envFilePath: command.envFile } : {}),
+      ...(command.workflowFile ? { workflowFilePath: command.workflowFile } : {}),
+      writeEnvFile: command.writeEnv,
+      writeWorkflowFile: command.writeWorkflow,
+    })
+    if (plan._tag === 'Err')
+      return writeResult(plan, command.json)
+    if (!command.json) {
+      process.stdout.write(`${plan.value.summaryText}\n`)
+      return 0
+    }
+    return writeResult(ok(plan.value as unknown as JsonValue), true)
+  }
+  if (command._tag === 'Auth') {
+    if (!command.agent) {
+      const probes = await detectLocalAgents()
+      if (!command.json) {
+        for (const probe of probes)
+          process.stdout.write(`${probe.ready ? 'READY' : probe.installed ? 'LOGIN' : 'MISS '}  ${probe.kind.padEnd(7)}  ${probe.detail}\n`)
+        return probes.some(probe => probe.ready) ? 0 : 1
+      }
+      return writeResult(ok({ agents: probes } as unknown as JsonValue), true)
+    }
+    if (command.agent === 'ollama') {
+      const probes = await detectLocalAgents()
+      const ollama = probes.find(probe => probe.kind === 'ollama')
+      return writeResult(ok((ollama ?? { kind: 'ollama', ready: false, detail: 'Ollama not detected.' }) as unknown as JsonValue), command.json)
+    }
+    const loggedIn = await runNativeAgentLogin(command.agent)
+    return writeResult(loggedIn, command.json)
+  }
   if (command._tag === 'Action') {
-    const env: NodeJS.ProcessEnv = command.relayUrl ? { ...process.env, INPUT_RELAY_URL: command.relayUrl } : process.env
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...(command.relayUrl ? { INPUT_RELAY_URL: command.relayUrl } : {}),
+      ...(command.relayMode ? { INPUT_RELAY_MODE: command.relayMode } : {}),
+    }
     const outcome = await runActionFromEnv(env, {
       dryRun: command.dryRun,
       failOnActionable: command.failOnActionable,
       proofMode: command.proofMode,
       ...(command.outputFile ? { outputFile: command.outputFile } : {}),
       ...(command.publishFile ? { publishFile: command.publishFile } : {}),
+      ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
+      ...(command.relayMode ? { relayMode: command.relayMode } : {}),
     })
     if (outcome._tag === 'Err')
       return writeResult(outcome, command.json)
@@ -178,20 +230,53 @@ async function main(args: string[]): Promise<number> {
     const token = process.env.OCTORUN_BRIDGE_SECRET?.trim()
     if (!token)
       return writeResult(err({ _tag: 'Configuration', message: 'octorun bridge requires OCTORUN_BRIDGE_SECRET.' }), command.json)
-    const model = command.model ?? (command.provider === 'claude' ? 'claude-opus-5-5' : '')
-    const provider = command.provider === 'claude'
-      ? ok(createClaudeProvider({ command: command.command ?? 'claude', model, stateDir: resolvePaths().stateDir }))
-      : command.provider === 'acp'
-        ? command.command
-          ? ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}), allowTools: true, readOnly: true }))
-          : err({ _tag: 'Configuration', message: 'bridge --provider acp requires --command.' })
-        : createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model, apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
-    if (provider._tag === 'Err')
-      return writeResult(provider, command.json)
+    const stateDir = resolvePaths().stateDir
+    const kinds: BridgeProviderKind[] = command.providers ?? [command.provider]
+    const buildBridgeProvider = (kind: BridgeProviderKind): Result<AgentProvider> => {
+      if (kind === 'claude')
+        return ok(createClaudeProvider({ command: command.command ?? 'claude', model: command.model ?? 'claude-opus-5-5', stateDir }))
+      if (kind === 'codex')
+        return ok(createCodexCliProvider({ ...(command.command ? { command: command.command } : {}), ...(command.model ? { model: command.model } : {}), stateDir }))
+      if (kind === 'agy')
+        return ok(createAgyCliProvider({ ...(command.command ? { command: command.command } : {}), ...(command.model ? { model: command.model } : {}) }))
+      if (kind === 'ollama')
+        return createOllamaProvider({ ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}), model: command.model ?? 'qwen2.5-coder:32b' })
+      if (kind === 'acp') {
+        if (!command.command)
+          return err({ _tag: 'Configuration', message: 'bridge --provider acp requires --command.' })
+        return ok(createAcpProvider({ command: command.command, ...(command.model ? { model: command.model } : {}), allowTools: true, readOnly: true }))
+      }
+      return createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model: command.model ?? '', apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
+    }
+    const builtEntries: Array<{ kind: BridgeProviderKind, provider: AgentProvider }> = []
+    for (const kind of kinds) {
+      const built = buildBridgeProvider(kind)
+      if (built._tag === 'Err')
+        return writeResult(built, command.json)
+      builtEntries.push({ kind, provider: built.value })
+    }
+    const provider: AgentProvider = builtEntries.length === 1
+      ? builtEntries[0]!.provider
+      : createFailoverProvider(builtEntries, {
+          onFallback(event) {
+            if (!command.json)
+              process.stderr.write(`${JSON.stringify({ _tag: 'ProviderFallback', ...event })}\n`)
+          },
+        })
+    const detectedProbes = await detectLocalAgents()
+    const probeByKind = new Map(toBridgeProviderStatuses(detectedProbes).map(item => [item.kind, item]))
+    const providerStatuses: BridgeProviderStatus[] = builtEntries.map(({ kind, provider: item }) => {
+      const probed = probeByKind.get(kind)
+      return probed ?? { kind, id: item.id, ready: true }
+    })
+    const capabilities = command.noChatProxy ? (['review-job'] as const) : (['chat', 'review-job'] as const)
     const bridge = startLocalBridge({
       relayUrl: command.relayUrl,
       token,
-      provider: provider.value,
+      provider,
+      capabilities: [...capabilities],
+      providers: providerStatuses,
+      allowChatProxy: !command.noChatProxy,
       ...(command.workerId ? { workerId: command.workerId } : {}),
       ...(command.concurrency ? { maxConcurrency: command.concurrency } : {}),
       onEvent(event) {
@@ -207,7 +292,7 @@ async function main(args: string[]): Promise<number> {
       const message = error instanceof Error ? error.message : 'Failed to connect to bridge relay.'
       return writeResult(err({ _tag: 'Transient', message }), command.json)
     }
-    writeResult(ok({ connected: true, workerId: bridge.workerId, relayUrl: command.relayUrl, provider: provider.value.id }), command.json)
+    writeResult(ok({ connected: true, workerId: bridge.workerId, relayUrl: command.relayUrl, provider: provider.id, providers: providerStatuses as unknown as JsonValue, capabilities: [...capabilities] }), command.json)
     await new Promise<void>((resolveStop) => {
       const stop = () => {
         process.off('SIGINT', stop)

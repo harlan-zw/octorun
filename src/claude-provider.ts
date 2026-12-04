@@ -15,6 +15,8 @@ export interface ClaudeProviderOptions {
   maxInputBytes?: number
   /** Source for stored-login, locale, platform, proxy, and CA settings. Other variables are excluded. */
   env?: NodeJS.ProcessEnv
+  /** Explicitly allow passing `CLAUDE_CODE_OAUTH_TOKEN` from `env` for single-user CI setups. */
+  allowOAuthToken?: boolean
   spawn?: typeof spawn
 }
 
@@ -215,11 +217,16 @@ async function privateWorkspace(stateDir: string): Promise<string> {
 
 export function createClaudeProvider(options: ClaudeProviderOptions): ClaudeAgentProvider {
   const config = configuration(options)
-  const environment = claudeEnvironment(options.env ?? process.env)
+  const sourceEnv = options.env ?? process.env
+  const baseEnv = claudeEnvironment(sourceEnv)
+  const oauthToken = options.allowOAuthToken === true && typeof sourceEnv.CLAUDE_CODE_OAUTH_TOKEN === 'string' && sourceEnv.CLAUDE_CODE_OAUTH_TOKEN.trim().length > 0
+    ? sourceEnv.CLAUDE_CODE_OAUTH_TOKEN.trim()
+    : undefined
+  const environment = oauthToken ? { ...baseEnv, CLAUDE_CODE_OAUTH_TOKEN: oauthToken } : baseEnv
   const spawnProcess = options.spawn ?? spawn
   // Claude adds framing even when its default system prompt and tools are absent.
   const inputTokenOverhead = 2048
-  const id = createHash('sha256').update(JSON.stringify({ config, environment, inputTokenOverhead })).digest('hex').slice(0, 24)
+  const id = createHash('sha256').update(JSON.stringify({ config, environment: baseEnv, hasOAuthToken: Boolean(oauthToken), inputTokenOverhead })).digest('hex').slice(0, 24)
   return {
     id: `claude-cli:v3:${id}`,
     inputTokenOverhead,
