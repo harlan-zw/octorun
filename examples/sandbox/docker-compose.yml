@@ -1,0 +1,34 @@
+# Hardened Docker Compose config for `octorun bridge`.
+#
+# Prerequisites:
+#   1. Create ~/.config/octorun/bridge.env (`octorun setup --mode bridge --relay <relay-url> --write-env`).
+#   2. Authenticate on the host (`claude auth login` and/or `codex login`).
+#   3. Ensure mounted auth directories exist on the host (`mkdir -p ~/.claude ~/.codex`).
+#
+# Run:
+#   docker compose build --build-arg INSTALL_CODEX=1
+#   docker compose up -d
+
+services:
+  octorun-bridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        UID: ${OCTORUN_UID:-10001}
+        GID: ${OCTORUN_GID:-10001}
+    image: octorun-bridge:latest
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid
+      - /home/octorun/.local/state:rw,nosuid,uid=${OCTORUN_UID:-10001},gid=${OCTORUN_GID:-10001},mode=0700
+    env_file:
+      - ${HOME}/.config/octorun/bridge.env
+    volumes:
+      - ${HOME}/.claude:/home/octorun/.claude
+      - ${HOME}/.codex:/home/octorun/.codex
