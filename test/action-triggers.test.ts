@@ -3,9 +3,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { runActionFromEnv } from '../src/action.ts'
 import { parseConversationJobRequestPayload, parseReviewJobRequestPayload } from '../src/bridge-protocol.ts'
 import { findingMarker, overviewMarker, publicationMarker } from '../src/github-publication.ts'
+import { runActionFromEnv } from '../src/index.ts'
 import { findingFingerprint } from '../src/review.ts'
 
 const dirs: string[] = []
@@ -332,6 +332,69 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     expect(mock.externalRequests).toHaveLength(0)
   })
 
+  describe.each(['pull_request', 'pull_request_target'])('%s label authorization', (eventName) => {
+    describe.each(['job', 'chat', 'direct'])('%s review transport', (transport) => {
+      it.each([
+        { actor: 'triage', sender: { id: 10, login: 'collaborator', type: 'User' }, permission: 'triage', expected: 'denied' },
+        { actor: 'bot', sender: { id: 10, login: 'collaborator', type: 'Bot' }, permission: 'write', expected: 'skipped' },
+        { actor: 'write', sender: { id: 10, login: 'collaborator', type: 'User' }, permission: 'write', expected: 'review' },
+        { actor: 'missing', sender: undefined, permission: 'write', expected: 'skipped' },
+        { actor: 'malformed', sender: { login: 'collaborator', type: 'User' }, permission: 'write', expected: 'skipped' },
+      ])('allows only human write collaborators to start a review: $actor', async ({ sender, permission, expected }) => {
+        const eventPath = await writeEvent({
+          action: 'labeled',
+          repository: { full_name: 'acme/repo' },
+          pull_request: { number: 14, head: { sha: HEAD_SHA } },
+          label: { name: ' Paid Review ' },
+          sender,
+        })
+        const mock = createActionMockFetch({
+          repository: 'acme/repo',
+          pullRequestNumber: 14,
+          permissions: { collaborator: { id: 10, permission } },
+          onExternalRequest: () => new Response(JSON.stringify(transport === 'job'
+            ? { ok: true, report: buildCleanReport(HEAD_SHA, BASE_SHA) }
+            : {
+                choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '{"findings":[]}' } }],
+                usage: { prompt_tokens: 40, completion_tokens: 12 },
+              }), { status: 200 }),
+        })
+
+        const result = await runActionFromEnv({
+          GITHUB_TOKEN: 'fixture-github',
+          GITHUB_EVENT_NAME: eventName,
+          GITHUB_EVENT_PATH: eventPath,
+          INPUT_TRIGGER_LABEL: 'paid review',
+          INPUT_PROVIDER: 'http',
+          INPUT_BASE_URL: 'https://llm.example.net/v1',
+          INPUT_API_KEY: 'fixture-provider',
+          INPUT_MODEL: 'fixture-model',
+          ...(transport === 'direct'
+            ? {}
+            : {
+                INPUT_RELAY_URL: 'https://relay.example.net',
+                INPUT_RELAY_MODE: transport,
+                OCTORUN_CLIENT_TOKEN: 'fixture-client',
+              }),
+        }, { fetch: mock.fetch })
+
+        if (expected === 'review') {
+          expect(result._tag === 'Err' ? result.error : result.value.published).toBe(true)
+          expect(mock.externalRequests.length).toBeGreaterThan(0)
+        }
+        else {
+          expect(mock.externalRequests).toHaveLength(0)
+          expect(mock.githubRequests.filter(req => req.method !== 'GET')).toHaveLength(0)
+          expect(mock.githubRequests.filter(req => !req.path.endsWith('/collaborators/collaborator/permission'))).toHaveLength(0)
+          if (expected === 'denied')
+            expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+          else
+            expect(result).toMatchObject({ _tag: 'Ok', value: { skipped: true, published: false } })
+        }
+      })
+    })
+  })
+
   it('runs review on matching pull_request_target labeled event and skips non-matching labels', async () => {
     const nonMatchingPath = await writeEvent({
       action: 'labeled',
@@ -360,10 +423,12 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       repository: { full_name: 'acme/repo' },
       pull_request: { number: 14, head: { sha: HEAD_SHA } },
       label: { name: '  Octorun:Review  ' },
+      sender: { id: 10, login: 'maintainer', type: 'User' },
     })
     const matchMock = createActionMockFetch({
       repository: 'acme/repo',
       pullRequestNumber: 14,
+      permissions: { maintainer: { id: 10, permission: 'write' } },
       onExternalRequest: () => new Response(JSON.stringify({ ok: true, report: buildCleanReport(HEAD_SHA, BASE_SHA) }), { status: 200 }),
     })
     const matched = await runActionFromEnv({

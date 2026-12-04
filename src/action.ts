@@ -1482,6 +1482,25 @@ export async function runActionFromEnv(
     const labelName = typeof labelObj?.name === 'string' ? labelObj.name.trim().toLowerCase() : ''
     if (labelName !== triggerLabel.trim().toLowerCase())
       return skippedActionOutcome(repository, pullRequestNumber, payloadHeadSha)
+
+    const senderActor = parseGitHubActor(payload.sender)
+    if (senderActor._tag === 'Err' || senderActor.value.kind !== 'User')
+      return skippedActionOutcome(repository, pullRequestNumber, payloadHeadSha)
+
+    const client = createStaticTokenGitHubClient({
+      token,
+      ...(apiUrl ? { apiUrl } : {}),
+      fetch: fetchFn,
+      now: () => now().getTime(),
+    })
+    const permission = await authorizeGitHubCommand({
+      command: { _tag: 'Review', full: false },
+      actor: senderActor.value,
+      repository,
+      resolvePermission: (name, targetActor) => client.permission(name, targetActor),
+    })
+    if (permission._tag === 'Err')
+      return permission
   }
   else if (eventName === 'issue_comment') {
     const issueObj = isRecord(payload.issue) ? payload.issue : null
