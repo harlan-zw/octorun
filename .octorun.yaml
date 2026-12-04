@@ -10,6 +10,17 @@ review:
   ignorePaths:
     - '**/dist/**'
     - '**/*.snap'
+  mergeRisk:
+    sensitivePaths:
+      - '**/migrations/**'
+      - '**/*.sql'
+      - '**/.env*'
+      - '**/auth/**'
+      - '**/security/**'
+      - 'src/*auth*'
+      - 'src/*security*'
+      - 'src/*sandbox*'
+      - 'relay/**'
 
 gate:
   enabled: true
@@ -24,6 +35,7 @@ checks:
     paths:
       - 'src/**'
       - 'relay/**'
+      - package.json
     mode: live
     metrics:
       - bundle-size

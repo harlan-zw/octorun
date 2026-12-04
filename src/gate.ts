@@ -146,7 +146,7 @@ export function planPullRequestReview(input: GatePlanInput): ReviewPlan {
   // Evaluate compiled repo-specialized checks from trusted `.octorun.yaml`.
   const specializedStage2: PlannedCheck[] = []
   for (const check of checks) {
-    const matched = files.filter(file => matchesAnyGlob(file.path, check.paths)).map(file => file.path)
+    const matched = files.filter(file => touchedPaths(file).some(path => matchesAnyGlob(path, check.paths))).map(file => file.path)
     if (matched.length === 0 && !check.always)
       continue
     const definition = COMPILED_SPECIALIZED_CHECKS[check.id]

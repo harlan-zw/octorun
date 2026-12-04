@@ -37,7 +37,7 @@ export const DEFAULT_MERGE_RISK_POLICY: MergeRiskPolicy = {
 }
 
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
-const INSTRUCTION_FILE_BASENAMES = new Set(['agents.md', 'claude.md', 'gemini.md', 'skill.md', 'glossary.md', 'copy.md', '.octorun.yaml', '.octorun.yml'])
+const INSTRUCTION_FILE_BASENAMES = new Set(['agents.md', 'claude.md', 'gemini.md', 'skill.md', 'glossary.md', 'copy.md', 'vision.md', '.octorun.yaml', '.octorun.yml'])
 const PROTECTED_PREFIXES = ['.github/', '.claude/', '.claude-plugin/', '.codex/', '.codex-plugin/', '.agents/', '.octorun/', 'agent-context/']
 
 function severity(risk: MergeRisk): number {
