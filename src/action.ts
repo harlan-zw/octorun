@@ -9,7 +9,7 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
 import { authorizeGitHubCommand, parseGitHubCommand } from './github-commands.ts'
-import { createGitHubPublisher, isOctorunFinding, overviewMarker, publicationMarker, resolveFixedOctorunThreads } from './github-publication.ts'
+import { createGitHubPublisher, isOctorunFinding, overviewMarker, publicationMarker } from './github-publication.ts'
 import { createGitHubClient, createGitHubSnapshotReader, githubRepositoryPath, parseGitHubActor } from './github.ts'
 import { loadTrustedProjectValues } from './project-values.ts'
 import { createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider } from './providers.ts'
@@ -94,7 +94,6 @@ export interface GitHubActionOutcome {
   outputFile?: string
   skipped?: boolean
   reply?: string
-  resolvedThreads?: number
 }
 
 export interface GitHubActionReviewOutcome extends GitHubActionOutcome {
@@ -570,7 +569,7 @@ async function publishVerifiedReport(options: {
   baseSha: string
   report: ReviewReport
   label: string
-}): Promise<Result<{ resolvedThreads: number }>> {
+}): Promise<Result<void>> {
   const store = openStore({ path: options.statePath ?? ':memory:', now: options.now })
   try {
     const disabledProvider: AgentProvider = {
@@ -627,16 +626,9 @@ async function publishVerifiedReport(options: {
     const finished = await drainActionRun(runner, started.value.id, options.now)
     if (!finished || finished.state._tag !== 'Succeeded')
       return err({ _tag: 'Permanent', message: formatIncompleteRunReason(options.label, finished) })
-    const resolution = await resolveFixedOctorunThreads({
-      client: options.client,
-      repository: options.repository.fullName,
-      pullRequestNumber: options.pullRequestNumber,
-      activeFingerprints: options.report.fingerprints,
-      coverage: options.report.coverage,
-      scope: options.report.scope,
-    })
-    const resolvedThreads = resolution._tag === 'Ok' ? resolution.value.resolved : 0
-    return ok({ resolvedThreads })
+    // Reports do not contain trusted evidence that existing findings are fixed.
+    // Keep existing threads open, regardless of coverage or missing fingerprints.
+    return ok(undefined)
   }
   finally {
     store.close()
@@ -820,7 +812,6 @@ export async function publishActionArtifact(options: PublishActionArtifactOption
     report: artifact.report,
     published: true,
     shouldFail: options.failOnActionable === true && artifact.report.outcome === 'actionable',
-    ...(published.value.resolvedThreads > 0 ? { resolvedThreads: published.value.resolvedThreads } : {}),
   })
 }
 
@@ -938,7 +929,6 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
         }
       : dispatched.value
 
-    let resolvedThreads = 0
     if (postToGitHub) {
       const published = await publishVerifiedReport({
         client,
@@ -960,7 +950,6 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       })
       if (published._tag === 'Err')
         return published
-      resolvedThreads = published.value.resolvedThreads
     }
 
     const resolvedOutputFile = options.outputFile ? resolve(options.outputFile) : undefined
@@ -973,7 +962,6 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       published: postToGitHub,
       shouldFail: options.failOnActionable === true && report.outcome === 'actionable',
       ...(resolvedOutputFile ? { outputFile: resolvedOutputFile } : {}),
-      ...(resolvedThreads > 0 ? { resolvedThreads } : {}),
     }
     if (resolvedOutputFile) {
       const written = await writeActionArtifact(resolvedOutputFile, outcome)
@@ -1048,21 +1036,6 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     if (parsed._tag === 'Err')
       return parsed
 
-    let resolvedThreads = 0
-    const publishTask = finished.tasks.find(task => task.definition.uses === 'review.publish')
-    if (postToGitHub && publishTask?.state._tag === 'Succeeded') {
-      const resolution = await resolveFixedOctorunThreads({
-        client,
-        repository: options.repository,
-        pullRequestNumber: options.pullRequestNumber,
-        activeFingerprints: parsed.value.fingerprints,
-        coverage: parsed.value.coverage,
-        scope: parsed.value.scope,
-      })
-      if (resolution._tag === 'Ok')
-        resolvedThreads = resolution.value.resolved
-    }
-
     const resolvedOutputFile = options.outputFile ? resolve(options.outputFile) : undefined
     const outcome: GitHubActionReviewOutcome = {
       repository: options.repository,
@@ -1073,7 +1046,6 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       published: postToGitHub,
       shouldFail: options.failOnActionable === true && parsed.value.outcome === 'actionable',
       ...(resolvedOutputFile ? { outputFile: resolvedOutputFile } : {}),
-      ...(resolvedThreads > 0 ? { resolvedThreads } : {}),
     }
     if (resolvedOutputFile) {
       const written = await writeActionArtifact(resolvedOutputFile, outcome)
