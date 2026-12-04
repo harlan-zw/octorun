@@ -44,6 +44,7 @@ export interface AgyCliProviderOptions {
   args?: readonly string[]
   headlessArgs?: readonly string[]
   cwd?: string
+  stateDir?: string
   timeoutMs?: number
   maxResponseBytes?: number
   maxInputBytes?: number
@@ -636,6 +637,7 @@ export function createAgyCliProvider(options: AgyCliProviderOptions = {}): Agent
 
   const environment = sanitizeCliEnvironment(options.env ?? process.env, AGY_EXTRA_ENV_KEYS)
   const spawnProcess = options.spawn ?? spawn
+  const turnBaseDir = resolve(options.stateDir ?? join(tmpdir(), 'octorun-agy-turns'))
   const idHash = createHash('sha256')
     .update(JSON.stringify({ command, extraArgs, headlessArgs, model: model ?? null, timeoutMs }))
     .digest('hex')
@@ -654,40 +656,58 @@ export function createAgyCliProvider(options: AgyCliProviderOptions = {}): Agent
       if (formatted._tag === 'Err')
         return formatted
 
+      const explicitCwd = request.workspace ?? options.cwd
+      let tempTurnDir: string | null = null
+      if (explicitCwd === undefined) {
+        const created = await createPrivateTurnDir(turnBaseDir).then(
+          value => ok(value),
+          () => fail('Configuration', 'Antigravity could not create its private turn directory.', zeroUsage()),
+        )
+        if (created._tag === 'Err')
+          return created
+        tempTurnDir = created.value
+      }
+
       const args = [
         ...extraArgs,
         ...headlessArgs,
         ...(model ? ['--model', model] : []),
       ]
-      const cwd = request.workspace ?? options.cwd ?? process.cwd()
-      const output = await runCliProcess({
-        command,
-        args,
-        cwd,
-        env: environment,
-        input: formatted.value,
-        timeoutMs,
-        maxResponseBytes,
-        signal: request.signal,
-        spawnProcess,
-      })
+      const cwd = explicitCwd ?? tempTurnDir!
+      try {
+        const output = await runCliProcess({
+          command,
+          args,
+          cwd,
+          env: environment,
+          input: formatted.value,
+          timeoutMs,
+          maxResponseBytes,
+          signal: request.signal,
+          spawnProcess,
+        })
 
-      if (output._tag === 'Unavailable')
-        return fail('Configuration', 'Antigravity CLI (agy) could not start. Install agy and check PATH.', zeroUsage())
-      if (output._tag === 'Stopped') {
-        if (output.reason === 'cancelled')
-          return fail('Permanent', 'The Antigravity request was cancelled.')
-        if (output.reason === 'oversize')
-          return fail('Permanent', 'The Antigravity response exceeded its byte limit.')
-        return fail('Transient', output.reason === 'timeout' ? 'The Antigravity request timed out. Retry the run.' : 'The Antigravity process connection failed. Retry the run.')
+        if (output._tag === 'Unavailable')
+          return fail('Configuration', 'Antigravity CLI (agy) could not start. Install agy and check PATH.', zeroUsage())
+        if (output._tag === 'Stopped') {
+          if (output.reason === 'cancelled')
+            return fail('Permanent', 'The Antigravity request was cancelled.')
+          if (output.reason === 'oversize')
+            return fail('Permanent', 'The Antigravity response exceeded its byte limit.')
+          return fail('Transient', output.reason === 'timeout' ? 'The Antigravity request timed out. Retry the run.' : 'The Antigravity process connection failed. Retry the run.')
+        }
+
+        const stdoutText = output.stdout.toString('utf8')
+        const stderrText = output.stderr.toString('utf8')
+        if (output.exitCode !== 0)
+          return classifyCliFailure('Antigravity', 'agy login', `${stdoutText}\n${stderrText}`)
+
+        return parseCliTextOutput(stdoutText, request.maxOutputTokens)
       }
-
-      const stdoutText = output.stdout.toString('utf8')
-      const stderrText = output.stderr.toString('utf8')
-      if (output.exitCode !== 0)
-        return classifyCliFailure('Antigravity', 'agy login', `${stdoutText}\n${stderrText}`)
-
-      return parseCliTextOutput(stdoutText, request.maxOutputTokens)
+      finally {
+        if (tempTurnDir !== null)
+          await rm(tempTurnDir, { recursive: true, force: true })
+      }
     },
   }
 }

@@ -192,12 +192,14 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
   it('handles createAgyCliProvider happy path and classifies auth, capacity, transient, and missing CLI errors', async () => {
     let recordedArgs: string[] = []
     let recordedEnv: NodeJS.ProcessEnv | undefined
+    let recordedCwd: string | URL | undefined
     let recordedStdin = ''
 
     const makeSpawn = (mode: 'ok' | 'auth' | 'capacity' | 'transient' | 'enoent') =>
       ((_command: string, args: readonly string[] = [], options: SpawnOptions = {}) => {
         recordedArgs = [...args]
         recordedEnv = options.env
+        recordedCwd = options.cwd
         const { child } = createFakeChild((stdinText, proc) => {
           recordedStdin = stdinText
           if (mode === 'enoent') {
@@ -228,6 +230,7 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
 
     const happyProvider = createAgyCliProvider({
       model: 'gemini-3-pro',
+      stateDir: tempDir,
       env: { PATH: '/usr/bin', HOME: tempDir, GITHUB_TOKEN: 'blocked' },
       spawn: makeSpawn('ok'),
     })
@@ -236,6 +239,8 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(recordedArgs).toEqual(['-p', '--model', 'gemini-3-pro'])
     expect(recordedStdin).toContain('Inspect diff safely')
     expect(recordedEnv?.GITHUB_TOKEN).toBeUndefined()
+    expect(String(recordedCwd)).toContain(tempDir)
+    expect(String(recordedCwd)).not.toBe(process.cwd())
 
     const authResult = await createAgyCliProvider({ spawn: makeSpawn('auth') }).generate(makeRequest('hello'))
     expect(authResult._tag).toBe('Err')

@@ -238,7 +238,7 @@ async function main(args: string[]): Promise<number> {
       if (kind === 'codex')
         return ok(createCodexCliProvider({ ...(command.command ? { command: command.command } : {}), ...(command.model ? { model: command.model } : {}), stateDir }))
       if (kind === 'agy')
-        return ok(createAgyCliProvider({ ...(command.command ? { command: command.command } : {}), ...(command.model ? { model: command.model } : {}) }))
+        return ok(createAgyCliProvider({ ...(command.command ? { command: command.command } : {}), ...(command.model ? { model: command.model } : {}), stateDir }))
       if (kind === 'ollama')
         return createOllamaProvider({ ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}), model: command.model ?? 'qwen2.5-coder:32b' })
       if (kind === 'acp') {

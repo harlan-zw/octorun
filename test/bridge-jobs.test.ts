@@ -594,4 +594,58 @@ describe('bridge structured review job dispatch', () => {
       },
     })
   })
+
+  it('completes a large 70k-character PR diff review job under Claude input token overhead', async () => {
+    const relay = await startBridgeRelay({
+      port: 0,
+      workerToken: WORKER_TOKEN,
+      clientToken: CLIENT_TOKEN,
+      maxBodyBytes: 2 * 1024 * 1024,
+      waitForWorkerMs: 1000,
+    })
+    relays.push(relay)
+
+    const largeProvider = createReviewProvider('claude-large-budget')
+    largeProvider.inputTokenOverhead = 2048
+    const bridge = startLocalBridge({
+      relayUrl: relay.url,
+      token: WORKER_TOKEN,
+      provider: largeProvider,
+      allowChatProxy: false,
+    })
+    bridges.push(bridge)
+    await bridge.waitUntilConnected(3000)
+
+    const largePatchLines = Array.from({ length: 1400 }, (_, i) => `+export const line_${i} = '${'x'.repeat(30)}'`).join('\n')
+    const largeSnapshot = {
+      ...makeSnapshot(),
+      files: [
+        {
+          path: 'src/large-change.ts',
+          status: 'added' as const,
+          truncated: false,
+          patch: `@@ -0,0 +1,1400 @@\n${largePatchLines}`,
+        },
+      ],
+    }
+
+    const res = await fetch(`${relay.url}/v1/jobs/review`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'authorization': `Bearer ${CLIENT_TOKEN}`,
+      },
+      body: JSON.stringify({
+        repository: 'harlan-zw/octorun',
+        pullRequestNumber: 16,
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+        snapshot: largeSnapshot,
+      }),
+    })
+    expect(res.status).toBe(200)
+    const body = await res.json() as { ok: boolean, report: unknown }
+    expect(body.ok).toBe(true)
+    expect(parseReviewReport(body.report)._tag).toBe('Ok')
+  })
 })
