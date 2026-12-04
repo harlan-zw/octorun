@@ -360,7 +360,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       })
     }
 
-    const writes = mock.githubRequests.filter(req => req.method === 'POST' || req.method === 'PATCH')
+    const writes = mock.githubRequests.filter(req => (req.method === 'POST' || req.method === 'PATCH') && req.path !== '/graphql')
     expect(writes).toHaveLength(2)
 
     const overviewPost = writes.find(req => req.path === '/repos/acme/public-repo/issues/14/comments')
@@ -613,7 +613,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       fetch: stage2Mock.fetch,
     })
     expect(stage2._tag).toBe('Ok')
-    expect(stage2Mock.githubRequests.filter(req => req.method === 'POST')).toHaveLength(2)
+    expect(stage2Mock.githubRequests.filter(req => req.method === 'POST' && req.path !== '/graphql')).toHaveLength(2)
 
     // Explicit relayMode: chat preserves OpenAI-compatible /v1/chat/completions path.
     const chatMock = createCombinedMockFetch({

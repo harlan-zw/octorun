@@ -1,7 +1,7 @@
 import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
 import type { RepositoryPermission } from './github-commands.ts'
 import type { ReviewChanges } from './review.ts'
-import type { Actor, EventTarget, RepositoryRef, Result } from './types.ts'
+import type { Actor, EventTarget, RepositoryRef, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { githubHttpFailure, githubId, githubObject, githubTransportFailure, parseRepositoryName, readGitHubJson } from './github-auth.ts'
@@ -10,7 +10,8 @@ import { err, ok } from './types.ts'
 export { createGitHubAppAuth } from './github-auth.ts'
 export { authorizeGitHubCommand, parseGitHubCommand } from './github-commands.ts'
 export { normalizeGitHubWebhook, pollGitHubEvents, verifyWebhookSignature } from './github-events.ts'
-export { createGitHubPublisher, findingMarker, overviewMarker, publicationMarker } from './github-publication.ts'
+export type { ResolveThreadsOptions, ResolveThreadsResult } from './github-publication.ts'
+export { createGitHubPublisher, findingMarker, overviewMarker, publicationMarker, resolveFixedOctorunThreads } from './github-publication.ts'
 
 export interface PullRequestSnapshot {
   repository: RepositoryRef
@@ -34,6 +35,8 @@ export interface GitHubRequestOptions { method?: 'GET' | 'POST' | 'PATCH', body?
 export interface GitHubClient {
   auth: GitHubAppAuth
   request: (repository: string, access: GitHubAccess, path: string, options?: GitHubRequestOptions) => Promise<Result<unknown>>
+  /** Executes a GitHub GraphQL query or mutation and returns the unwrapped `data` payload. */
+  graphql?: (repository: string, access: GitHubAccess, query: string, variables?: Record<string, unknown>, signal?: AbortSignal) => Promise<Result<unknown>>
   paginate: (repository: string, path: string, signal?: AbortSignal) => Promise<Result<unknown[]>>
   repository: (repository: string, signal?: AbortSignal) => Promise<Result<GitHubRepository>>
   snapshot: (repository: string, number: number, signal?: AbortSignal) => Promise<Result<PullRequestSnapshot>>
@@ -65,10 +68,30 @@ export function parseGitHubPullRequest(input: unknown, repository: RepositoryRef
 export const githubRepositoryPath = (repository: string): string => `/repos/${repository.split('/').map(encodeURIComponent).join('/')}`
 export const githubDigest = (value: string): string => createHash('sha256').update(value).digest('hex')
 
+function githubGraphqlFailure(errors: readonly unknown[]): TaskFailure {
+  const objects = errors.map(githubObject).filter((item): item is Record<string, unknown> => item !== null)
+  const messages = objects
+    .map(item => typeof item.message === 'string' ? item.message.trim() : '')
+    .filter(message => message.length > 0)
+  const message = messages[0] ?? 'GitHub GraphQL request failed.'
+  const types = objects.map(item => typeof item.type === 'string' ? item.type.toUpperCase() : '')
+  const combined = messages.join(' ')
+  if (types.some(type => ['FORBIDDEN', 'UNAUTHORIZED', 'INSUFFICIENT_SCOPES'].includes(type))
+    || /\b(?:forbidden|permission|unauthorized|not authorized|resource not accessible)\b/i.test(combined)) {
+    return { _tag: 'Authorization', message }
+  }
+  if (types.some(type => ['RATE_LIMITED', 'RATE_LIMIT'].includes(type))
+    || /\b(?:rate limit|abuse detection)\b/i.test(combined)) {
+    return { _tag: 'Capacity', message }
+  }
+  return { _tag: 'Permanent', message }
+}
+
 export function createGitHubClient(options: { auth: GitHubAppAuth, fetch?: typeof globalThis.fetch, now?: () => number, apiUrl?: string, maxPages?: number }): GitHubClient {
   const fetch = options.fetch ?? globalThis.fetch
   const now = options.now ?? Date.now
-  const base = (options.apiUrl ?? 'https://api.github.com').replace(/\/$/, '')
+  const base = (options.apiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
+  const graphqlUrl = base.endsWith('/api/v3') ? `${base.slice(0, -'/api/v3'.length)}/api/graphql` : `${base}/graphql`
   let bot: Actor | undefined
   const request: GitHubClient['request'] = async (repository, access, path, requestOptions = {}) => {
     if (requestOptions.signal?.aborted)
@@ -101,6 +124,56 @@ export function createGitHubClient(options: { auth: GitHubAppAuth, fetch?: typeo
         return err(failure)
       }
       return response.value.status === 204 ? ok(null) : readGitHubJson(response.value, undefined, requestOptions.signal)
+    }
+    return err({ _tag: 'Authorization', message: 'GitHub rejected the refreshed App credential.' })
+  }
+  const graphql: NonNullable<GitHubClient['graphql']> = async (repository, access, query, variables, signal) => {
+    if (signal?.aborted)
+      return err(githubTransportFailure(signal))
+    const parsed = parseRepositoryName(repository)
+    if (parsed._tag === 'Err')
+      return parsed
+    const payload = variables === undefined ? { query } : { query, variables }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const credential = await options.auth.token(repository, access, signal)
+      if (credential._tag === 'Err')
+        return credential
+      const response = await Promise.resolve().then(() => fetch(graphqlUrl, {
+        method: 'POST',
+        headers: {
+          'authorization': `Bearer ${credential.value.token}`,
+          'accept': 'application/vnd.github+json',
+          'content-type': 'application/json',
+          'user-agent': 'octorun',
+        },
+        body: JSON.stringify(payload),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+        redirect: 'error',
+      })).then(ok).catch(() => err(githubTransportFailure(signal)))
+      if (response._tag === 'Err')
+        return response
+      if (!response.value.ok) {
+        const failure = githubHttpFailure(response.value, now())
+        await response.value.body?.cancel().catch(() => {
+          // This rejected response already has an HTTP outcome. Discard failures cannot replace it.
+        })
+        if (response.value.status === 401 && attempt === 0) {
+          options.auth.invalidate(repository, access)
+          continue
+        }
+        return err(failure)
+      }
+      const decoded = await readGitHubJson(response.value, undefined, signal)
+      if (decoded._tag === 'Err')
+        return decoded
+      const envelope = githubObject(decoded.value)
+      if (!envelope)
+        return err({ _tag: 'Permanent', message: 'GitHub returned an invalid GraphQL response.' })
+      if (Array.isArray(envelope.errors) && envelope.errors.length > 0)
+        return err(githubGraphqlFailure(envelope.errors))
+      if (!('data' in envelope))
+        return err({ _tag: 'Permanent', message: 'GitHub returned an invalid GraphQL response.' })
+      return ok(envelope.data)
     }
     return err({ _tag: 'Authorization', message: 'GitHub rejected the refreshed App credential.' })
   }
@@ -178,6 +251,7 @@ export function createGitHubClient(options: { auth: GitHubAppAuth, fetch?: typeo
   return {
     auth: options.auth,
     request,
+    graphql,
     paginate,
     repository,
     snapshot,

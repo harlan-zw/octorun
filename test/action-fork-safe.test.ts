@@ -272,7 +272,7 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
     expect(stage2.value.published).toBe(true)
     expect(stage2.value.shouldFail).toBe(true)
 
-    const writes = stage2GitHub.requests.filter(req => req.method === 'POST' || req.method === 'PATCH')
+    const writes = stage2GitHub.requests.filter(req => (req.method === 'POST' || req.method === 'PATCH') && req.path !== '/graphql')
     expect(writes).toHaveLength(2)
 
     const overviewPost = writes.find(req => req.path === '/repos/acme/public-repo/issues/14/comments')
