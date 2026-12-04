@@ -1,0 +1,82 @@
+# Weekly repository-scoped scheduled review routine using GitHub Actions.
+# Reviews up to 5 open non-draft pull requests on a weekly schedule or on demand.
+#
+# GitHub Actions 60-day inactivity rule:
+# GitHub pauses `on: schedule` workflows automatically after 60 days without commits.
+# Trigger `workflow_dispatch` manually or re-enable the workflow in the Actions tab if paused.
+
+name: Octorun Scheduled Routine
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Optional pull request number to review immediately
+        required: false
+        default: ''
+
+concurrency:
+  group: octorun-scheduled-routine
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      prs: ${{ steps.select.outputs.prs }}
+    steps:
+      - name: Select open pull requests
+        id: select
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PR_NUMBER: ${{ github.event.inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_PR_NUMBER" ]; then
+            echo "prs=[$INPUT_PR_NUMBER]" >> "$GITHUB_OUTPUT"
+          else
+            PRS=$(gh pr list --repo "${{ github.repository }}" --state open --search 'draft:false' --limit 5 --json number --jq '[.[].number]')
+            echo "prs=$PRS" >> "$GITHUB_OUTPUT"
+          fi
+
+  weekly-review:
+    needs: select
+    if: needs.select.outputs.prs != '[]' && needs.select.outputs.prs != ''
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        pr_number: ${{ fromJson(needs.select.outputs.prs) }}
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+
+      - name: Write pull request event payload
+        id: write-event
+        env:
+          PR_NUMBER: ${{ matrix.pr_number }}
+        run: |
+          set -euo pipefail
+          mkdir -p .octorun-events
+          printf '{"repository":{"full_name":"%s"},"pull_request":{"number":%s}}\n' "${{ github.repository }}" "$PR_NUMBER" > ".octorun-events/pr-${PR_NUMBER}.json"
+          echo "event_path=.octorun-events/pr-${PR_NUMBER}.json" >> "$GITHUB_OUTPUT"
+
+      - name: Run Octorun review via Job-Dispatch relay
+        uses: harlan-zw/octorun@v0.2.0
+        with:
+          relay-url: ${{ vars.OCTORUN_RELAY_URL }}
+          relay-mode: job
+          # Or leave OCTORUN_RELAY_URL unset and pass api-key: ${{ secrets.OCTORUN_API_KEY }} + model.
+          proof-mode: off
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          GITHUB_EVENT_PATH: ${{ steps.write-event.outputs.event_path }}
+          OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}

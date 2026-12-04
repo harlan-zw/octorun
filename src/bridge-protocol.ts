@@ -70,16 +70,42 @@ export interface FormatOpenAIChatResponseInput {
   created?: number
 }
 
+export type BridgeProviderKind = 'claude' | 'codex' | 'agy' | 'acp' | 'ollama' | 'http'
+
+export type BridgeCapability = 'chat' | 'review-job'
+
+export interface BridgeProviderStatus {
+  kind: BridgeProviderKind
+  id: string
+  ready: boolean
+  detail?: string
+}
+
+export interface ReviewJobRequestPayload {
+  repository: string
+  pullRequestNumber: number
+  headSha: string
+  baseSha: string
+  snapshot: JsonValue
+  repoContext?: JsonValue
+  projectValues?: JsonValue
+  useGate?: boolean
+  model?: string
+}
+
 export type WorkerFrame
-  = | { _tag: 'Hello', token: string, workerId: string, providerId: string, maxConcurrency: number }
+  = | { _tag: 'Hello', token: string, workerId: string, providerId: string, maxConcurrency: number, capabilities?: BridgeCapability[], providers?: BridgeProviderStatus[] }
     | { _tag: 'Pong', at: number }
     | { _tag: 'ChatResponse', jobId: string, status: number, body: JsonValue }
+    | { _tag: 'ReviewJobResponse', jobId: string, status: number, body: JsonValue }
 
 export type RelayFrame
   = | { _tag: 'Welcome', workerId: string }
     | { _tag: 'Ping', at: number }
     | { _tag: 'ChatRequest', jobId: string, body: OpenAIChatRequest }
     | { _tag: 'ChatCancel', jobId: string }
+    | { _tag: 'ReviewJobRequest', jobId: string, payload: ReviewJobRequestPayload }
+    | { _tag: 'JobCancel', jobId: string }
     | { _tag: 'Error', message: string }
 
 const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
@@ -294,6 +320,65 @@ export function parseOpenAIChatRequest(raw: unknown): Result<OpenAIChatRequest> 
   })
 }
 
+const BRIDGE_PROVIDER_KINDS = new Set<BridgeProviderKind>(['claude', 'codex', 'agy', 'acp', 'ollama', 'http'])
+const BRIDGE_CAPABILITIES = new Set<BridgeCapability>(['chat', 'review-job'])
+const COMMIT_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i
+
+export function parseBridgeProviderStatuses(raw: unknown): Result<BridgeProviderStatus[]> {
+  if (!Array.isArray(raw) || raw.length > 16)
+    return err({ _tag: 'Configuration', message: 'Bridge providers must be an array of at most 16 entries.' })
+  const parsed: BridgeProviderStatus[] = []
+  for (const item of raw) {
+    if (!isPlainRecord(item)
+      || typeof item.kind !== 'string'
+      || !BRIDGE_PROVIDER_KINDS.has(item.kind as BridgeProviderKind)
+      || !isNonEmptyString(item.id, 128)
+      || typeof item.ready !== 'boolean'
+      || (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 512))) {
+      return err({ _tag: 'Configuration', message: 'Invalid bridge provider status entry.' })
+    }
+    parsed.push({
+      kind: item.kind as BridgeProviderKind,
+      id: item.id,
+      ready: item.ready,
+      ...(item.detail !== undefined ? { detail: item.detail } : {}),
+    })
+  }
+  return ok(parsed)
+}
+
+export function parseReviewJobRequestPayload(raw: unknown): Result<ReviewJobRequestPayload> {
+  if (!isPlainRecord(raw))
+    return err({ _tag: 'Configuration', message: 'Review job payload must be a JSON object.' })
+  if (!isNonEmptyString(raw.repository, 200) || !/^[^/\s]+\/[^/\s]+$/.test(raw.repository))
+    return err({ _tag: 'Configuration', message: 'Review job requires a valid owner/repository.' })
+  if (!isSafeIntInRange(raw.pullRequestNumber, 1, 10_000_000))
+    return err({ _tag: 'Configuration', message: 'Review job requires a positive pullRequestNumber.' })
+  if (typeof raw.headSha !== 'string' || !COMMIT_SHA_RE.test(raw.headSha) || typeof raw.baseSha !== 'string' || !COMMIT_SHA_RE.test(raw.baseSha))
+    return err({ _tag: 'Configuration', message: 'Review job requires valid headSha and baseSha commit digests.' })
+  if (!isJsonValue(raw.snapshot))
+    return err({ _tag: 'Configuration', message: 'Review job requires a JSON snapshot.' })
+  if (raw.repoContext !== undefined && !isJsonValue(raw.repoContext))
+    return err({ _tag: 'Configuration', message: 'Review job repoContext must be valid JSON.' })
+  if (raw.projectValues !== undefined && !isJsonValue(raw.projectValues))
+    return err({ _tag: 'Configuration', message: 'Review job projectValues must be valid JSON.' })
+  if (raw.useGate !== undefined && typeof raw.useGate !== 'boolean')
+    return err({ _tag: 'Configuration', message: 'Review job useGate must be a boolean.' })
+  if (raw.model !== undefined && !isNonEmptyString(raw.model, 200))
+    return err({ _tag: 'Configuration', message: 'Review job model must be a non-empty string.' })
+  return ok({
+    repository: raw.repository,
+    pullRequestNumber: raw.pullRequestNumber,
+    headSha: raw.headSha,
+    baseSha: raw.baseSha,
+    snapshot: raw.snapshot,
+    ...(raw.repoContext !== undefined ? { repoContext: raw.repoContext } : {}),
+    ...(raw.projectValues !== undefined ? { projectValues: raw.projectValues } : {}),
+    ...(raw.useGate !== undefined ? { useGate: raw.useGate } : {}),
+    ...(raw.model !== undefined ? { model: raw.model } : {}),
+  })
+}
+
 export function parseWorkerFrame(raw: unknown): Result<WorkerFrame> {
   const decoded = decodeRawJson(raw)
   if (decoded._tag === 'Err')
@@ -309,12 +394,29 @@ export function parseWorkerFrame(raw: unknown): Result<WorkerFrame> {
       || !isSafeIntInRange(value.maxConcurrency, 1, 64)) {
       return err({ _tag: 'Configuration', message: 'Invalid Hello frame payload.' })
     }
+    let capabilities: BridgeCapability[] | undefined
+    if (value.capabilities !== undefined) {
+      if (!Array.isArray(value.capabilities) || value.capabilities.length === 0 || value.capabilities.length > 8
+        || value.capabilities.some(item => typeof item !== 'string' || !BRIDGE_CAPABILITIES.has(item as BridgeCapability))) {
+        return err({ _tag: 'Configuration', message: 'Invalid Hello capabilities list.' })
+      }
+      capabilities = value.capabilities as BridgeCapability[]
+    }
+    let providers: BridgeProviderStatus[] | undefined
+    if (value.providers !== undefined) {
+      const parsedProviders = parseBridgeProviderStatuses(value.providers)
+      if (parsedProviders._tag === 'Err')
+        return parsedProviders
+      providers = parsedProviders.value
+    }
     return ok({
       _tag: 'Hello',
       token: value.token,
       workerId: value.workerId,
       providerId: value.providerId,
       maxConcurrency: value.maxConcurrency,
+      ...(capabilities !== undefined ? { capabilities } : {}),
+      ...(providers !== undefined ? { providers } : {}),
     })
   }
 
@@ -324,14 +426,14 @@ export function parseWorkerFrame(raw: unknown): Result<WorkerFrame> {
     return ok({ _tag: 'Pong', at: value.at })
   }
 
-  if (value._tag === 'ChatResponse') {
+  if (value._tag === 'ChatResponse' || value._tag === 'ReviewJobResponse') {
     if (!isNonEmptyString(value.jobId, 128)
       || !isSafeIntInRange(value.status, 100, 599)
       || !isJsonValue(value.body)) {
-      return err({ _tag: 'Configuration', message: 'Invalid ChatResponse frame payload.' })
+      return err({ _tag: 'Configuration', message: `Invalid ${value._tag} frame payload.` })
     }
     return ok({
-      _tag: 'ChatResponse',
+      _tag: value._tag,
       jobId: value.jobId,
       status: value.status,
       body: value.body,
@@ -370,10 +472,19 @@ export function parseRelayFrame(raw: unknown): Result<RelayFrame> {
     return ok({ _tag: 'ChatRequest', jobId: value.jobId, body: parsedBody.value })
   }
 
-  if (value._tag === 'ChatCancel') {
+  if (value._tag === 'ReviewJobRequest') {
     if (!isNonEmptyString(value.jobId, 128))
-      return err({ _tag: 'Configuration', message: 'Invalid ChatCancel jobId.' })
-    return ok({ _tag: 'ChatCancel', jobId: value.jobId })
+      return err({ _tag: 'Configuration', message: 'Invalid ReviewJobRequest jobId.' })
+    const parsedPayload = parseReviewJobRequestPayload(value.payload)
+    if (parsedPayload._tag === 'Err')
+      return parsedPayload
+    return ok({ _tag: 'ReviewJobRequest', jobId: value.jobId, payload: parsedPayload.value })
+  }
+
+  if (value._tag === 'ChatCancel' || value._tag === 'JobCancel') {
+    if (!isNonEmptyString(value.jobId, 128))
+      return err({ _tag: 'Configuration', message: `Invalid ${value._tag} jobId.` })
+    return ok({ _tag: value._tag, jobId: value.jobId })
   }
 
   if (value._tag === 'Error') {

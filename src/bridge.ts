@@ -1,7 +1,15 @@
-import type { OpenAIChatMessage, OpenAIChatRequest, WorkerFrame } from './bridge-protocol.ts'
-import type { AgentMessage, AgentProvider, AgentRequest, TaskFailure } from './types.ts'
+import type { BridgeCapability, BridgeProviderStatus, OpenAIChatMessage, OpenAIChatRequest, ReviewJobRequestPayload, WorkerFrame } from './bridge-protocol.ts'
+import type { ValuesSource } from './direction.ts'
+import type { ProjectValuesContext } from './project-values.ts'
+import type { LoadedRepoContext } from './repo-config.ts'
+import type { AgentMessage, AgentProvider, AgentRequest, JsonValue, PublicationPublisher, Result, TaskFailure } from './types.ts'
 import { randomUUID } from 'node:crypto'
 import { formatOpenAIChatResponse, formatOpenAIError, parseRelayFrame } from './bridge-protocol.ts'
+import { DEFAULT_REPO_CONFIG, parseRepoConfig } from './repo-config.ts'
+import { adversarialReviewPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport, parseReviewSnapshot } from './review.ts'
+import { createRunner } from './runner.ts'
+import { openStore } from './store.ts'
+import { err, ok } from './types.ts'
 
 const DEFAULT_MAX_CONCURRENCY = 2
 const DEFAULT_INITIAL_RECONNECT_MS = 500
@@ -26,6 +34,9 @@ export interface LocalBridgeOptions {
   workerId?: string
   maxConcurrency?: number
   workspace?: string
+  capabilities?: BridgeCapability[]
+  providers?: BridgeProviderStatus[]
+  allowChatProxy?: boolean
   initialReconnectMs?: number
   maxReconnectMs?: number
   WebSocket?: typeof WebSocket
@@ -143,6 +154,261 @@ async function decodeMessageData(data: unknown): Promise<string | null> {
   return null
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && Object.getPrototypeOf(value) === Object.prototype
+}
+
+const VALID_VALUES_SOURCES = new Set<ValuesSource>(['vision', 'agents_only', 'none'])
+
+function parseRepoContextPayload(raw: unknown): Result<LoadedRepoContext> {
+  if (raw === undefined || raw === null)
+    return ok({ config: DEFAULT_REPO_CONFIG, learnings: null, agentsInstructions: null })
+  if (!isPlainRecord(raw))
+    return err({ _tag: 'Configuration', message: 'Review job repoContext must be a JSON object.' })
+
+  let config = DEFAULT_REPO_CONFIG
+  if (raw.config !== undefined) {
+    const parsedConfig = typeof raw.config === 'string'
+      ? parseRepoConfig(raw.config)
+      : isPlainRecord(raw.config)
+        ? parseRepoConfig(JSON.stringify(raw.config))
+        : err({ _tag: 'Configuration' as const, message: 'Review job repoContext.config must be a RepoConfig object or YAML string.' })
+    if (parsedConfig._tag === 'Err')
+      return parsedConfig
+    config = parsedConfig.value
+  }
+
+  let learnings: string | null = null
+  if (raw.learnings !== undefined && raw.learnings !== null) {
+    if (typeof raw.learnings !== 'string')
+      return err({ _tag: 'Configuration', message: 'Review job repoContext.learnings must be a string or null.' })
+    const trimmed = raw.learnings.trim().slice(0, 8_000)
+    learnings = trimmed.length > 0 ? trimmed : null
+  }
+
+  let agentsInstructions: string | null = null
+  if (raw.agentsInstructions !== undefined && raw.agentsInstructions !== null) {
+    if (typeof raw.agentsInstructions !== 'string')
+      return err({ _tag: 'Configuration', message: 'Review job repoContext.agentsInstructions must be a string or null.' })
+    const trimmed = raw.agentsInstructions.trim().slice(0, 8_000)
+    agentsInstructions = trimmed.length > 0 ? trimmed : null
+  }
+
+  return ok({ config, learnings, agentsInstructions })
+}
+
+function parseProjectValuesPayload(raw: unknown): Result<ProjectValuesContext | undefined> {
+  if (raw === undefined || raw === null)
+    return ok(undefined)
+  if (!isPlainRecord(raw))
+    return err({ _tag: 'Configuration', message: 'Review job projectValues must be a JSON object.' })
+
+  const parseBounded = (value: unknown, limit: number, field: string): Result<string | null> => {
+    if (value === undefined || value === null)
+      return ok(null)
+    if (typeof value !== 'string')
+      return err({ _tag: 'Configuration', message: `Review job projectValues.${field} must be a string or null.` })
+    const trimmed = value.trim()
+    if (trimmed.length === 0)
+      return ok(null)
+    return ok(trimmed.length <= limit ? trimmed : `${trimmed.slice(0, limit).trimEnd()}\n[... truncated ...]`)
+  }
+
+  const vision = parseBounded(raw.vision, 12_000, 'vision')
+  if (vision._tag === 'Err')
+    return vision
+  const agents = parseBounded(raw.agents, 6_000, 'agents')
+  if (agents._tag === 'Err')
+    return agents
+  const glossaryBanned = parseBounded(raw.glossaryBanned, 2_500, 'glossaryBanned')
+  if (glossaryBanned._tag === 'Err')
+    return glossaryBanned
+
+  let adrTitles: string[] = []
+  if (raw.adrTitles !== undefined) {
+    if (!Array.isArray(raw.adrTitles) || raw.adrTitles.length > 40
+      || raw.adrTitles.some(item => typeof item !== 'string' || item.trim().length === 0 || item.length > 256)) {
+      return err({ _tag: 'Configuration', message: 'Review job projectValues.adrTitles must be a bounded list of strings.' })
+    }
+    adrTitles = raw.adrTitles.map(item => (item as string).trim())
+  }
+
+  let valuesSource: ValuesSource
+  if (raw.valuesSource !== undefined) {
+    if (typeof raw.valuesSource !== 'string' || !VALID_VALUES_SOURCES.has(raw.valuesSource as ValuesSource))
+      return err({ _tag: 'Configuration', message: 'Review job projectValues.valuesSource must be vision, agents_only, or none.' })
+    valuesSource = raw.valuesSource as ValuesSource
+  }
+  else {
+    valuesSource = vision.value !== null ? 'vision' : agents.value !== null ? 'agents_only' : 'none'
+  }
+
+  return ok({
+    valuesSource,
+    vision: vision.value,
+    agents: agents.value,
+    glossaryBanned: glossaryBanned.value,
+    adrTitles,
+  })
+}
+
+async function executeReviewJob(
+  payload: ReviewJobRequestPayload,
+  provider: AgentProvider,
+  jobId: string,
+  signal: AbortSignal,
+): Promise<Result<JsonValue>> {
+  if (signal.aborted)
+    return err({ _tag: 'Permanent', message: 'Review job was cancelled.' })
+
+  const parsedSnapshot = parseReviewSnapshot(payload.snapshot)
+  if (parsedSnapshot._tag === 'Err')
+    return parsedSnapshot
+  if (parsedSnapshot.value.headSha !== payload.headSha || parsedSnapshot.value.baseSha !== payload.baseSha)
+    return err({ _tag: 'Configuration', message: 'Review snapshot commits do not match headSha and baseSha.' })
+
+  const parsedRepoContext = parseRepoContextPayload(payload.repoContext)
+  if (parsedRepoContext._tag === 'Err')
+    return parsedRepoContext
+
+  const parsedProjectValues = parseProjectValuesPayload(payload.projectValues)
+  if (parsedProjectValues._tag === 'Err')
+    return parsedProjectValues
+
+  const repoContext = parsedRepoContext.value
+  const projectValues = parsedProjectValues.value
+  const useGate = payload.useGate === true
+    || repoContext.config.gate?.enabled === true
+    || (repoContext.config.checks?.length ?? 0) > 0
+
+  const now = () => new Date()
+  const store = openStore({ path: ':memory:', now })
+  let onAbort: (() => void) | null = null
+
+  try {
+    const cancellableProvider: AgentProvider = {
+      id: provider.id,
+      ...(provider.inputTokenOverhead !== undefined ? { inputTokenOverhead: provider.inputTokenOverhead } : {}),
+      generate(request) {
+        return provider.generate({
+          ...request,
+          signal: AbortSignal.any([request.signal, signal]),
+        })
+      },
+    }
+
+    const taskTypes = createReviewTaskTypes({
+      provider: cancellableProvider,
+      snapshots: {
+        read: async () => ok(parsedSnapshot.value),
+      },
+      loadRepoContext: async () => ok(repoContext),
+      ...(projectValues !== undefined ? { loadProjectValues: async () => ok(projectValues) } : {}),
+    })
+
+    const noopPublisher: PublicationPublisher = {
+      authorize: async () => ok(undefined),
+      reconcile: async () => ok(null),
+      publish: async () => ok({ id: 'bridge-review-job', url: null, data: {} }),
+    }
+
+    const runner = createRunner({
+      store,
+      taskTypes,
+      publisher: noopPublisher,
+      now,
+      concurrency: 1,
+    })
+
+    const baseWorkflow = useGate ? gatedReviewPreset() : adversarialReviewPreset()
+    const workflow = {
+      ...baseWorkflow,
+      limits: {
+        ...baseWorkflow.limits,
+        maxAttempts: 1,
+      },
+    }
+
+    const startedAt = now().toISOString()
+    const started = runner.start({
+      event: {
+        id: `bridge-review:${jobId}`,
+        source: 'manual',
+        name: 'pull_request',
+        action: 'opened',
+        repository: { id: 1, fullName: payload.repository, installationId: 1 },
+        actor: null,
+        target: {
+          _tag: 'PullRequest',
+          number: payload.pullRequestNumber,
+          headSha: payload.headSha,
+          baseSha: payload.baseSha,
+        },
+        occurredAt: startedAt,
+        receivedAt: startedAt,
+        semanticKey: `bridge-review:${jobId}:${payload.repository}:${payload.pullRequestNumber}:${payload.headSha}`,
+        data: {},
+      },
+      workflow,
+      policy: {
+        enabled: true,
+        capabilities: ['repository:read', 'agent:invoke', 'github:comment', 'github:review'],
+        maxConcurrency: 1,
+      },
+      configuration: {
+        source: 'bridge-review-job',
+        sha: payload.baseSha,
+        digest: 'bridge-review-job-v1',
+      },
+      requestId: `bridge-review-${jobId}`,
+    })
+    if (started._tag === 'Err')
+      return started
+
+    const runId = started.value.id
+    onAbort = () => {
+      runner.cancel(runId, 'Review job cancelled by relay.')
+    }
+    if (signal.aborted) {
+      onAbort()
+      return err({ _tag: 'Permanent', message: 'Review job was cancelled.' })
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    await runner.drain()
+    if (signal.aborted)
+      return err({ _tag: 'Permanent', message: 'Review job was cancelled.' })
+
+    const finished = runner.inspect(runId)
+    if (!finished)
+      return err({ _tag: 'Permanent', message: 'Review pipeline did not record a run result.' })
+    if (finished.state._tag === 'Failed')
+      return err(finished.state.error)
+    if (finished.state._tag === 'Waiting')
+      return err({ _tag: 'Capacity', message: finished.state.reason })
+    if (finished.state._tag !== 'Succeeded')
+      return err({ _tag: 'Permanent', message: `Review pipeline ended in state ${finished.state._tag}.` })
+
+    const verifyOutput = finished.tasks.find(task => task.definition.uses === 'review.verify')?.output ?? null
+    const parsedReport = parseReviewReport(verifyOutput)
+    if (parsedReport._tag === 'Err' || verifyOutput === null) {
+      return err({
+        _tag: 'Permanent',
+        message: parsedReport._tag === 'Err' ? parsedReport.error.message : 'Review pipeline did not produce a verified report.',
+      })
+    }
+    return ok(verifyOutput)
+  }
+  finally {
+    if (onAbort)
+      signal.removeEventListener('abort', onAbort)
+    store.close()
+  }
+}
+
 export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
   if (typeof options.token !== 'string' || !options.token.trim())
     throw new Error('Configure a non-empty token for the local bridge.')
@@ -151,6 +417,13 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
   const maxConcurrency = options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY
   if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 64)
     throw new Error('maxConcurrency must be an integer between 1 and 64.')
+  const capabilities: BridgeCapability[] = options.capabilities !== undefined
+    ? [...new Set(options.capabilities)]
+    : ['chat', 'review-job']
+  if (capabilities.length === 0 || capabilities.length > 8)
+    throw new Error('capabilities must contain between 1 and 8 supported bridge capabilities.')
+  const providers = options.providers
+  const allowChatProxy = options.allowChatProxy !== false
   const initialReconnectMs = options.initialReconnectMs ?? DEFAULT_INITIAL_RECONNECT_MS
   const maxReconnectMs = options.maxReconnectMs ?? DEFAULT_MAX_RECONNECT_MS
   if (!Number.isSafeInteger(initialReconnectMs) || initialReconnectMs < 1 || !Number.isSafeInteger(maxReconnectMs) || maxReconnectMs < initialReconnectMs)
@@ -259,6 +532,63 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
     inFlight.set(jobId, task)
   }
 
+  const runReviewJob = (socket: WebSocket, jobId: string, payload: ReviewJobRequestPayload) => {
+    const controller = new AbortController()
+    const task: InFlightTask = {
+      controller,
+      cancelledByRelay: false,
+      promise: Promise.resolve(),
+    }
+
+    emit({ _tag: 'JobStarted', jobId, model: payload.model ?? options.provider.id })
+
+    task.promise = executeReviewJob(payload, options.provider, jobId, controller.signal)
+      .then((result) => {
+        if (task.cancelledByRelay || controller.signal.aborted)
+          return
+        if (result._tag === 'Ok') {
+          sendFrame(socket, {
+            _tag: 'ReviewJobResponse',
+            jobId,
+            status: 200,
+            body: {
+              ok: true,
+              report: result.value,
+              providerId: options.provider.id,
+            },
+          })
+          emit({ _tag: 'JobFinished', jobId, status: 200 })
+          return
+        }
+        const status = failureStatus(result.error)
+        sendFrame(socket, {
+          _tag: 'ReviewJobResponse',
+          jobId,
+          status,
+          body: formatOpenAIError(result.error.message, result.error._tag.toLowerCase()),
+        })
+        emit({ _tag: 'JobFinished', jobId, status, error: result.error.message })
+      })
+      .catch((error: unknown) => {
+        if (task.cancelledByRelay || controller.signal.aborted)
+          return
+        const message = error instanceof Error ? error.message : 'Local review pipeline failed unexpectedly.'
+        sendFrame(socket, {
+          _tag: 'ReviewJobResponse',
+          jobId,
+          status: 500,
+          body: formatOpenAIError(message, 'provider_error'),
+        })
+        emit({ _tag: 'JobFinished', jobId, status: 500, error: message })
+      })
+      .finally(() => {
+        if (inFlight.get(jobId) === task)
+          inFlight.delete(jobId)
+      })
+
+    inFlight.set(jobId, task)
+  }
+
   const scheduleReconnect = () => {
     if (closing || state._tag === 'AuthRejected' || state._tag === 'Closed')
       return
@@ -293,6 +623,8 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
         workerId,
         providerId: options.provider.id,
         maxConcurrency,
+        capabilities,
+        ...(providers !== undefined ? { providers } : {}),
       })
     })
 
@@ -331,10 +663,34 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
             })
             return
           }
+          if (!allowChatProxy) {
+            const message = 'Raw chat proxying is disabled on this bridge; use POST /v1/jobs/review.'
+            sendFrame(socket, {
+              _tag: 'ChatResponse',
+              jobId: frame.jobId,
+              status: 403,
+              body: formatOpenAIError(message, 'authorization_error'),
+            })
+            emit({ _tag: 'JobFinished', jobId: frame.jobId, status: 403, error: message })
+            return
+          }
           runChatJob(socket, frame.jobId, frame.body)
           return
         }
-        if (frame._tag === 'ChatCancel') {
+        if (frame._tag === 'ReviewJobRequest') {
+          if (closing) {
+            sendFrame(socket, {
+              _tag: 'ReviewJobResponse',
+              jobId: frame.jobId,
+              status: 503,
+              body: formatOpenAIError('Local bridge worker is shutting down.', 'worker_unavailable'),
+            })
+            return
+          }
+          runReviewJob(socket, frame.jobId, frame.payload)
+          return
+        }
+        if (frame._tag === 'ChatCancel' || frame._tag === 'JobCancel') {
           const task = inFlight.get(frame.jobId)
           if (task) {
             task.cancelledByRelay = true

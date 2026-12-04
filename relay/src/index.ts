@@ -21,6 +21,29 @@ export interface Env {
   FALLBACK_MODEL?: string
 }
 
+export type BridgeProviderKind = 'claude' | 'codex' | 'agy' | 'acp' | 'ollama' | 'http'
+
+export type BridgeCapability = 'chat' | 'review-job'
+
+export interface BridgeProviderStatus {
+  kind: BridgeProviderKind
+  id: string
+  ready: boolean
+  detail?: string
+}
+
+export interface ReviewJobRequestPayload {
+  repository: string
+  pullRequestNumber: number
+  headSha: string
+  baseSha: string
+  snapshot: JsonValue
+  repoContext?: JsonValue
+  projectValues?: JsonValue
+  useGate?: boolean
+  model?: string
+}
+
 type WorkerAttachment
   = | { authenticated: false }
     | {
@@ -28,6 +51,8 @@ type WorkerAttachment
       workerId: string
       providerId: string
       maxConcurrency: number
+      capabilities: BridgeCapability[]
+      providers: BridgeProviderStatus[]
     }
 
 type AuthenticatedAttachment = Extract<WorkerAttachment, { authenticated: true }>
@@ -39,17 +64,26 @@ type WorkerToRelayMessage
     workerId: string
     providerId: string
     maxConcurrency: number
+    capabilities?: BridgeCapability[]
+    providers?: BridgeProviderStatus[]
   }
   | { _tag: 'Ping' }
   | { _tag: 'Pong' }
   | { _tag: 'ChatResponse', jobId: string, status: number, body: JsonValue }
+  | { _tag: 'ReviewJobResponse', jobId: string, status: number, body: JsonValue }
 
 type RelayToWorkerMessage
   = | { _tag: 'Welcome', workerId: string }
     | { _tag: 'Pong' }
     | { _tag: 'ChatRequest', jobId: string, body: JsonObject }
     | { _tag: 'ChatCancel', jobId: string }
+    | { _tag: 'ReviewJobRequest', jobId: string, payload: ReviewJobRequestPayload }
+    | { _tag: 'JobCancel', jobId: string }
     | { _tag: 'Error', message: string }
+
+type DispatchRequest
+  = | { _tag: 'Chat', body: JsonObject }
+    | { _tag: 'ReviewJob', payload: ReviewJobRequestPayload }
 
 type JobOutcome
   = | { _tag: 'Completed', status: number, body: JsonValue }
@@ -64,6 +98,7 @@ type ReadBodyError
 
 interface PendingJob {
   readonly jobId: string
+  readonly kind: DispatchRequest['_tag']
   readonly worker: WebSocket
   readonly resolve: (outcome: JobOutcome) => void
   readonly cleanup: () => void
@@ -128,16 +163,111 @@ function parseBearerToken(header: string | null): string | null {
   return match?.[1] ?? null
 }
 
+const BRIDGE_PROVIDER_KINDS = new Set<BridgeProviderKind>(['claude', 'codex', 'agy', 'acp', 'ollama', 'http'])
+const BRIDGE_CAPABILITIES = new Set<BridgeCapability>(['chat', 'review-job'])
+const COMMIT_SHA_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i
+
+function parseCapabilities(raw: unknown): Result<BridgeCapability[], string> {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 8)
+    return err('Hello capabilities must be an array of 1 to 8 entries.')
+  const result: BridgeCapability[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !BRIDGE_CAPABILITIES.has(item as BridgeCapability))
+      return err('Invalid Hello capabilities list.')
+    if (!result.includes(item as BridgeCapability))
+      result.push(item as BridgeCapability)
+  }
+  return ok(result)
+}
+
+function parseBridgeProviderStatuses(raw: unknown): Result<BridgeProviderStatus[], string> {
+  if (!Array.isArray(raw) || raw.length > 16)
+    return err('Bridge providers must be an array of at most 16 entries.')
+  const parsed: BridgeProviderStatus[] = []
+  for (const item of raw) {
+    if (!isPlainObject(item)
+      || typeof item.kind !== 'string'
+      || !BRIDGE_PROVIDER_KINDS.has(item.kind as BridgeProviderKind)
+      || !isNonEmptyString(item.id)
+      || item.id.length > 128
+      || typeof item.ready !== 'boolean'
+      || (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 512))) {
+      return err('Invalid bridge provider status entry.')
+    }
+    parsed.push({
+      kind: item.kind as BridgeProviderKind,
+      id: item.id,
+      ready: item.ready,
+      ...(item.detail !== undefined ? { detail: item.detail } : {}),
+    })
+  }
+  return ok(parsed)
+}
+
+function parseReviewJobRequestPayload(raw: JsonObject): Result<ReviewJobRequestPayload, string> {
+  if (!isNonEmptyString(raw.repository) || raw.repository.length > 200 || !/^[^/\s]+\/[^/\s]+$/.test(raw.repository))
+    return err('Review job requires a valid owner/repository.')
+  if (typeof raw.pullRequestNumber !== 'number' || !Number.isSafeInteger(raw.pullRequestNumber) || raw.pullRequestNumber < 1 || raw.pullRequestNumber > 10_000_000)
+    return err('Review job requires a positive pullRequestNumber.')
+  if (typeof raw.headSha !== 'string' || !COMMIT_SHA_PATTERN.test(raw.headSha) || typeof raw.baseSha !== 'string' || !COMMIT_SHA_PATTERN.test(raw.baseSha))
+    return err('Review job requires valid headSha and baseSha commit digests.')
+  if (raw.snapshot === undefined)
+    return err('Review job requires a JSON snapshot.')
+  if (raw.useGate !== undefined && typeof raw.useGate !== 'boolean')
+    return err('Review job useGate must be a boolean.')
+  if (raw.model !== undefined && (!isNonEmptyString(raw.model) || raw.model.length > 200))
+    return err('Review job model must be a non-empty string.')
+  return ok({
+    repository: raw.repository,
+    pullRequestNumber: raw.pullRequestNumber,
+    headSha: raw.headSha,
+    baseSha: raw.baseSha,
+    snapshot: raw.snapshot,
+    ...(raw.repoContext !== undefined ? { repoContext: raw.repoContext } : {}),
+    ...(raw.projectValues !== undefined ? { projectValues: raw.projectValues } : {}),
+    ...(raw.useGate !== undefined ? { useGate: raw.useGate } : {}),
+    ...(raw.model !== undefined ? { model: raw.model } : {}),
+  })
+}
+
+function aggregateProviders(lists: Iterable<readonly BridgeProviderStatus[]>): BridgeProviderStatus[] {
+  const byKey = new Map<string, BridgeProviderStatus>()
+  for (const list of lists) {
+    for (const provider of list) {
+      const key = `${provider.kind}:${provider.id}`
+      const existing = byKey.get(key)
+      if (!existing || (!existing.ready && provider.ready))
+        byKey.set(key, provider)
+    }
+  }
+  return [...byKey.values()]
+}
+
+function providerStatusToJson(provider: BridgeProviderStatus): JsonObject {
+  return {
+    kind: provider.kind,
+    id: provider.id,
+    ready: provider.ready,
+    ...(provider.detail !== undefined ? { detail: provider.detail } : {}),
+  }
+}
+
 function parseWorkerAttachment(raw: unknown): WorkerAttachment {
   if (!isPlainObject(raw) || raw.authenticated !== true)
     return { authenticated: false }
   if (!isNonEmptyString(raw.workerId) || !isNonEmptyString(raw.providerId) || !isPositiveInteger(raw.maxConcurrency))
     return { authenticated: false }
+  const parsedCaps = raw.capabilities !== undefined ? parseCapabilities(raw.capabilities) : null
+  const capabilities: BridgeCapability[] = parsedCaps && parsedCaps._tag === 'Ok' ? parsedCaps.value : ['chat']
+  const parsedProviders = raw.providers !== undefined ? parseBridgeProviderStatuses(raw.providers) : null
+  const providers: BridgeProviderStatus[] = parsedProviders && parsedProviders._tag === 'Ok' ? parsedProviders.value : []
   return {
     authenticated: true,
     workerId: raw.workerId,
     providerId: raw.providerId,
     maxConcurrency: raw.maxConcurrency,
+    capabilities,
+    providers,
   }
 }
 
@@ -163,27 +293,44 @@ function parseWorkerMessage(raw: string): Result<WorkerToRelayMessage, string> {
         return err('Hello requires a non-empty providerId.')
       if (!isPositiveInteger(parsed.maxConcurrency))
         return err('Hello requires a positive integer maxConcurrency.')
+      let capabilities: BridgeCapability[] | undefined
+      if (parsed.capabilities !== undefined) {
+        const parsedCaps = parseCapabilities(parsed.capabilities)
+        if (parsedCaps._tag === 'Err')
+          return parsedCaps
+        capabilities = parsedCaps.value
+      }
+      let providers: BridgeProviderStatus[] | undefined
+      if (parsed.providers !== undefined) {
+        const parsedProviders = parseBridgeProviderStatuses(parsed.providers)
+        if (parsedProviders._tag === 'Err')
+          return parsedProviders
+        providers = parsedProviders.value
+      }
       return ok({
         _tag: 'Hello',
         token: parsed.token,
         workerId: parsed.workerId,
         providerId: parsed.providerId,
         maxConcurrency: parsed.maxConcurrency,
+        ...(capabilities !== undefined ? { capabilities } : {}),
+        ...(providers !== undefined ? { providers } : {}),
       })
     }
     case 'Ping':
       return ok({ _tag: 'Ping' })
     case 'Pong':
       return ok({ _tag: 'Pong' })
-    case 'ChatResponse': {
+    case 'ChatResponse':
+    case 'ReviewJobResponse': {
       if (!isNonEmptyString(parsed.jobId))
-        return err('ChatResponse requires a non-empty jobId.')
+        return err(`${parsed._tag} requires a non-empty jobId.`)
       if (typeof parsed.status !== 'number' || !Number.isInteger(parsed.status) || parsed.status < 100 || parsed.status > 599)
-        return err('ChatResponse requires a valid HTTP status code.')
+        return err(`${parsed._tag} requires a valid HTTP status code.`)
       if (parsed.body === undefined)
-        return err('ChatResponse requires a body field.')
+        return err(`${parsed._tag} requires a body field.`)
       return ok({
-        _tag: 'ChatResponse',
+        _tag: parsed._tag,
         jobId: parsed.jobId,
         status: parsed.status,
         body: parsed.body as JsonValue,
@@ -194,11 +341,13 @@ function parseWorkerMessage(raw: string): Result<WorkerToRelayMessage, string> {
   }
 }
 
-function selectIdleWorker(candidates: readonly WorkerCandidate[]): WorkerCandidate | null {
+function selectIdleWorker(candidates: readonly WorkerCandidate[], capability: BridgeCapability): WorkerCandidate | null {
   let selected: WorkerCandidate | null = null
   let selectedLoad = Number.POSITIVE_INFINITY
 
   for (const candidate of candidates) {
+    if (!candidate.attachment.capabilities.includes(capability))
+      continue
     if (candidate.active >= candidate.attachment.maxConcurrency)
       continue
     const load = candidate.active / candidate.attachment.maxConcurrency
@@ -360,10 +509,12 @@ export class BridgeRelay extends DurableObject<Env> {
     if (url.pathname === '/health') {
       if (request.method !== 'GET')
         return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'GET' })
+      const workers = this.listAuthenticatedWorkers()
       return jsonResponse({
         ok: true,
-        connectedWorkers: this.listAuthenticatedWorkers().length,
+        connectedWorkers: workers.length,
         activeJobs: this.pendingJobs.size,
+        providers: aggregateProviders(workers.map(worker => worker.attachment.providers)).map(providerStatusToJson),
       }, 200)
     }
 
@@ -377,6 +528,12 @@ export class BridgeRelay extends DurableObject<Env> {
       if (request.method !== 'POST')
         return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'POST' })
       return this.handleChatCompletions(request)
+    }
+
+    if (url.pathname === '/v1/jobs/review') {
+      if (request.method !== 'POST')
+        return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'POST' })
+      return this.handleReviewJob(request)
     }
 
     return errorResponse(404, 'not_found', 'Not found.')
@@ -408,6 +565,8 @@ export class BridgeRelay extends DurableObject<Env> {
         workerId: parsed.value.workerId,
         providerId: parsed.value.providerId,
         maxConcurrency: parsed.value.maxConcurrency,
+        capabilities: parsed.value.capabilities ?? ['chat'],
+        providers: parsed.value.providers ?? [],
       }
       ws.serializeAttachment(authenticatedAttachment)
 
@@ -430,9 +589,11 @@ export class BridgeRelay extends DurableObject<Env> {
       case 'Pong':
       case 'Hello':
         return
-      case 'ChatResponse': {
+      case 'ChatResponse':
+      case 'ReviewJobResponse': {
         const pending = this.pendingJobs.get(parsed.value.jobId)
-        if (!pending || pending.worker !== ws)
+        const expectedKind: DispatchRequest['_tag'] = parsed.value._tag === 'ChatResponse' ? 'Chat' : 'ReviewJob'
+        if (!pending || pending.kind !== expectedKind || pending.worker !== ws)
           return
         this.unregisterJob(pending.jobId, ws)
         pending.cleanup()
@@ -497,7 +658,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const jobTimeoutMs = parsePositiveInt(this.env.JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
     const waitDeadline = Date.now() + waitMs
 
-    const dispatched = await this.acquireAndDispatch(validatedBody.value, waitDeadline, jobTimeoutMs, request.signal)
+    const dispatched = await this.acquireAndDispatch({ _tag: 'Chat', body: validatedBody.value }, 'chat', waitDeadline, jobTimeoutMs, request.signal)
 
     if (dispatched === null) {
       if (request.signal.aborted)
@@ -518,21 +679,74 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
+  private async handleReviewJob(request: Request): Promise<Response> {
+    const bearer = parseBearerToken(request.headers.get('authorization'))
+    const expectedToken = this.env.OCTORUN_CLIENT_TOKEN ?? ''
+    if (!bearer || !(await timingSafeTokenEqual(bearer, expectedToken)))
+      return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
+
+    const bodyResult = await readBoundedJsonObject(request, MAX_BODY_BYTES)
+    if (bodyResult._tag === 'Err') {
+      switch (bodyResult.error._tag) {
+        case 'PayloadTooLarge':
+          return errorResponse(413, 'invalid_request_error', 'Request body exceeds 2 MiB limit.')
+        case 'InvalidJson':
+          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+        case 'ReadFailed':
+          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+      }
+    }
+
+    const validatedPayload = parseReviewJobRequestPayload(bodyResult.value)
+    if (validatedPayload._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', validatedPayload.error)
+
+    const waitMs = parsePositiveInt(this.env.WAIT_FOR_WORKER_MS, DEFAULT_WAIT_FOR_WORKER_MS)
+    const jobTimeoutMs = parsePositiveInt(this.env.JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
+    const waitDeadline = Date.now() + waitMs
+
+    const dispatched = await this.acquireAndDispatch({ _tag: 'ReviewJob', payload: validatedPayload.value }, 'review-job', waitDeadline, jobTimeoutMs, request.signal)
+
+    if (dispatched === null) {
+      if (request.signal.aborted)
+        return errorResponse(499, 'client_closed_request', 'Client closed the request before dispatch.')
+      return errorResponse(
+        503,
+        'worker_unavailable',
+        'No local Octorun review worker is online.',
+        { 'retry-after': RETRY_AFTER_SECONDS },
+      )
+    }
+
+    const outcome = await dispatched
+    switch (outcome._tag) {
+      case 'Completed':
+        return chatResultToResponse(outcome.status, outcome.body)
+      case 'TimedOut':
+        return errorResponse(504, 'timeout_error', 'Bridge worker timed out before responding.')
+      case 'ClientAborted':
+        return errorResponse(499, 'client_closed_request', 'Client closed the request.')
+      case 'WorkerDisconnected':
+        return errorResponse(502, 'bad_gateway', `Bridge worker disconnected: ${outcome.reason}`)
+    }
+  }
+
   private async acquireAndDispatch(
-    body: JsonObject,
+    dispatchRequest: DispatchRequest,
+    capability: BridgeCapability,
     waitDeadline: number,
     jobTimeoutMs: number,
     signal: AbortSignal,
   ): Promise<Promise<JobOutcome> | null> {
     while (!signal.aborted) {
-      const candidate = selectIdleWorker(this.listAuthenticatedWorkers())
+      const candidate = selectIdleWorker(this.listAuthenticatedWorkers(), capability)
       if (candidate !== null) {
         // Reserve the slot synchronously before sending so concurrent requests cannot oversubscribe.
-        const dispatched = this.tryDispatchToWorker(candidate.socket, body, jobTimeoutMs, signal)
+        const dispatched = this.tryDispatchToWorker(candidate.socket, dispatchRequest, jobTimeoutMs, signal)
         if (dispatched !== null)
           return dispatched
         // Socket failed synchronously on send; close it and try another worker immediately.
-        safeClose(candidate.socket, 1011, 'Failed to send ChatRequest.')
+        safeClose(candidate.socket, 1011, `Failed to send ${dispatchRequest._tag === 'Chat' ? 'ChatRequest' : 'ReviewJobRequest'}.`)
         continue
       }
 
@@ -548,11 +762,17 @@ export class BridgeRelay extends DurableObject<Env> {
 
   private tryDispatchToWorker(
     worker: WebSocket,
-    body: JsonObject,
+    dispatchRequest: DispatchRequest,
     jobTimeoutMs: number,
     signal: AbortSignal,
   ): Promise<JobOutcome> | null {
     const jobId = crypto.randomUUID()
+    const cancelMessage: RelayToWorkerMessage = dispatchRequest._tag === 'Chat'
+      ? { _tag: 'ChatCancel', jobId }
+      : { _tag: 'JobCancel', jobId }
+    const requestMessage: RelayToWorkerMessage = dispatchRequest._tag === 'Chat'
+      ? { _tag: 'ChatRequest', jobId, body: dispatchRequest.body }
+      : { _tag: 'ReviewJobRequest', jobId, payload: dispatchRequest.payload }
     let settled = false
     let resolveOutcome!: (outcome: JobOutcome) => void
 
@@ -568,7 +788,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const onAbort = (): void => {
       this.unregisterJob(jobId, worker)
       cleanup()
-      sendMessage(worker, { _tag: 'ChatCancel', jobId })
+      sendMessage(worker, cancelMessage)
       resolveOutcome({ _tag: 'ClientAborted' })
       this.notifyWorkerWaiters()
     }
@@ -576,7 +796,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const timer = setTimeout(() => {
       this.unregisterJob(jobId, worker)
       cleanup()
-      sendMessage(worker, { _tag: 'ChatCancel', jobId })
+      sendMessage(worker, cancelMessage)
       resolveOutcome({ _tag: 'TimedOut' })
       this.notifyWorkerWaiters()
     }, jobTimeoutMs)
@@ -587,9 +807,9 @@ export class BridgeRelay extends DurableObject<Env> {
     }
 
     signal.addEventListener('abort', onAbort, { once: true })
-    this.registerJob({ jobId, worker, resolve: resolveOutcome, cleanup })
+    this.registerJob({ jobId, kind: dispatchRequest._tag, worker, resolve: resolveOutcome, cleanup })
 
-    if (!sendMessage(worker, { _tag: 'ChatRequest', jobId, body })) {
+    if (!sendMessage(worker, requestMessage)) {
       this.unregisterJob(jobId, worker)
       cleanup()
       return null
@@ -715,8 +935,11 @@ export class BridgeRelay extends DurableObject<Env> {
         continue
       this.pendingJobs.delete(jobId)
       pending.cleanup()
-      if (sendCancel && ws.readyState === WebSocket.OPEN)
-        sendMessage(ws, { _tag: 'ChatCancel', jobId })
+      if (sendCancel && ws.readyState === WebSocket.OPEN) {
+        sendMessage(ws, pending.kind === 'Chat'
+          ? { _tag: 'ChatCancel', jobId }
+          : { _tag: 'JobCancel', jobId })
+      }
       pending.resolve({ _tag: 'WorkerDisconnected', reason })
     }
   }
@@ -753,7 +976,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
 
-    if (url.pathname !== '/health' && url.pathname !== '/worker/connect' && url.pathname !== '/v1/chat/completions')
+    if (url.pathname !== '/health' && url.pathname !== '/worker/connect' && url.pathname !== '/v1/chat/completions' && url.pathname !== '/v1/jobs/review')
       return errorResponse(404, 'not_found', 'Not found.')
 
     const pool = parsePoolName(request.headers.get('x-octorun-pool'))

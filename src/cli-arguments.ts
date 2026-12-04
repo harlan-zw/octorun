@@ -1,4 +1,8 @@
+import type { RelayMode } from './action.ts'
+import type { BridgeProviderKind } from './bridge-protocol.ts'
 import type { InitialProviderConfiguration, InitialRepositoryIdentity, ProofMode } from './config.ts'
+import type { LocalAgentKind } from './local-agents.ts'
+import type { GitHubActionWorkflowMode } from './setup.ts'
 import type { Result } from './types.ts'
 import { err, ok } from './types.ts'
 
@@ -17,16 +21,18 @@ export type CliCommand = CommonOptions & (
   | { _tag: 'Backup', destination: string }
   | { _tag: 'Restore', source: string }
   | { _tag: 'Prune', before: string }
-  | { _tag: 'Action', dryRun: boolean, failOnActionable: boolean, proofMode: ProofMode, outputFile?: string, publishFile?: string, relayUrl?: string }
-  | { _tag: 'Bridge', relayUrl: string, provider: 'http' | 'claude' | 'acp', model?: string, command?: string, baseUrl?: string, workerId?: string, concurrency?: number }
+  | { _tag: 'Action', dryRun: boolean, failOnActionable: boolean, proofMode: ProofMode, outputFile?: string, publishFile?: string, relayUrl?: string, relayMode?: RelayMode }
+  | { _tag: 'Bridge', relayUrl: string, provider: BridgeProviderKind, providers?: BridgeProviderKind[], noChatProxy: boolean, model?: string, command?: string, baseUrl?: string, workerId?: string, concurrency?: number }
   | { _tag: 'Relay', host?: string, port?: number, waitMs?: number, fallbackUrl?: string, fallbackModel?: string }
+  | { _tag: 'Setup', mode?: GitHubActionWorkflowMode, relayUrl?: string, repository?: string, model?: string, baseUrl?: string, proofMode?: ProofMode, envFile?: string, workflowFile?: string, writeEnv: boolean, writeWorkflow: boolean }
+  | { _tag: 'Auth', agent?: LocalAgentKind }
   | { _tag: 'Bench', suite: string, provider: 'http' | 'claude' | 'acp', model?: string, command?: string, baseUrl?: string, markdown: boolean }
   | { _tag: 'Models', query?: string }
 )
 
 const failure = (message: string): Result<never> => err({ _tag: 'Configuration', message })
-const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'model', 'base-url', 'command', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before', 'suite', 'query', 'app-name', 'org', 'webhook-url', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay', 'worker-id', 'concurrency', 'host', 'port', 'wait-ms', 'fallback-url', 'fallback-model'])
-const booleanOptions = new Set(['json', 'help', 'version', 'online', 'manifest', 'enable-write', 'dry-run', 'fail-on-actionable', 'markdown'])
+const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'providers', 'model', 'base-url', 'command', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before', 'suite', 'query', 'app-name', 'org', 'webhook-url', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay-mode', 'relay', 'worker-id', 'concurrency', 'host', 'port', 'wait-ms', 'fallback-url', 'fallback-model', 'mode', 'env-file', 'workflow-file'])
+const booleanOptions = new Set(['json', 'help', 'version', 'online', 'manifest', 'enable-write', 'dry-run', 'fail-on-actionable', 'markdown', 'no-chat-proxy', 'write-env', 'write-workflow'])
 const number = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null
 const nonNegativeNumber = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null
 
@@ -87,9 +93,11 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     restore: [],
     drain: [],
     prune: ['before'],
-    action: ['dry-run', 'fail-on-actionable', 'proof-mode', 'output-file', 'publish-file', 'relay-url'],
-    bridge: ['relay', 'provider', 'model', 'command', 'base-url', 'worker-id', 'concurrency'],
+    action: ['dry-run', 'fail-on-actionable', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay-mode'],
+    bridge: ['relay', 'provider', 'providers', 'no-chat-proxy', 'model', 'command', 'base-url', 'worker-id', 'concurrency'],
     relay: ['host', 'port', 'wait-ms', 'fallback-url', 'fallback-model'],
+    setup: ['mode', 'relay', 'repository', 'model', 'base-url', 'proof-mode', 'env-file', 'workflow-file', 'write-env', 'write-workflow'],
+    auth: [],
     bench: ['suite', 'provider', 'model', 'command', 'base-url', 'markdown'],
     models: ['query'],
   }
@@ -99,7 +107,7 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
   if (unexpected)
     return failure(`Option --${unexpected} does not apply to ${command}.`)
   const positional = positionals.shift()
-  if (positionals.length > 0 || (positional && !['inspect', 'logs', 'cancel', 'backup', 'restore', 'models'].includes(command)))
+  if (positionals.length > 0 || (positional && !['inspect', 'logs', 'cancel', 'backup', 'restore', 'models', 'auth'].includes(command)))
     return failure(`Unexpected argument for ${command}. Run octorun help for its syntax.`)
   if (command === 'init') {
     if (flags.has('manifest')) {
@@ -142,6 +150,9 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
       return failure('action --proof-mode must be off, node-permission, or bwrap.')
     if (values['output-file'] && values['publish-file'])
       return failure('Use either action --output-file or --publish-file, not both.')
+    const relayMode = values['relay-mode']
+    if (relayMode !== undefined && relayMode !== 'job' && relayMode !== 'chat')
+      return failure('action --relay-mode must be job or chat.')
     return ok({
       ...common,
       _tag: 'Action',
@@ -151,15 +162,24 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
       ...(values['output-file'] ? { outputFile: values['output-file'] } : {}),
       ...(values['publish-file'] ? { publishFile: values['publish-file'] } : {}),
       ...(values['relay-url'] ? { relayUrl: values['relay-url'] } : {}),
+      ...(relayMode ? { relayMode } : {}),
     })
   }
   if (command === 'bridge') {
     if (!values.relay)
       return failure('bridge needs --relay URL pointing to an octorun bridge relay.')
-    const selected = values.provider ?? 'claude'
-    if (!['http', 'claude', 'acp'].includes(selected))
-      return failure('bridge --provider must be http, claude, or acp.')
-    if (selected === 'acp' && !values.command)
+    const allowedProviders: readonly BridgeProviderKind[] = ['http', 'claude', 'codex', 'agy', 'ollama', 'acp']
+    let providersList: BridgeProviderKind[] | undefined
+    if (values.providers) {
+      const items = values.providers.split(',').map(item => item.trim().toLowerCase()).filter(Boolean)
+      if (items.length === 0 || items.some(item => !allowedProviders.includes(item as BridgeProviderKind)))
+        return failure('bridge --providers must be a comma-separated list of claude, agy, codex, ollama, acp, or http.')
+      providersList = items as BridgeProviderKind[]
+    }
+    const selected = (values.provider ?? providersList?.[0] ?? 'claude').toLowerCase()
+    if (!allowedProviders.includes(selected as BridgeProviderKind))
+      return failure('bridge --provider must be claude, agy, codex, ollama, acp, or http.')
+    if ((selected === 'acp' || providersList?.includes('acp')) && !values.command)
       return failure('bridge --provider acp needs --command.')
     const concurrency = values.concurrency !== undefined ? number(values.concurrency) : undefined
     if (values.concurrency !== undefined && (!concurrency || concurrency > 64))
@@ -168,12 +188,45 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
       ...common,
       _tag: 'Bridge',
       relayUrl: values.relay,
-      provider: selected as 'http' | 'claude' | 'acp',
+      provider: selected as BridgeProviderKind,
+      ...(providersList ? { providers: providersList } : {}),
+      noChatProxy: flags.has('no-chat-proxy'),
       ...(values.model ? { model: values.model } : {}),
       ...(values.command ? { command: values.command } : {}),
       ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
       ...(values['worker-id'] ? { workerId: values['worker-id'] } : {}),
       ...(concurrency !== undefined && concurrency !== null ? { concurrency } : {}),
+    })
+  }
+  if (command === 'setup') {
+    const mode = values.mode
+    if (mode !== undefined && !['bridge', 'action-claude', 'action-api'].includes(mode))
+      return failure('setup --mode must be bridge, action-claude, or action-api.')
+    const proofMode = values['proof-mode']
+    if (proofMode !== undefined && !['off', 'node-permission', 'bwrap'].includes(proofMode))
+      return failure('setup --proof-mode must be off, node-permission, or bwrap.')
+    return ok({
+      ...common,
+      _tag: 'Setup',
+      ...(mode ? { mode: mode as GitHubActionWorkflowMode } : {}),
+      ...(values.relay ? { relayUrl: values.relay } : {}),
+      ...(values.repository ? { repository: values.repository } : {}),
+      ...(values.model ? { model: values.model } : {}),
+      ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
+      ...(proofMode ? { proofMode: proofMode as ProofMode } : {}),
+      ...(values['env-file'] ? { envFile: values['env-file'] } : {}),
+      ...(values['workflow-file'] ? { workflowFile: values['workflow-file'] } : {}),
+      writeEnv: flags.has('write-env'),
+      writeWorkflow: flags.has('write-workflow'),
+    })
+  }
+  if (command === 'auth') {
+    if (positional && !['claude', 'codex', 'agy', 'ollama'].includes(positional))
+      return failure('auth accepts claude, codex, agy, or ollama.')
+    return ok({
+      ...common,
+      _tag: 'Auth',
+      ...(positional ? { agent: positional as LocalAgentKind } : {}),
     })
   }
   if (command === 'relay') {

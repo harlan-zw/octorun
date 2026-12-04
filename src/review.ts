@@ -1707,16 +1707,17 @@ function preset(id: string, name: string, tasks: WorkflowDefinition['tasks']): W
 }
 
 export function adversarialReviewPreset(): WorkflowDefinition {
-  return preset('adversarial-review', 'Adversarial review', [
+  const workflow = preset('adversarial-review', 'Adversarial review', [
     { id: 'snapshot', uses: 'review.snapshot', with: {} },
     { id: 'reviewers', uses: 'review.adversarial', with: { snapshot: { $ref: 'tasks.snapshot.output' } } },
     { id: 'verify', uses: 'review.verify', with: { snapshot: { $ref: 'tasks.snapshot.output' }, review: { $ref: 'tasks.reviewers.output' } } },
     { id: 'publish', uses: 'review.publish', with: { report: { $ref: 'tasks.verify.output' } } },
   ])
+  return { ...workflow, limits: { ...workflow.limits, maxTokens: 500_000 } }
 }
 
 export function gatedReviewPreset(): WorkflowDefinition {
-  return preset('gated-review', 'Gated review', [
+  const workflow = preset('gated-review', 'Gated review', [
     { id: 'snapshot', uses: 'review.snapshot', with: {} },
     { id: 'gate', uses: 'review.gate', with: { snapshot: { $ref: 'tasks.snapshot.output' } } },
     { id: 'direction', uses: 'review.direction', with: { snapshot: { $ref: 'tasks.snapshot.output' }, plan: { $ref: 'tasks.gate.output' } } },
@@ -1724,6 +1725,7 @@ export function gatedReviewPreset(): WorkflowDefinition {
     { id: 'verify', uses: 'review.verify', with: { snapshot: { $ref: 'tasks.snapshot.output' }, review: { $ref: 'tasks.reviewers.output' }, plan: { $ref: 'tasks.gate.output' }, direction: { $ref: 'tasks.direction.output' } } },
     { id: 'publish', uses: 'review.publish', with: { report: { $ref: 'tasks.verify.output' } } },
   ])
+  return { ...workflow, limits: { ...workflow.limits, maxTokens: 500_000 } }
 }
 
 export function changeSummaryPreset(): WorkflowDefinition {

@@ -34,6 +34,7 @@
     "octorun": "./dist/cli.mjs"
   },
   "files": [
+    "COMPLIANCE.md",
     "GLOSSARY.md",
     "LICENSE.md",
     "README.md",

@@ -1,7 +1,7 @@
 import type { ReviewChanges, ReviewFinding, ReviewReport, ReviewSnapshot } from '../src/review.ts'
 import type { AgentProvider, AgentRequest, EventEnvelope, JsonValue, PublicationEffect, RunRecord, TaskContext, TaskType, Usage } from '../src/types.ts'
 import { describe, expect, it } from 'vitest'
-import { adversarialReviewPreset, conversationPreset, createReviewTaskTypes, findingFingerprint, parseReviewReport, verifyReviewFindings } from '../src/review.ts'
+import { adversarialReviewPreset, changeSummaryPreset, conversationPreset, createReviewTaskTypes, findingFingerprint, parseReviewReport, verifyReviewFindings } from '../src/review.ts'
 
 const headSha = 'a'.repeat(40)
 const baseSha = 'b'.repeat(40)
@@ -27,7 +27,7 @@ const event: EventEnvelope = {
   data: {},
 }
 
-function harness(responses: (string | { error: true })[], previousFingerprints: string[] = [], snapshotValue: ReviewSnapshot = snapshot, options: { inputTokenOverhead?: number, usage?: Usage, previous?: ReviewReport, changes?: ReviewChanges, targetHead?: string } = {}) {
+function harness(responses: (string | { error: true })[], previousFingerprints: string[] = [], snapshotValue: ReviewSnapshot = snapshot, options: { inputTokenOverhead?: number, usage?: Usage, previous?: ReviewReport, changes?: ReviewChanges, targetHead?: string, definition?: ReturnType<typeof adversarialReviewPreset> } = {}) {
   const effects: PublicationEffect[] = []
   const turns: string[] = []
   const requests: AgentRequest[] = []
@@ -52,7 +52,7 @@ function harness(responses: (string | { error: true })[], previousFingerprints: 
     snapshots: { read: async () => ({ _tag: 'Ok', value: snapshotValue }), changes: async () => ({ _tag: 'Ok', value: options.changes ?? { _tag: 'Changed', paths: ['src/account.ts'] } }) },
     previousReview: async () => options.previous ?? (previousFingerprints.length ? priorReport([{ ...candidate, id: 'previous', fingerprint: previousFingerprints[0]!, evidenceKind: 'static' }]) : null),
   })
-  const definition = adversarialReviewPreset()
+  const definition = options.definition ?? adversarialReviewPreset()
   const run: RunRecord = {
     id: 'run',
     event: { ...event, target: { _tag: 'PullRequest', number: 4, headSha: options.targetHead ?? headSha, baseSha } },
@@ -444,7 +444,7 @@ describe('custom change summary chain', () => {
       { path: 'src/small.ts', status: 'modified', truncated: false, patch: '@@ -1 +1 @@\n-old\n+new' },
       { path: 'src/large.ts', status: 'modified', truncated: false, patch: `@@ -1 +1 @@\n-old\n+${character.repeat(100_000)}` },
     ]
-    const h = harness(['Update the input handling.'], [], { ...snapshot, files }, { inputTokenOverhead: 2048 })
+    const h = harness(['Update the input handling.'], [], { ...snapshot, files }, { inputTokenOverhead: 2048, definition: changeSummaryPreset() })
     const changes = await successful(h.execute('changes.classify', {}))
     await successful(h.execute('changes.summarize', { changes }))
     const request = h.requests[0]!
@@ -461,7 +461,7 @@ describe('custom change summary chain', () => {
   })
 
   it('reports omitted file metadata when prior usage leaves a small summary budget', async () => {
-    const h = harness(['Some changes could not fit this summary.'], [], snapshot, { inputTokenOverhead: 2048 })
+    const h = harness(['Some changes could not fit this summary.'], [], snapshot, { inputTokenOverhead: 2048, definition: changeSummaryPreset() })
     h.context.run.usage.inputTokens = 90_000
     const files = Array.from({ length: 200 }, (_, index) => ({ path: `src/${index}-${'x'.repeat(900)}.ts`, category: 'source', patch: null }))
     await successful(h.execute('changes.summarize', { changes: { headSha, coverage: 'complete', files } }))

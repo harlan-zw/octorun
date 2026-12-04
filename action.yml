@@ -19,9 +19,13 @@ inputs:
     required: false
     default: https://api.openai.com/v1
   relay-url:
-    description: Optional shortcut for base-url when using an octorun bridge relay.
+    description: Optional URL of an Octorun bridge relay.
     required: false
     default: ''
+  relay-mode:
+    description: Relay protocol mode (job for ToS-safe Job-Dispatch, or chat for local Ollama/API proxy).
+    required: false
+    default: job
   api-key:
     description: API key or octorun bridge client token (pass via secrets).
     required: false
@@ -71,6 +75,7 @@ runs:
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_BASE_URL: ${{ inputs.base-url }}
         INPUT_RELAY_URL: ${{ inputs.relay-url }}
+        INPUT_RELAY_MODE: ${{ inputs.relay-mode }}
         INPUT_API_KEY: ${{ inputs.api-key }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_PROOF_MODE: ${{ inputs.proof-mode }}
@@ -78,8 +83,10 @@ runs:
         INPUT_FAIL_ON_ACTIONABLE: ${{ inputs.fail-on-actionable }}
         INPUT_OUTPUT_FILE: ${{ inputs.output-file }}
         INPUT_PUBLISH_FILE: ${{ inputs.publish-file }}
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ env.CLAUDE_CODE_OAUTH_TOKEN }}
       run: |
         set -euo pipefail
+        if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then unset CLAUDE_CODE_OAUTH_TOKEN; fi
         ARGS=(action --proof-mode "$INPUT_PROOF_MODE")
         if [ "$INPUT_DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
         if [ "$INPUT_FAIL_ON_ACTIONABLE" = "true" ]; then ARGS+=(--fail-on-actionable); fi

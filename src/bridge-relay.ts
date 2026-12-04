@@ -1,10 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
-import type { OpenAIChatRequest, RelayFrame } from './bridge-protocol.ts'
+import type { BridgeCapability, BridgeProviderStatus, OpenAIChatRequest, RelayFrame, ReviewJobRequestPayload } from './bridge-protocol.ts'
 import type { JsonValue } from './types.ts'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
-import { formatOpenAIError, parseOpenAIChatRequest, parseWorkerFrame } from './bridge-protocol.ts'
+import { formatOpenAIError, parseOpenAIChatRequest, parseReviewJobRequestPayload, parseWorkerFrame } from './bridge-protocol.ts'
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -67,14 +67,21 @@ interface ConnectedWorker {
   workerId: string
   providerId: string
   maxConcurrency: number
+  capabilities: ReadonlySet<BridgeCapability>
+  providers?: BridgeProviderStatus[]
   reservedSlots: number
   activeJobs: Set<string>
   ws: WsConnection
   heartbeatTimer: ReturnType<typeof setInterval>
 }
 
+type DispatchRequest
+  = | { _tag: 'Chat', body: OpenAIChatRequest }
+    | { _tag: 'ReviewJob', payload: ReviewJobRequestPayload }
+
 interface InFlightJob {
   jobId: string
+  kind: DispatchRequest['_tag']
   worker: ConnectedWorker
   resolve: (result: JobResult) => void
   timer: ReturnType<typeof setTimeout>
@@ -88,8 +95,24 @@ type JobResult
     | { _tag: 'RelayClosing' }
 
 interface QueuedWaiter {
+  capability: BridgeCapability
   resolve: (worker: ConnectedWorker | null) => void
   timer: ReturnType<typeof setTimeout>
+}
+
+function aggregateProviders(lists: Iterable<readonly BridgeProviderStatus[] | undefined>): BridgeProviderStatus[] {
+  const byKey = new Map<string, BridgeProviderStatus>()
+  for (const list of lists) {
+    if (!list)
+      continue
+    for (const provider of list) {
+      const key = `${provider.kind}:${provider.id}`
+      const existing = byKey.get(key)
+      if (!existing || (!existing.ready && provider.ready))
+        byKey.set(key, provider)
+    }
+  }
+  return [...byKey.values()]
 }
 
 function timingSafeTokenEqual(provided: string, expected: string): boolean {
@@ -444,11 +467,11 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
     ws.sendText(JSON.stringify(frame))
   }
 
-  const pickIdleWorker = (): ConnectedWorker | null => {
+  const pickIdleWorker = (capability: BridgeCapability): ConnectedWorker | null => {
     let best: ConnectedWorker | null = null
     let bestRatio = Number.POSITIVE_INFINITY
     for (const worker of workers.values()) {
-      if (!worker.ws.isOpen())
+      if (!worker.ws.isOpen() || !worker.capabilities.has(capability))
         continue
       const load = worker.activeJobs.size + worker.reservedSlots
       if (load >= worker.maxConcurrency)
@@ -465,18 +488,22 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
   }
 
   const drainWaitQueue = () => {
-    while (waitQueue.length > 0) {
-      const worker = pickIdleWorker()
-      if (!worker)
-        return
-      const waiter = waitQueue.shift()!
+    let index = 0
+    while (index < waitQueue.length) {
+      const waiter = waitQueue[index]!
+      const worker = pickIdleWorker(waiter.capability)
+      if (!worker) {
+        index++
+        continue
+      }
+      waitQueue.splice(index, 1)
       clearTimeout(waiter.timer)
       waiter.resolve(worker)
     }
   }
 
-  const waitForIdleWorker = (signal: AbortSignal): Promise<ConnectedWorker | null> => {
-    const immediate = pickIdleWorker()
+  const waitForIdleWorker = (capability: BridgeCapability, signal: AbortSignal): Promise<ConnectedWorker | null> => {
+    const immediate = pickIdleWorker(capability)
     if (immediate)
       return Promise.resolve(immediate)
     if (closingRelay || waitForWorkerMs <= 0 || signal.aborted)
@@ -497,6 +524,7 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
       }
       const onAbort = () => settle(null)
       const waiter: QueuedWaiter = {
+        capability,
         resolve: settle,
         timer: setTimeout(settle, waitForWorkerMs, null),
       }
@@ -512,13 +540,20 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
     drainWaitQueue()
   }
 
-  const dispatchToWorker = (worker: ConnectedWorker, body: OpenAIChatRequest, clientSignal: AbortSignal): Promise<JobResult> => {
+  const dispatchToWorker = (worker: ConnectedWorker, dispatchRequest: DispatchRequest, clientSignal: AbortSignal): Promise<JobResult> => {
     if (clientSignal.aborted || !worker.ws.isOpen()) {
       releaseReservedSlot(worker)
       return Promise.resolve(clientSignal.aborted ? { _tag: 'Cancelled' } : { _tag: 'WorkerDisconnected' })
     }
 
     const jobId = randomUUID()
+    const cancelFrame: RelayFrame = dispatchRequest._tag === 'Chat'
+      ? { _tag: 'ChatCancel', jobId }
+      : { _tag: 'JobCancel', jobId }
+    const requestFrame: RelayFrame = dispatchRequest._tag === 'Chat'
+      ? { _tag: 'ChatRequest', jobId, body: dispatchRequest.body }
+      : { _tag: 'ReviewJobRequest', jobId, payload: dispatchRequest.payload }
+
     worker.activeJobs.add(jobId)
     if (worker.reservedSlots > 0)
       worker.reservedSlots--
@@ -540,16 +575,17 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
       const onAbort = () => {
         if (settled)
           return
-        sendFrame(worker.ws, { _tag: 'ChatCancel', jobId })
+        sendFrame(worker.ws, cancelFrame)
         finish({ _tag: 'Cancelled' })
       }
 
       const job: InFlightJob = {
         jobId,
+        kind: dispatchRequest._tag,
         worker,
         resolve: finish,
         timer: setTimeout(() => {
-          sendFrame(worker.ws, { _tag: 'ChatCancel', jobId })
+          sendFrame(worker.ws, cancelFrame)
           finish({ _tag: 'Timeout' })
         }, jobTimeoutMs),
       }
@@ -557,7 +593,7 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
 
       inFlightJobs.set(jobId, job)
       clientSignal.addEventListener('abort', onAbort, { once: true })
-      sendFrame(worker.ws, { _tag: 'ChatRequest', jobId, body })
+      sendFrame(worker.ws, requestFrame)
     })
   }
 
@@ -632,22 +668,32 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
         sendJson(response, 405, formatOpenAIError('Use GET for health checks.', 'invalid_request_error'), { allow: 'GET' })
         return
       }
+      const connected = Array.from(workers.values())
+      const includeProviders = connected.length === 0 || connected.some(worker => worker.providers !== undefined)
       sendJson(response, 200, {
         ok: true,
         connectedWorkers: workers.size,
         activeJobs: inFlightJobs.size,
         queuedJobs: waitQueue.length,
+        ...(includeProviders ? { providers: aggregateProviders(connected.map(worker => worker.providers)) } : {}),
       })
       return
     }
 
-    if (pathname !== '/v1/chat/completions') {
+    const isChatRoute = pathname === '/v1/chat/completions'
+    const isReviewJobRoute = pathname === '/v1/jobs/review'
+    if (!isChatRoute && !isReviewJobRoute) {
       sendJson(response, 404, formatOpenAIError('Route not found.', 'not_found_error'))
       return
     }
 
     if (request.method !== 'POST') {
-      sendJson(response, 405, formatOpenAIError('Use POST for chat completions.', 'invalid_request_error'), { allow: 'POST' })
+      sendJson(
+        response,
+        405,
+        formatOpenAIError(isChatRoute ? 'Use POST for chat completions.' : 'Use POST for review jobs.', 'invalid_request_error'),
+        { allow: 'POST' },
+      )
       return
     }
 
@@ -687,13 +733,28 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
         return
       }
 
-      const parsedRequest = parseOpenAIChatRequest(rawJson)
-      if (parsedRequest._tag === 'Err') {
-        sendJson(response, 400, formatOpenAIError(parsedRequest.error.message, 'invalid_request_error'))
-        return
+      let dispatchRequest: DispatchRequest
+      let requiredCapability: BridgeCapability
+      if (isChatRoute) {
+        const parsedRequest = parseOpenAIChatRequest(rawJson)
+        if (parsedRequest._tag === 'Err') {
+          sendJson(response, 400, formatOpenAIError(parsedRequest.error.message, 'invalid_request_error'))
+          return
+        }
+        dispatchRequest = { _tag: 'Chat', body: parsedRequest.value }
+        requiredCapability = 'chat'
+      }
+      else {
+        const parsedPayload = parseReviewJobRequestPayload(rawJson)
+        if (parsedPayload._tag === 'Err') {
+          sendJson(response, 400, formatOpenAIError(parsedPayload.error.message, 'invalid_request_error'))
+          return
+        }
+        dispatchRequest = { _tag: 'ReviewJob', payload: parsedPayload.value }
+        requiredCapability = 'review-job'
       }
 
-      const worker = await waitForIdleWorker(clientAbort.signal)
+      const worker = await waitForIdleWorker(requiredCapability, clientAbort.signal)
       if (clientAbort.signal.aborted) {
         if (worker)
           releaseReservedSlot(worker)
@@ -701,20 +762,25 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
       }
 
       if (!worker) {
-        if (options.fallback && fallbackUrl) {
-          await handleFallback(parsedRequest.value, response, clientAbort.signal)
+        if (dispatchRequest._tag === 'Chat' && options.fallback && fallbackUrl) {
+          await handleFallback(dispatchRequest.body, response, clientAbort.signal)
           return
         }
         sendJson(
           response,
           503,
-          formatOpenAIError('No local Octorun bridge worker is online.', 'worker_unavailable'),
+          formatOpenAIError(
+            dispatchRequest._tag === 'Chat'
+              ? 'No local Octorun bridge worker is online.'
+              : 'No local Octorun review worker is online.',
+            'worker_unavailable',
+          ),
           { 'retry-after': '30' },
         )
         return
       }
 
-      const jobResult = await dispatchToWorker(worker, parsedRequest.value, clientAbort.signal)
+      const jobResult = await dispatchToWorker(worker, dispatchRequest, clientAbort.signal)
       if (clientAbort.signal.aborted || response.writableEnded)
         return
 
@@ -833,6 +899,8 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
             workerId: frame.workerId,
             providerId: frame.providerId,
             maxConcurrency: frame.maxConcurrency,
+            capabilities: new Set<BridgeCapability>(frame.capabilities ?? ['chat']),
+            ...(frame.providers !== undefined ? { providers: frame.providers } : {}),
             reservedSlots: 0,
             activeJobs: new Set(),
             ws,
@@ -852,9 +920,10 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
         if (frame._tag === 'Pong')
           return
 
-        if (frame._tag === 'ChatResponse') {
+        if (frame._tag === 'ChatResponse' || frame._tag === 'ReviewJobResponse') {
           const job = inFlightJobs.get(frame.jobId)
-          if (!job || job.worker.connId !== authenticatedWorker.connId)
+          const expectedKind: DispatchRequest['_tag'] = frame._tag === 'ChatResponse' ? 'Chat' : 'ReviewJob'
+          if (!job || job.kind !== expectedKind || job.worker.connId !== authenticatedWorker.connId)
             return
           job.resolve({ _tag: 'Response', status: frame.status, body: frame.body })
         }
