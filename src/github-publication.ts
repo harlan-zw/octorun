@@ -1,6 +1,6 @@
 import type { GitHubClient } from './github.ts'
 import type { PublicationContext, PublicationEffect, PublicationPublisher, PublicationReceipt, Result } from './types.ts'
-import { githubId, githubObject } from './github-auth.ts'
+import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
 import { githubDigest, githubRepositoryPath } from './github.ts'
 import { err, ok } from './types.ts'
 
@@ -25,6 +25,175 @@ function receipt(value: unknown, extra: Record<string, string | number | string[
   return githubId(object?.id)
     ? ok({ id: String(object.id), url: typeof object.html_url === 'string' ? object.html_url : null, data: { ...extra } })
     : err({ _tag: 'Transient', message: 'GitHub accepted a write without a valid publication identity.' })
+}
+
+const MAX_REVIEW_THREAD_PAGES = 10
+const OCTORUN_FINDING_MARKER_RE = /\r?\n<!-- octorun:finding:([a-f0-9]{64}) -->\r?\n<!-- octorun:publication:[a-f0-9]{64} -->$/
+const normalizeBotLogin = (login: string): string => login.trim().toLowerCase().replace(/\[bot\]$/i, '')
+
+const REVIEW_THREADS_QUERY = `
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          isResolved
+          path
+          comments(first: 1) {
+            nodes {
+              body
+              author {
+                login
+              }
+              databaseId
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`.trim()
+
+const RESOLVE_REVIEW_THREAD_MUTATION = `
+mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}
+`.trim()
+
+export interface ResolveThreadsOptions {
+  client: GitHubClient
+  repository: string
+  pullRequestNumber: number
+  activeFingerprints: readonly string[]
+  coverage: 'complete' | 'incomplete'
+  scope: { _tag: 'Full' } | { _tag: 'Incremental', changedPaths: readonly string[] }
+  signal?: AbortSignal
+}
+
+export interface ResolveThreadsResult {
+  resolved: number
+  skipped: number
+  warning?: string
+}
+
+/**
+ * Resolves outdated Octorun-owned inline review threads whose findings are no longer active.
+ *
+ * Strictly skips when review coverage is incomplete, never touches non-Octorun threads,
+ * restricts incremental reviews to `changedPaths`, and treats GraphQL errors as non-fatal warnings.
+ */
+export async function resolveFixedOctorunThreads(options: ResolveThreadsOptions): Promise<Result<ResolveThreadsResult>> {
+  if (options.coverage !== 'complete')
+    return ok({ resolved: 0, skipped: 0 })
+  if (!options.client.graphql)
+    return ok({ resolved: 0, skipped: 0 })
+  if (options.scope._tag === 'Incremental' && options.scope.changedPaths.length === 0)
+    return ok({ resolved: 0, skipped: 0 })
+
+  const parsedRepo = parseRepositoryName(options.repository)
+  if (parsedRepo._tag === 'Err')
+    return ok({ resolved: 0, skipped: 0, warning: parsedRepo.error.message })
+  if (!githubId(options.pullRequestNumber))
+    return ok({ resolved: 0, skipped: 0, warning: 'A positive pull request number is required.' })
+
+  const bot = await options.client.botIdentity(options.repository, options.signal)
+  if (bot._tag === 'Err')
+    return ok({ resolved: 0, skipped: 0, warning: bot.error.message })
+
+  const { owner, name } = parsedRepo.value
+  const threads: unknown[] = []
+  let cursor: string | null = null
+
+  for (let page = 0; page < MAX_REVIEW_THREAD_PAGES; page++) {
+    const queryResult = await options.client.graphql(
+      options.repository,
+      'read',
+      REVIEW_THREADS_QUERY,
+      { owner, name, number: options.pullRequestNumber, cursor },
+      options.signal,
+    )
+    if (queryResult._tag === 'Err')
+      return ok({ resolved: 0, skipped: 0, warning: queryResult.error.message })
+
+    const root = githubObject(queryResult.value)
+    const reviewThreads = githubObject(githubObject(githubObject(root?.repository)?.pullRequest)?.reviewThreads)
+    if (!reviewThreads || !Array.isArray(reviewThreads.nodes))
+      return ok({ resolved: 0, skipped: 0, warning: 'GitHub returned an invalid reviewThreads GraphQL response.' })
+
+    threads.push(...reviewThreads.nodes)
+
+    const pageInfo = githubObject(reviewThreads.pageInfo)
+    const hasNextPage = pageInfo?.hasNextPage === true
+    const endCursor = typeof pageInfo?.endCursor === 'string' && pageInfo.endCursor.length > 0 ? pageInfo.endCursor : null
+    if (!hasNextPage || !endCursor)
+      break
+    cursor = endCursor
+  }
+
+  const expectedBotLogin = normalizeBotLogin(bot.value.login)
+  const activeMarkerDigests = new Set(options.activeFingerprints.map(fp => githubDigest(fp)))
+  const changedPathSet = options.scope._tag === 'Incremental' ? new Set(options.scope.changedPaths) : null
+
+  let resolved = 0
+  let skipped = 0
+
+  for (const raw of threads) {
+    const thread = githubObject(raw)
+    if (!thread || thread.isResolved !== false || typeof thread.id !== 'string' || thread.id.length === 0)
+      continue
+
+    const comments = githubObject(thread.comments)
+    const firstComment = Array.isArray(comments?.nodes) ? githubObject(comments.nodes[0]) : null
+    const authorLogin = typeof githubObject(firstComment?.author)?.login === 'string'
+      ? githubObject(firstComment?.author)!.login as string
+      : null
+    const body = typeof firstComment?.body === 'string' ? firstComment.body : null
+    if (!authorLogin || normalizeBotLogin(authorLogin) !== expectedBotLogin || !body)
+      continue
+
+    const markerMatch = OCTORUN_FINDING_MARKER_RE.exec(body.trimEnd())
+    if (!markerMatch)
+      continue
+    const findingDigest = markerMatch[1]!
+
+    if (changedPathSet && (typeof thread.path !== 'string' || !changedPathSet.has(thread.path))) {
+      skipped++
+      continue
+    }
+    if (activeMarkerDigests.has(findingDigest)) {
+      skipped++
+      continue
+    }
+
+    const mutation = await options.client.graphql(
+      options.repository,
+      'review',
+      RESOLVE_REVIEW_THREAD_MUTATION,
+      { threadId: thread.id },
+      options.signal,
+    )
+    if (mutation._tag === 'Err')
+      return ok({ resolved, skipped, warning: mutation.error.message })
+
+    const resolvedThread = githubObject(githubObject(githubObject(mutation.value)?.resolveReviewThread)?.thread)
+    if (resolvedThread?.isResolved === false)
+      skipped++
+    else
+      resolved++
+  }
+
+  return ok({ resolved, skipped })
 }
 
 /** Enable native check actions only when signed check run webhooks reach this controller. */
