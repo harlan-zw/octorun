@@ -1,14 +1,17 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { AgentProvider, AgentRequest } from '../src/types.ts'
+import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { parseBridgeProviderStatuses } from '../src/bridge-protocol.ts'
+import { parseCliArguments } from '../src/cli-arguments.ts'
 import {
   checkOllamaReadiness,
   createAgyCliProvider,
@@ -88,6 +91,51 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
 
   afterEach(async () => {
     await rm(tempDir, { recursive: true, force: true })
+  })
+
+  it('preserves working credentials when setup runs twice', async () => {
+    const envFilePath = join(tempDir, 'bridge.env')
+    const options = { mode: 'bridge' as const, relayUrl: 'https://relay.example.net', envFilePath, writeEnvFile: true, probes: [] }
+    expect((await runSetupPlan(options))._tag).toBe('Ok')
+    const original = await readFile(envFilePath, 'utf8')
+    const second = await runSetupPlan(options)
+    expect((await readFile(envFilePath, 'utf8')) === original).toBe(true)
+    expect(second).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+  })
+
+  it('prints a launch command that loads the relay URL and generated bridge credential', async () => {
+    const plan = await runSetupPlan({ mode: 'bridge', relayUrl: 'https://relay.example.net', envFilePath: join(tempDir, 'bridge \' configuration.env'), writeEnvFile: true, probes: [{ kind: 'claude', installed: true, authenticated: true, ready: true, command: 'claude', detail: 'Ready.' }] })
+    expect(plan._tag).toBe('Ok')
+    if (plan._tag !== 'Ok')
+      return
+    await writeFile(join(tempDir, 'octorun'), '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({args:process.argv.slice(2),secretPresent:Boolean(process.env.OCTORUN_BRIDGE_SECRET)}))\n', { mode: 0o700 })
+    const launch = plan.value.nextSteps.find(step => step.includes('octorun bridge'))!
+    const output = await promisify(execFile)('bash', ['-c', launch], { env: { PATH: `${tempDir}:${process.env.PATH}` } })
+    const invocation = JSON.parse(output.stdout) as { args: string[], secretPresent: boolean }
+    expect(invocation.secretPresent).toBe(true)
+    expect(parseCliArguments(invocation.args)).toMatchObject({ _tag: 'Ok', value: { _tag: 'Bridge', relayUrl: 'https://relay.example.net' } })
+  })
+
+  it('prints a consumer launch that only enables review jobs', async () => {
+    const plan = await runSetupPlan({ mode: 'bridge', relayUrl: 'https://relay.example.net', writeEnvFile: true, envFilePath: join(tempDir, 'bridge.env'), probes: [{ kind: 'claude', installed: true, authenticated: true, ready: true, command: 'claude', detail: 'Ready.' }] })
+    expect(plan._tag).toBe('Ok')
+    if (plan._tag !== 'Ok')
+      return
+    const launch = plan.value.nextSteps.find(step => step.includes('octorun bridge'))!
+    await writeFile(join(tempDir, 'octorun'), '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))\n', { mode: 0o700 })
+    const output = await promisify(execFile)('bash', ['-c', launch], { env: { PATH: `${tempDir}:${process.env.PATH}` } })
+    const args = JSON.parse(output.stdout) as string[]
+    const parsed = parseCliArguments(args.includes('--relay') ? args : [...args, '--relay', 'https://relay.example.net'])
+    expect(parsed).toMatchObject({ _tag: 'Ok', value: { _tag: 'Bridge', noChatProxy: true } })
+  })
+
+  it('installs Claude before the generated hosted review step', () => {
+    const workflow = parseYaml(renderGitHubActionWorkflow({ mode: 'action-claude' }))
+    const steps = workflow.jobs.review.steps as Array<{ uses?: string, run?: string }>
+    const review = steps.findIndex(step => step.uses?.startsWith('harlan-zw/octorun@'))
+    const install = steps.findIndex(step => step.run?.includes('https://claude.ai/install.sh'))
+    expect(install).toBeGreaterThanOrEqual(0)
+    expect(install).toBeLessThan(review)
   })
 
   it('serializes concurrent createCodexCliProvider turns so maxObservedConcurrency is strictly 1', async () => {
@@ -189,80 +237,14 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(invocations).toBe(2)
   })
 
-  it('handles createAgyCliProvider happy path and classifies auth, capacity, transient, and missing CLI errors', async () => {
-    let recordedArgs: string[] = []
-    let recordedEnv: NodeJS.ProcessEnv | undefined
-    let recordedCwd: string | URL | undefined
-    let recordedStdin = ''
-
-    const makeSpawn = (mode: 'ok' | 'auth' | 'capacity' | 'transient' | 'enoent') =>
-      ((_command: string, args: readonly string[] = [], options: SpawnOptions = {}) => {
-        recordedArgs = [...args]
-        recordedEnv = options.env
-        recordedCwd = options.cwd
-        const { child } = createFakeChild((stdinText, proc) => {
-          recordedStdin = stdinText
-          if (mode === 'enoent') {
-            const error = Object.assign(new Error('spawn agy ENOENT'), { code: 'ENOENT' })
-            proc.emit('error', error)
-            return
-          }
-          if (mode === 'ok') {
-            proc.stdout.end(JSON.stringify({ result: 'Antigravity verified response.', usage: { input_tokens: 120, output_tokens: 34 } }))
-            proc.emit('close', 0)
-            return
-          }
-          if (mode === 'auth') {
-            proc.stderr.end('401 Unauthorized: token expired, please run agy login')
-            proc.emit('close', 1)
-            return
-          }
-          if (mode === 'capacity') {
-            proc.stderr.end('HTTP 429 RESOURCE_EXHAUSTED: quota exceeded')
-            proc.emit('close', 1)
-            return
-          }
-          proc.stderr.end('503 Service Unavailable: temporary upstream error')
-          proc.emit('close', 1)
-        })
-        return child
-      }) as typeof import('node:child_process').spawn
-
-    const happyProvider = createAgyCliProvider({
-      model: 'gemini-3-pro',
-      stateDir: tempDir,
-      env: { PATH: '/usr/bin', HOME: tempDir, GITHUB_TOKEN: 'blocked' },
-      spawn: makeSpawn('ok'),
-    })
-    const happy = await happyProvider.generate(makeRequest('Inspect diff safely'))
-    expect(happy).toEqual(ok({ text: 'Antigravity verified response.', usage: { inputTokens: 120, outputTokens: 34, costUsd: null } }))
-    expect(recordedArgs).toEqual(['-p', '--model', 'gemini-3-pro'])
-    expect(recordedStdin).toContain('Inspect diff safely')
-    expect(recordedEnv?.GITHUB_TOKEN).toBeUndefined()
-    expect(String(recordedCwd)).toContain(tempDir)
-    expect(String(recordedCwd)).not.toBe(process.cwd())
-
-    const authResult = await createAgyCliProvider({ spawn: makeSpawn('auth') }).generate(makeRequest('hello'))
-    expect(authResult._tag).toBe('Err')
-    if (authResult._tag === 'Err') {
-      expect(authResult.error._tag).toBe('Authorization')
-      expect(authResult.error.message).toContain('agy login')
-    }
-
-    const capacityResult = await createAgyCliProvider({ spawn: makeSpawn('capacity') }).generate(makeRequest('hello'))
-    expect(capacityResult._tag).toBe('Err')
-    if (capacityResult._tag === 'Err')
-      expect(capacityResult.error._tag).toBe('Capacity')
-
-    const transientResult = await createAgyCliProvider({ spawn: makeSpawn('transient') }).generate(makeRequest('hello'))
-    expect(transientResult._tag).toBe('Err')
-    if (transientResult._tag === 'Err')
-      expect(transientResult.error._tag).toBe('Transient')
-
-    const missingResult = await createAgyCliProvider({ spawn: makeSpawn('enoent') }).generate(makeRequest('hello'))
-    expect(missingResult._tag).toBe('Err')
-    if (missingResult._tag === 'Err')
-      expect(missingResult.error._tag).toBe('Configuration')
+  it('rejects Agy turns without starting a process', async () => {
+    let spawned = false
+    const provider = createAgyCliProvider({ spawn: (() => {
+      spawned = true
+      throw new Error('Unsafe process started')
+    }) as typeof import('node:child_process').spawn })
+    expect(await provider.generate(makeRequest('Review this diff'))).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+    expect(spawned).toBe(false)
   })
 
   it('wraps Ollama OpenAI-compatible chat completions and probes /api/tags readiness', async () => {
@@ -433,9 +415,9 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
 
   it('writes 0o600 bridge env files inside 0o700 directories and generates cryptographically random secrets', async () => {
     const secrets = generateBridgeSecrets()
-    expect(secrets.bridgeSecret).toMatch(/^[a-f0-9]{64}$/)
-    expect(secrets.clientToken).toMatch(/^[a-f0-9]{64}$/)
-    expect(secrets.bridgeSecret).not.toBe(secrets.clientToken)
+    expect(/^[a-f0-9]{64}$/.test(secrets.bridgeSecret)).toBe(true)
+    expect(/^[a-f0-9]{64}$/.test(secrets.clientToken)).toBe(true)
+    expect(secrets.bridgeSecret === secrets.clientToken).toBe(false)
 
     const envPath = join(tempDir, 'config', 'octorun', 'bridge.env')
     const written = await writeBridgeEnvFile(envPath, {
@@ -451,11 +433,10 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(fileInfo.mode & 0o777).toBe(0o600)
     expect(dirInfo.mode & 0o777).toBe(0o700)
 
-    const contents = await readFile(envPath, 'utf8')
-    expect(contents).toContain('OCTORUN_RELAY_URL=https://relay.example.workers.dev')
-    expect(contents).toContain(`OCTORUN_BRIDGE_SECRET=${secrets.bridgeSecret}`)
-    expect(contents).toContain(`OCTORUN_CLIENT_TOKEN=${secrets.clientToken}`)
-    expect(contents).toContain('OCTORUN_BRIDGE_PROVIDERS=claude,codex')
+    const output = await promisify(execFile)('bash', ['-c', 'set -a; . "$1"; node -e \'process.stdout.write(JSON.stringify({relay:process.env.OCTORUN_RELAY_URL,bridge:process.env.OCTORUN_BRIDGE_SECRET===process.env.EXPECTED_BRIDGE,client:process.env.OCTORUN_CLIENT_TOKEN===process.env.EXPECTED_CLIENT,providers:process.env.OCTORUN_BRIDGE_PROVIDERS}))\' ', 'test', envPath], {
+      env: { PATH: process.env.PATH, EXPECTED_BRIDGE: secrets.bridgeSecret, EXPECTED_CLIENT: secrets.clientToken },
+    })
+    expect(JSON.parse(output.stdout)).toEqual({ relay: 'https://relay.example.workers.dev', bridge: true, client: true, providers: 'claude,codex' })
   })
 
   it('renders valid pinned GitHub Actions workflows for bridge, action-claude, and action-api modes', () => {
@@ -474,11 +455,12 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
 
     const claudeYaml = renderGitHubActionWorkflow({ mode: 'action-claude', model: 'claude-opus-5-5' })
     const claudeParsed = parseYaml(claudeYaml) as typeof bridgeParsed
-    expect(claudeParsed.jobs.review.steps[1]!.with).toMatchObject({
+    const claudeStep = claudeParsed.jobs.review.steps.find(step => step.uses?.startsWith('harlan-zw/octorun@'))!
+    expect(claudeStep.with).toMatchObject({
       provider: 'claude',
       model: 'claude-opus-5-5',
     })
-    expect(claudeParsed.jobs.review.steps[1]!.env).toEqual({
+    expect(claudeStep.env).toEqual({
       CLAUDE_CODE_OAUTH_TOKEN: gh('secrets.CLAUDE_CODE_OAUTH_TOKEN'),
     })
 
@@ -523,15 +505,14 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(plan.value.nextSteps).toContain('codex login')
     expect(plan.value.nextSteps).toContain('gh variable set OCTORUN_RELAY_URL --body "https://my-relay.workers.dev" --repo harlan-zw/octorun')
     expect(plan.value.nextSteps.some(step => step.startsWith('gh secret set OCTORUN_CLIENT_TOKEN --repo harlan-zw/octorun'))).toBe(true)
-    expect(plan.value.nextSteps).toContain('octorun bridge --providers claude,ollama')
 
     const writtenEnv = await readFile(envPath, 'utf8')
-    const secretMatch = writtenEnv.match(/OCTORUN_BRIDGE_SECRET=([a-f0-9]+)/)
-    expect(secretMatch).not.toBeNull()
-    expect(plan.value.summaryText).not.toContain(secretMatch![1]!)
+    const secretMatch = writtenEnv.match(/OCTORUN_BRIDGE_SECRET='([a-f0-9]+)'/)
+    expect(secretMatch !== null).toBe(true)
+    expect(plan.value.summaryText.includes(secretMatch![1]!)).toBe(false)
 
     const writtenWorkflow = await readFile(workflowPath, 'utf8')
-    expect(writtenWorkflow).toBe(plan.value.workflowContent)
+    expect(writtenWorkflow === plan.value.workflowContent).toBe(true)
     expect((await stat(envPath)).mode & 0o777).toBe(0o600)
   })
 })
