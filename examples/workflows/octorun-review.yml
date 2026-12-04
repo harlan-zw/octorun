@@ -1,3 +1,7 @@
+# Octorun Pull Request Review workflow.
+# Choose one provider mode below and remove the others.
+# See COMPLIANCE.md for provider terms and credential boundaries.
+
 name: Octorun Review
 
 on:
@@ -23,16 +27,26 @@ jobs:
       - name: Run Octorun review
         uses: harlan-zw/octorun@v0.2.0
         with:
-          # Direct API key mode (default):
+          # Mode 1: Job-Dispatch relay (default when OCTORUN_RELAY_URL is set).
+          # Dispatches one verified review job to your local bridge running unmodified CLIs.
+          # Set repository variable OCTORUN_RELAY_URL and secret OCTORUN_CLIENT_TOKEN.
+          relay-url: ${{ vars.OCTORUN_RELAY_URL }}
+          relay-mode: job
+
+          # Mode 2: Direct BYO API key (leave OCTORUN_RELAY_URL unset).
+          # Set secret OCTORUN_API_KEY and choose any OpenAI-compatible model.
+          provider: http
           model: gpt-5
           api-key: ${{ secrets.OCTORUN_API_KEY }}
 
-          # Optional: route turns to your local subscription via `octorun bridge` relay.
-          # Set repository variable OCTORUN_RELAY_URL (for example https://your-relay.workers.dev/v1)
-          # and secret OCTORUN_CLIENT_TOKEN instead of OCTORUN_API_KEY.
-          relay-url: ${{ vars.OCTORUN_RELAY_URL }}
+          # Mode 3: Single-user Claude CLI directly in GitHub Actions.
+          # Run `claude setup-token` locally and store the result in secret CLAUDE_CODE_OAUTH_TOKEN.
+          # Install the `claude` CLI in a prior step, then set:
+          # provider: claude
+          # model: claude-opus-5-5
 
           proof-mode: node-permission
           github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
           OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
