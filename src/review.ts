@@ -31,6 +31,7 @@ export interface ReviewSnapshot {
   title: string
   body: string
   files: ReviewFile[]
+  omittedFiles?: number
 }
 
 export interface SnapshotReader {
@@ -227,7 +228,8 @@ async function generateTurn(context: TaskContext, provider: AgentProvider, turn:
 
 export function parseReviewSnapshot(value: unknown): Result<ReviewSnapshot> {
   if (!object(value) || !sha(value.headSha) || !sha(value.baseSha) || !text(value.title, 4096) || !text(value.body, 65_536)
-    || !Array.isArray(value.files) || value.files.length > 3000) {
+    || !Array.isArray(value.files) || value.files.length > 3000
+    || (value.omittedFiles !== undefined && (!integer(value.omittedFiles, 0, 3000) || value.files.length + value.omittedFiles > 3000))) {
     return invalid('The repository snapshot is invalid or exceeds its limits.')
   }
   const files: ReviewFile[] = []
@@ -249,7 +251,7 @@ export function parseReviewSnapshot(value: unknown): Result<ReviewSnapshot> {
       ...(typeof file.deletions === 'number' ? { deletions: file.deletions } : {}),
     })
   }
-  return ok({ headSha: value.headSha, baseSha: value.baseSha, title: value.title, body: value.body, files })
+  return ok({ headSha: value.headSha, baseSha: value.baseSha, title: value.title, body: value.body, files, ...(typeof value.omittedFiles === 'number' ? { omittedFiles: value.omittedFiles } : {}) })
 }
 
 function parsePrevious(value: unknown): Result<PreviousReview | null> {
@@ -511,7 +513,7 @@ async function selectSnapshot(dependencies: ReviewDependencies, context: TaskCon
     files.push({ ...file, patch, truncated })
     remaining -= patch?.length ?? 0
   }
-  const omittedFiles = selectedFiles.length - files.length
+  const omittedFiles = selectedFiles.length - files.length + (parsed.value.omittedFiles ?? 0)
   if (omittedFiles > 0)
     coverage = 'incomplete'
   return ok({ ...parsed.value, body: parsed.value.body.slice(0, 12_000), files, scope: selection, coverage, omittedFiles, previous })

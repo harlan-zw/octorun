@@ -619,27 +619,12 @@ export function createCodexCliProvider(options: CodexCliProviderOptions = {}): A
 }
 
 /**
- * Invokes the unmodified official Google Antigravity CLI (`agy`) in headless read-only mode.
- * Delegates authentication strictly to the local `agy` CLI with zero OAuth token inspection.
+ * Rejects Antigravity turns until its CLI provides an enforced tool boundary.
  */
 export function createAgyCliProvider(options: AgyCliProviderOptions = {}): AgentProvider {
   const command = options.command ?? 'agy'
-  const extraArgs = [...(options.args ?? [])]
-  const headlessArgs = [...(options.headlessArgs ?? ['-p'])]
-  const model = options.model
-  const timeoutMs = options.timeoutMs ?? 180_000
-  const maxResponseBytes = options.maxResponseBytes ?? 1_048_576
-  const maxInputBytes = options.maxInputBytes ?? 262_144
-  const validConfig = isValidCommand(command) && isValidModel(model)
-    && isValidArgs(extraArgs) && isValidArgs(headlessArgs)
-    && isSafeInt(timeoutMs, 1, 3_600_000) && isSafeInt(maxResponseBytes, 1024, 16_777_216)
-    && isSafeInt(maxInputBytes, 1, 1_048_576)
-
-  const environment = sanitizeCliEnvironment(options.env ?? process.env, AGY_EXTRA_ENV_KEYS)
-  const spawnProcess = options.spawn ?? spawn
-  const turnBaseDir = resolve(options.stateDir ?? join(tmpdir(), 'octorun-agy-turns'))
   const idHash = createHash('sha256')
-    .update(JSON.stringify({ command, extraArgs, headlessArgs, model: model ?? null, timeoutMs }))
+    .update(JSON.stringify({ command, model: options.model ?? null }))
     .digest('hex')
     .slice(0, 16)
 
@@ -649,65 +634,7 @@ export function createAgyCliProvider(options: AgyCliProviderOptions = {}): Agent
     async generate(request: AgentRequest): Promise<Result<AgentResponse>> {
       if (request.signal.aborted)
         return fail('Permanent', 'The Antigravity request was cancelled before it started.', zeroUsage())
-      if (!validConfig)
-        return fail('Configuration', 'The Antigravity CLI provider configuration is invalid.', zeroUsage())
-
-      const formatted = formatCliPrompt(request, maxInputBytes)
-      if (formatted._tag === 'Err')
-        return formatted
-
-      const explicitCwd = request.workspace ?? options.cwd
-      let tempTurnDir: string | null = null
-      if (explicitCwd === undefined) {
-        const created = await createPrivateTurnDir(turnBaseDir).then(
-          value => ok(value),
-          () => fail('Configuration', 'Antigravity could not create its private turn directory.', zeroUsage()),
-        )
-        if (created._tag === 'Err')
-          return created
-        tempTurnDir = created.value
-      }
-
-      const args = [
-        ...extraArgs,
-        ...headlessArgs,
-        ...(model ? ['--model', model] : []),
-      ]
-      const cwd = explicitCwd ?? tempTurnDir!
-      try {
-        const output = await runCliProcess({
-          command,
-          args,
-          cwd,
-          env: environment,
-          input: formatted.value,
-          timeoutMs,
-          maxResponseBytes,
-          signal: request.signal,
-          spawnProcess,
-        })
-
-        if (output._tag === 'Unavailable')
-          return fail('Configuration', 'Antigravity CLI (agy) could not start. Install agy and check PATH.', zeroUsage())
-        if (output._tag === 'Stopped') {
-          if (output.reason === 'cancelled')
-            return fail('Permanent', 'The Antigravity request was cancelled.')
-          if (output.reason === 'oversize')
-            return fail('Permanent', 'The Antigravity response exceeded its byte limit.')
-          return fail('Transient', output.reason === 'timeout' ? 'The Antigravity request timed out. Retry the run.' : 'The Antigravity process connection failed. Retry the run.')
-        }
-
-        const stdoutText = output.stdout.toString('utf8')
-        const stderrText = output.stderr.toString('utf8')
-        if (output.exitCode !== 0)
-          return classifyCliFailure('Antigravity', 'agy login', `${stdoutText}\n${stderrText}`)
-
-        return parseCliTextOutput(stdoutText, request.maxOutputTokens)
-      }
-      finally {
-        if (tempTurnDir !== null)
-          await rm(tempTurnDir, { recursive: true, force: true })
-      }
+      return fail('Configuration', 'Antigravity turns are disabled until Octorun enforces a tool boundary. Use Claude, Codex, or Ollama.', zeroUsage())
     },
   }
 }
@@ -1022,9 +949,9 @@ async function probeAgy(
         kind: 'agy',
         installed: true,
         authenticated: true,
-        ready: true,
+        ready: false,
         command,
-        detail: 'Antigravity CLI installed and authenticated.',
+        detail: 'Antigravity turns are disabled until Octorun enforces a tool boundary.',
       }
     }
   }

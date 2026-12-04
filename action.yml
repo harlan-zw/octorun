@@ -27,7 +27,11 @@ inputs:
     required: false
     default: job
   api-key:
-    description: API key or octorun bridge client token (pass via secrets).
+    description: Provider API key (pass via secrets). Relays require OCTORUN_CLIENT_TOKEN.
+    required: false
+    default: ''
+  pull-request-number:
+    description: Pull request number for scheduled or manually selected reviews.
     required: false
     default: ''
   command:
@@ -77,6 +81,7 @@ runs:
         INPUT_RELAY_URL: ${{ inputs.relay-url }}
         INPUT_RELAY_MODE: ${{ inputs.relay-mode }}
         INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_PULL_REQUEST_NUMBER: ${{ inputs.pull-request-number }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_PROOF_MODE: ${{ inputs.proof-mode }}
         INPUT_DRY_RUN: ${{ inputs.dry-run }}

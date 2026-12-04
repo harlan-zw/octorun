@@ -59,24 +59,14 @@ jobs:
       - name: Checkout default branch
         uses: actions/checkout@v4
 
-      - name: Write pull request event payload
-        id: write-event
-        env:
-          PR_NUMBER: ${{ matrix.pr_number }}
-        run: |
-          set -euo pipefail
-          mkdir -p .octorun-events
-          printf '{"repository":{"full_name":"%s"},"pull_request":{"number":%s}}\n' "${{ github.repository }}" "$PR_NUMBER" > ".octorun-events/pr-${PR_NUMBER}.json"
-          echo "event_path=.octorun-events/pr-${PR_NUMBER}.json" >> "$GITHUB_OUTPUT"
-
       - name: Run Octorun review via Job-Dispatch relay
         uses: harlan-zw/octorun@v0.2.0
         with:
+          pull-request-number: ${{ matrix.pr_number }}
           relay-url: ${{ vars.OCTORUN_RELAY_URL }}
           relay-mode: job
           # Or leave OCTORUN_RELAY_URL unset and pass api-key: ${{ secrets.OCTORUN_API_KEY }} + model.
           proof-mode: off
           github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
-          GITHUB_EVENT_PATH: ${{ steps.write-event.outputs.event_path }}
           OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}

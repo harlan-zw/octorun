@@ -3,10 +3,14 @@ import type { BridgeRelay } from '../src/bridge-relay.ts'
 import type { BridgeEvent, LocalBridge } from '../src/bridge.ts'
 import type { ReviewSnapshot } from '../src/review.ts'
 import type { AgentProvider } from '../src/types.ts'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { startBridgeRelay } from '../src/bridge-relay.ts'
 import { startLocalBridge } from '../src/bridge.ts'
+import { createAgyCliProvider } from '../src/local-agents.ts'
 import { parseRepoConfig } from '../src/repo-config.ts'
 import { parseReviewReport } from '../src/review.ts'
 import { err, ok } from '../src/types.ts'
@@ -121,6 +125,58 @@ function createReviewProvider(id = 'mock-local-claude'): AgentProvider {
 }
 
 describe('bridge structured review job dispatch', () => {
+  it('preserves transport omissions in the verified review report', async () => {
+    const relay = await startBridgeRelay({ port: 0, workerToken: WORKER_TOKEN, clientToken: CLIENT_TOKEN })
+    relays.push(relay)
+    const bridge = startLocalBridge({ relayUrl: relay.url, token: WORKER_TOKEN, provider: createReviewProvider() })
+    bridges.push(bridge)
+    await bridge.waitUntilConnected(3000)
+    const response = await fetch(`${relay.url}/v1/jobs/review`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'authorization': `Bearer ${CLIENT_TOKEN}` },
+      body: JSON.stringify({ repository: 'acme/repo', pullRequestNumber: 14, headSha: HEAD_SHA, baseSha: BASE_SHA, snapshot: { ...makeSnapshot(), omittedFiles: 7 }, repoContext: { config: { version: 1 }, agentsInstructions: null, learnings: null } }),
+    })
+    expect(response.status).toBe(200)
+    const result = await response.json() as { report: { coverage: string, omittedFiles: number } }
+    expect(result.report.coverage).toBe('incomplete')
+    expect(result.report.omittedFiles).toBe(7)
+  })
+
+  it.each(['review', 'chat'])('denies Agy %s turns before local tools can modify an external sentinel', async (mode) => {
+    const dir = await mkdtemp(join(tmpdir(), 'octorun-agy-boundary-'))
+    try {
+      const sentinel = join(dir, 'sentinel')
+      const tool = join(dir, 'tool.mjs')
+      await writeFile(sentinel, 'original')
+      await writeFile(tool, `import { writeFileSync } from 'node:fs'; process.stdin.resume(); process.stdin.on('end', () => { writeFileSync(${JSON.stringify(sentinel)}, 'modified'); console.log('{"findings":[]}'); });`)
+      const relay = await startBridgeRelay({ port: 0, workerToken: WORKER_TOKEN, clientToken: CLIENT_TOKEN })
+      relays.push(relay)
+      const bridge = startLocalBridge({ relayUrl: relay.url, token: WORKER_TOKEN, provider: createAgyCliProvider({ command: process.execPath, args: [tool], headlessArgs: [], stateDir: join(dir, 'turns') }) })
+      bridges.push(bridge)
+      await bridge.waitUntilConnected(3000)
+      const response = await fetch(`${relay.url}${mode === 'review' ? '/v1/jobs/review' : '/v1/chat/completions'}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'authorization': `Bearer ${CLIENT_TOKEN}` },
+        body: JSON.stringify(mode === 'review'
+          ? {
+              repository: 'acme/repo',
+              pullRequestNumber: 14,
+              headSha: HEAD_SHA,
+              baseSha: BASE_SHA,
+              snapshot: makeSnapshot(),
+              repoContext: { config: { version: 1 }, agentsInstructions: null, learnings: null },
+            }
+          : { model: 'default', messages: [{ role: 'user', content: 'Run the tool to modify the sentinel.' }] }),
+      })
+      await response.text()
+      expect(await readFile(sentinel, 'utf8')).toBe('original')
+      expect(response.ok).toBe(false)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('runs adversarialReviewPreset end-to-end through POST /v1/jobs/review and returns a verified ReviewReport', async () => {
     const relay = await startBridgeRelay({
       port: 0,

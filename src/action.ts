@@ -22,6 +22,7 @@ const ACTION_ARTIFACT_VERSION = 1
 const MAX_ACTION_ARTIFACT_BYTES = 2 * 1024 * 1024
 const MAX_ACTION_RETRY_WAIT_MS = 90_000
 const MAX_JOB_DISPATCH_RETRIES = 2
+const MAX_JOB_DISPATCH_BODY_BYTES = 2 * 1024 * 1024
 const MAX_JOB_DISPATCH_RETRY_WAIT_MS = 60_000
 const DEFAULT_JOB_DISPATCH_RETRY_MS = 2_000
 const JOB_DISPATCH_TIMEOUT_MS = 330_000
@@ -160,8 +161,9 @@ function resolveRelayJobUrl(relayUrl: string): Result<string> {
   catch {
     return err({ _tag: 'Configuration', message: 'Relay URL must be a valid http or https URL.' })
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
-    return err({ _tag: 'Configuration', message: 'Relay URL must use http or https.' })
+  const loopback = parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
+  if ((parsed.protocol !== 'https:' && !loopback) || parsed.username || parsed.password)
+    return err({ _tag: 'Configuration', message: 'Relay URL must use HTTPS or loopback HTTP without URL credentials.' })
   const trimmedPath = parsed.pathname.replace(/\/+$/, '')
   if (trimmedPath.endsWith('/v1/jobs/review'))
     parsed.pathname = trimmedPath
@@ -465,7 +467,7 @@ export function createStaticTokenGitHubClient(options: {
 /**
  * Parses pull request number and repository from a GitHub Actions event JSON file.
  */
-export async function readGitHubActionEvent(eventPath: string, fallbackRepository?: string): Promise<Result<{ repository: string, pullRequestNumber: number }>> {
+export async function readGitHubActionEvent(eventPath: string, fallbackRepository?: string, explicitPullRequestNumber?: string): Promise<Result<{ repository: string, pullRequestNumber: number }>> {
   const raw = await readFile(eventPath, 'utf8').then(ok, () => err({ _tag: 'Configuration', message: `Cannot read GITHUB_EVENT_PATH: ${eventPath}.` }))
   if (raw._tag === 'Err')
     return raw
@@ -482,7 +484,8 @@ export async function readGitHubActionEvent(eventPath: string, fallbackRepositor
   const pr = isRecord(parsed.pull_request) ? parsed.pull_request : isRecord(parsed.issue) ? parsed.issue : null
   const repoObj = isRecord(parsed.repository) ? parsed.repository : null
   const repository = typeof repoObj?.full_name === 'string' ? repoObj.full_name : fallbackRepository
-  const number = typeof pr?.number === 'number' && Number.isSafeInteger(pr.number) && pr.number > 0 ? pr.number : null
+  const selectedNumber = explicitPullRequestNumber === undefined ? pr?.number : /^\d+$/.test(explicitPullRequestNumber) ? Number(explicitPullRequestNumber) : null
+  const number = typeof selectedNumber === 'number' && Number.isSafeInteger(selectedNumber) && selectedNumber > 0 ? selectedNumber : null
   if (!repository || number === null)
     return err({ _tag: 'Configuration', message: 'The GitHub Actions event does not identify a repository and pull request number.' })
   return ok({ repository, pullRequestNumber: number })
@@ -693,16 +696,30 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     if (projectValues._tag === 'Err')
       return projectValues
 
+    const boundedSnapshot = { ...reviewSnapshot.value, files: [] as ReviewFile[], omittedFiles: reviewSnapshot.value.files.length }
     const payload: ReviewJobRequestPayload = {
       repository: options.repository,
       pullRequestNumber: options.pullRequestNumber,
       headSha: snapshot.value.headSha,
       baseSha: snapshot.value.baseSha,
-      snapshot: reviewSnapshot.value as unknown as JsonValue,
+      snapshot: boundedSnapshot as unknown as JsonValue,
       repoContext: loadedRepo.value as unknown as JsonValue,
       projectValues: projectValues.value as unknown as JsonValue,
       useGate,
       ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+    }
+
+    // Account for JSON escaping, UTF-8, and all context in the relay's request cap.
+    let remainingBytes = MAX_JOB_DISPATCH_BODY_BYTES - Buffer.byteLength(JSON.stringify(payload))
+    if (remainingBytes < 0)
+      return err({ _tag: 'Configuration', message: 'Trusted review context exceeds the relay request size limit.' })
+    for (const file of reviewSnapshot.value.files) {
+      const bytes = Buffer.byteLength(JSON.stringify(file)) + (boundedSnapshot.files.length > 0 ? 1 : 0)
+      if (bytes > remainingBytes)
+        continue
+      boundedSnapshot.files.push(file)
+      boundedSnapshot.omittedFiles--
+      remainingBytes -= bytes
     }
 
     const dispatched = await dispatchReviewJob({
@@ -714,6 +731,15 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     })
     if (dispatched._tag === 'Err')
       return dispatched
+
+    const report: ReviewReport = boundedSnapshot.omittedFiles > 0
+      ? {
+          ...dispatched.value,
+          coverage: 'incomplete',
+          outcome: dispatched.value.outcome === 'clean' ? 'incomplete' : dispatched.value.outcome,
+          omittedFiles: Math.max(dispatched.value.omittedFiles, boundedSnapshot.omittedFiles),
+        }
+      : dispatched.value
 
     if (postToGitHub) {
       const published = await publishVerifiedReport({
@@ -731,7 +757,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
         pullRequestNumber: options.pullRequestNumber,
         headSha: snapshot.value.headSha,
         baseSha: snapshot.value.baseSha,
-        report: dispatched.value,
+        report,
         label: 'Review publication',
       })
       if (published._tag === 'Err')
@@ -744,9 +770,9 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       pullRequestNumber: options.pullRequestNumber,
       headSha: snapshot.value.headSha,
       baseSha: snapshot.value.baseSha,
-      report: dispatched.value,
+      report,
       published: postToGitHub,
-      shouldFail: options.failOnActionable === true && dispatched.value.outcome === 'actionable',
+      shouldFail: options.failOnActionable === true && report.outcome === 'actionable',
       ...(resolvedOutputFile ? { outputFile: resolvedOutputFile } : {}),
     }
     if (resolvedOutputFile) {
@@ -877,14 +903,14 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
     ? normalizeRelayBaseUrl(relayUrl)
     : firstNonEmpty(env.INPUT_BASE_URL, env.OCTORUN_BASE_URL, 'https://api.openai.com/v1')
   const apiKey = relayUrl
-    ? firstNonEmpty(env.OCTORUN_CLIENT_TOKEN, env.INPUT_API_KEY)
+    ? firstNonEmpty(env.OCTORUN_CLIENT_TOKEN)
     : firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_API_KEY, env.OPENAI_API_KEY)
   const effectiveModel = model || (relayUrl ? 'default' : '')
   if (!effectiveModel || !apiKey) {
     return err({
       _tag: 'Configuration',
       message: relayUrl
-        ? 'Octorun relay provider requires a client token (INPUT_API_KEY or OCTORUN_CLIENT_TOKEN).'
+        ? 'Octorun relay provider requires OCTORUN_CLIENT_TOKEN.'
         : 'HTTP provider requires model (INPUT_MODEL) and API key (INPUT_API_KEY or OCTORUN_API_KEY).',
     })
   }
@@ -923,7 +949,7 @@ export async function runActionFromEnv(
   if (!eventPath)
     return err({ _tag: 'Configuration', message: 'octorun action requires GITHUB_TOKEN and GITHUB_EVENT_PATH.' })
 
-  const eventInfo = await readGitHubActionEvent(eventPath, firstNonEmpty(env.GITHUB_REPOSITORY) || undefined)
+  const eventInfo = await readGitHubActionEvent(eventPath, firstNonEmpty(env.GITHUB_REPOSITORY) || undefined, firstNonEmpty(env.INPUT_PULL_REQUEST_NUMBER) || undefined)
   if (eventInfo._tag === 'Err')
     return eventInfo
 
@@ -948,9 +974,9 @@ export async function runActionFromEnv(
   }
 
   if (relayUrl && relayMode === 'job') {
-    const relayToken = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN, env.INPUT_API_KEY)
+    const relayToken = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN)
     if (!relayToken)
-      return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires a client token (OCTORUN_CLIENT_TOKEN or INPUT_API_KEY).' })
+      return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires OCTORUN_CLIENT_TOKEN.' })
     const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
     return runGitHubAction({
       repository: eventInfo.value.repository,

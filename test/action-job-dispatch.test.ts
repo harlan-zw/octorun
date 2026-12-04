@@ -170,6 +170,117 @@ function createCombinedMockFetch(options: {
 }
 
 describe('gitHub Action Job-Dispatch relay mode', () => {
+  it.each(['job', 'chat'])('requires a dedicated credential in %s relay mode before network access', async (mode) => {
+    const dir = await mkdtemp(join(tmpdir(), 'octorun-credential-'))
+    dirs.push(dir)
+    const eventPath = join(dir, 'event.json')
+    await writeFile(eventPath, JSON.stringify({ repository: { full_name: 'acme/repo' }, pull_request: { number: 14 } }))
+    const headSha = 'a'.repeat(40)
+    const baseSha = 'b'.repeat(40)
+    const mock = createCombinedMockFetch({
+      repository: 'acme/repo',
+      pullRequestNumber: 14,
+      headSha,
+      baseSha,
+      onRelayRequest: () => new Response(JSON.stringify(mode === 'job'
+        ? { ok: true, report: buildActionableReport(headSha, baseSha) }
+        : { choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '{"findings":[]}' } }] })),
+    })
+    const result = await runActionFromEnv({
+      GITHUB_TOKEN: 'fixture-github',
+      GITHUB_EVENT_PATH: eventPath,
+      INPUT_RELAY_URL: 'https://relay.example.net',
+      INPUT_RELAY_MODE: mode,
+      INPUT_API_KEY: 'fixture-provider',
+      OCTORUN_API_KEY: 'fixture-provider',
+      INPUT_DRY_RUN: 'true',
+    }, { fetch: mock.fetch })
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+    expect(mock.githubRequests).toEqual([])
+    expect(mock.relayRequests).toEqual([])
+  })
+
+  it.each(['http://relay.example.net', 'http://127.0.0.1.example.net'])('rejects insecure job transport %s before network access', async (relayUrl) => {
+    let requests = 0
+    const result = await runGitHubAction({
+      repository: 'acme/repo',
+      pullRequestNumber: 14,
+      token: 'fixture-github',
+      relayUrl,
+      relayToken: 'fixture-client',
+      relayMode: 'job',
+      fetch: async () => {
+        requests++
+        return new Response('{}', { status: 500 })
+      },
+    })
+    expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+    expect(requests).toBe(0)
+  })
+
+  it('dispatches the explicit matrix PR using the real schedule event', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'octorun-schedule-'))
+    dirs.push(dir)
+    const eventPath = join(dir, 'schedule.json')
+    await writeFile(eventPath, JSON.stringify({ schedule: '0 9 * * 1', repository: { full_name: 'acme/repo' } }))
+    const headSha = 'a'.repeat(40)
+    const baseSha = 'b'.repeat(40)
+    const mock = createCombinedMockFetch({ repository: 'acme/repo', pullRequestNumber: 29, headSha, baseSha, onRelayRequest: () => new Response(JSON.stringify({ ok: true, report: buildActionableReport(headSha, baseSha) })) })
+    const result = await runActionFromEnv({
+      GITHUB_TOKEN: 'fixture-github',
+      GITHUB_EVENT_PATH: eventPath,
+      INPUT_PULL_REQUEST_NUMBER: '29',
+      INPUT_RELAY_URL: 'https://relay.example.net',
+      OCTORUN_CLIENT_TOKEN: 'fixture-client',
+      INPUT_DRY_RUN: 'true',
+    }, { fetch: mock.fetch })
+    expect(result._tag).toBe('Ok')
+    expect(mock.relayRequests[0]?.body?.pullRequestNumber).toBe(29)
+  })
+
+  it('bounds serialized multibyte snapshots and records omitted coverage', async () => {
+    const headSha = 'a'.repeat(40)
+    const baseSha = 'b'.repeat(40)
+    const mock = createCombinedMockFetch({ repository: 'acme/repo', pullRequestNumber: 14, headSha, baseSha, onRelayRequest: () => new Response(JSON.stringify({ ok: true, report: buildActionableReport(headSha, baseSha) })) })
+    let transmittedBytes = 0
+    const files = Array.from({ length: 300 }, (_, i) => ({
+      filename: `src/file${i}.ts`,
+      status: 'modified',
+      additions: 1,
+      deletions: 0,
+      patch: `@@ -0,0 +1 @@\n+${'界\\"'.repeat(2000)}\n`,
+    }))
+    expect(Buffer.byteLength(JSON.stringify(files))).toBeGreaterThan(2 * 1024 * 1024)
+    const result = await runGitHubAction({
+      repository: 'acme/repo',
+      pullRequestNumber: 14,
+      token: 'fixture-github',
+      relayUrl: 'https://relay.example.net',
+      relayToken: 'fixture-client',
+      relayMode: 'job',
+      postToGitHub: false,
+      fetch: async (url, init) => {
+        if (new URL(String(url)).pathname.endsWith('/files')) {
+          const page = Number(new URL(String(url)).searchParams.get('page') ?? 1)
+          return new Response(JSON.stringify(files.slice((page - 1) * 100, page * 100)))
+        }
+        if (new URL(String(url)).hostname === 'relay.example.net') {
+          transmittedBytes = Buffer.byteLength(String(init?.body))
+          if (transmittedBytes > 2 * 1024 * 1024)
+            return new Response('{}', { status: 413 })
+        }
+        return mock.fetch(url, init)
+      },
+    })
+    expect(result._tag).toBe('Ok')
+    expect(transmittedBytes).toBeGreaterThan(0)
+    expect(transmittedBytes).toBeLessThanOrEqual(2 * 1024 * 1024)
+    if (result._tag === 'Ok') {
+      expect(result.value.report.coverage).toBe('incomplete')
+      expect(result.value.report.omittedFiles).toBeGreaterThan(0)
+    }
+  })
+
   it('dispatches one verified POST /v1/jobs/review with trusted context and publishes exact overview and inline comments', async () => {
     const headSha = 'a'.repeat(40)
     const baseSha = 'b'.repeat(40)
