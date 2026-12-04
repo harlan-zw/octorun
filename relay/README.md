@@ -1,6 +1,6 @@
 # Octorun Cloudflare Relay
 
-Deploy a private `/v1/chat/completions` relay on Cloudflare Workers and Durable Objects.
+Deploy a private relay on Cloudflare Workers and Durable Objects for `/v1/jobs/review` and `/v1/chat/completions`.
 The Durable Object hibernates when idle, so idle connections cost zero compute duration.
 
 ## Setup in 5 Steps
@@ -34,12 +34,13 @@ pnpm exec wrangler secret put OCTORUN_CLIENT_TOKEN
 pnpm exec wrangler secret put OCTORUN_BRIDGE_SECRET
 ```
 
-- `OCTORUN_CLIENT_TOKEN`: Bearer token required by `POST /v1/chat/completions`.
+- `OCTORUN_CLIENT_TOKEN`: Bearer token required by `POST /v1/jobs/review` and `POST /v1/chat/completions`.
 - `OCTORUN_BRIDGE_SECRET`: Shared secret required by the `GET /worker/connect` handshake.
 
 ### 4. Configure Optional Fallback Secrets
 
-If you want requests to fall back when no bridge is online, set an OpenAI-compatible upstream.
+If you want `/v1/chat/completions` requests to fall back when no bridge is online, set an OpenAI-compatible upstream.
+Review jobs on `/v1/jobs/review` never use this fallback; they return HTTP `503` with `Retry-After: 30` when no review worker is available.
 
 ```bash
 pnpm exec wrangler secret put FALLBACK_BASE_URL
@@ -62,14 +63,16 @@ Then check the health endpoint.
 curl https://octorun-relay.<your-subdomain>.workers.dev/health
 ```
 
-A connected bridge returns `{ "ok": true, "connectedWorkers": 1, "activeJobs": 0 }`.
+A connected bridge returns `{ "ok": true, "connectedWorkers": 1, "activeJobs": 0, "providers": [...] }`.
+The `providers` list aggregates provider readiness across connected bridges, deduplicated by `kind:id` with ready entries preferred.
 
 ## Endpoints
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/health` | Returns connected bridge count and active job count. |
+| `GET` | `/health` | Returns connected bridge count, active job count, and aggregated `providers` status. |
 | `GET` | `/worker/connect` | Accepts hibernatable WebSocket connections from `octorun bridge`. |
+| `POST` | `/v1/jobs/review` | Dispatches a structured pull request review job to a `review-job` capable bridge and returns the verified report. |
 | `POST` | `/v1/chat/completions` | Forwards OpenAI-compatible chat requests to an available bridge. |
 
 ## Optional Pool Routing
