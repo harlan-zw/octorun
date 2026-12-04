@@ -522,6 +522,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       GITHUB_EVENT_PATH: eventPath,
       INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
       INPUT_RELAY_MODE: 'chat',
+      INPUT_API_KEY: 'sk-provider-secret-must-not-leak',
       OCTORUN_CLIENT_TOKEN: 'oct_chat_token',
       INPUT_DRY_RUN: 'true',
     }, { fetch: chatMock.fetch })
@@ -529,6 +530,31 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     expect(chatRun._tag).toBe('Ok')
     expect(chatMock.relayRequests.length).toBeGreaterThanOrEqual(1)
     expect(chatMock.relayRequests.every(req => req.url === 'https://octorun-relay.example.workers.dev/v1/chat/completions')).toBe(true)
+    expect(chatMock.relayRequests.every(req => req.auth === 'Bearer oct_chat_token')).toBe(true)
+
+    const jobTokenMock = createCombinedMockFetch({
+      repository: 'acme/public-repo',
+      pullRequestNumber: 14,
+      headSha,
+      baseSha,
+      onRelayRequest() {
+        return new Response(JSON.stringify({ ok: true, report: buildActionableReport(headSha, baseSha) }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+    const jobRun = await runActionFromEnv({
+      GITHUB_TOKEN: 'ghs_readonly',
+      GITHUB_EVENT_PATH: eventPath,
+      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_API_KEY: 'sk-provider-secret-must-not-leak',
+      OCTORUN_CLIENT_TOKEN: 'oct_job_token',
+      INPUT_DRY_RUN: 'true',
+    }, { fetch: jobTokenMock.fetch })
+    expect(jobRun._tag).toBe('Ok')
+    expect(jobTokenMock.relayRequests).toHaveLength(1)
+    expect(jobTokenMock.relayRequests[0]?.auth).toBe('Bearer oct_job_token')
 
     // Missing token in job mode and invalid relay mode fail at boundary with Configuration error.
     const missingToken = await runActionFromEnv({

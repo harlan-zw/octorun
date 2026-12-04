@@ -876,7 +876,9 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
   const baseUrl = relayUrl
     ? normalizeRelayBaseUrl(relayUrl)
     : firstNonEmpty(env.INPUT_BASE_URL, env.OCTORUN_BASE_URL, 'https://api.openai.com/v1')
-  const apiKey = firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_CLIENT_TOKEN, env.OCTORUN_API_KEY, env.OPENAI_API_KEY)
+  const apiKey = relayUrl
+    ? firstNonEmpty(env.OCTORUN_CLIENT_TOKEN, env.INPUT_API_KEY)
+    : firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_API_KEY, env.OPENAI_API_KEY)
   const effectiveModel = model || (relayUrl ? 'default' : '')
   if (!effectiveModel || !apiKey) {
     return err({
@@ -946,9 +948,9 @@ export async function runActionFromEnv(
   }
 
   if (relayUrl && relayMode === 'job') {
-    const relayToken = firstNonEmpty(overrides.relayToken, env.INPUT_API_KEY, env.OCTORUN_CLIENT_TOKEN)
+    const relayToken = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN, env.INPUT_API_KEY)
     if (!relayToken)
-      return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires a client token (INPUT_API_KEY or OCTORUN_CLIENT_TOKEN).' })
+      return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires a client token (OCTORUN_CLIENT_TOKEN or INPUT_API_KEY).' })
     const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
     return runGitHubAction({
       repository: eventInfo.value.repository,

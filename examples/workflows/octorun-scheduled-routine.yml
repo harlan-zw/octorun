@@ -27,12 +27,11 @@ permissions:
   issues: write
 
 jobs:
-  weekly-review:
+  select:
     runs-on: ubuntu-latest
+    outputs:
+      prs: ${{ steps.select.outputs.prs }}
     steps:
-      - name: Checkout default branch
-        uses: actions/checkout@v4
-
       - name: Select open pull requests
         id: select
         env:
@@ -41,32 +40,36 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$INPUT_PR_NUMBER" ]; then
-            echo "prs=$INPUT_PR_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "prs=[$INPUT_PR_NUMBER]" >> "$GITHUB_OUTPUT"
           else
-            PRS=$(gh pr list --state open --search 'draft:false' --limit 5 --json number --jq '.[].number' | tr '\n' ' ' | xargs)
+            PRS=$(gh pr list --repo "${{ github.repository }}" --state open --search 'draft:false' --limit 5 --json number --jq '[.[].number]')
             echo "prs=$PRS" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Review selected pull requests
-        if: steps.select.outputs.prs != ''
-        uses: actions/github-script@v7
-        id: write-events
-        with:
-          script: |
-            const fs = require('node:fs')
-            const numbers = '${{ steps.select.outputs.prs }}'.trim().split(/\s+/).filter(Boolean).map(Number)
-            fs.mkdirSync('.octorun-events', { recursive: true })
-            for (const number of numbers) {
-              const payload = {
-                repository: { full_name: context.repo.owner + '/' + context.repo.repo },
-                pull_request: { number },
-              }
-              fs.writeFileSync(`.octorun-events/pr-${number}.json`, JSON.stringify(payload))
-            }
-            core.setOutput('first_event', numbers.length > 0 ? `.octorun-events/pr-${numbers[0]}.json` : '')
+  weekly-review:
+    needs: select
+    if: needs.select.outputs.prs != '[]' && needs.select.outputs.prs != ''
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        pr_number: ${{ fromJson(needs.select.outputs.prs) }}
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+
+      - name: Write pull request event payload
+        id: write-event
+        env:
+          PR_NUMBER: ${{ matrix.pr_number }}
+        run: |
+          set -euo pipefail
+          mkdir -p .octorun-events
+          printf '{"repository":{"full_name":"%s"},"pull_request":{"number":%s}}\n' "${{ github.repository }}" "$PR_NUMBER" > ".octorun-events/pr-${PR_NUMBER}.json"
+          echo "event_path=.octorun-events/pr-${PR_NUMBER}.json" >> "$GITHUB_OUTPUT"
 
       - name: Run Octorun review via Job-Dispatch relay
-        if: steps.write-events.outputs.first_event != ''
         uses: harlan-zw/octorun@v0.2.0
         with:
           relay-url: ${{ vars.OCTORUN_RELAY_URL }}
@@ -75,5 +78,5 @@ jobs:
           proof-mode: off
           github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
-          GITHUB_EVENT_PATH: ${{ steps.write-events.outputs.first_event }}
+          GITHUB_EVENT_PATH: ${{ steps.write-event.outputs.event_path }}
           OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}
