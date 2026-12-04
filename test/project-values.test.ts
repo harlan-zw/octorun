@@ -47,11 +47,18 @@ describe('trusted project values loader', () => {
     expect(prompt).toContain('Do not say helper manager.')
   })
 
-  it('falls back to agents_only and none when VISION.md is absent', async () => {
+  it('falls back to CLAUDE.md when AGENTS.md is absent, and none when all are absent', async () => {
     const agentsOnly = await loadTrustedProjectValues(async path => path === 'AGENTS.md' ? ok('Rules only') : ok(null))
     expect(agentsOnly._tag).toBe('Ok')
     if (agentsOnly._tag === 'Ok')
       expect(agentsOnly.value.valuesSource).toBe('agents_only')
+
+    const claudeFallback = await loadTrustedProjectValues(async path => path === 'CLAUDE.md' ? ok('# Claude rules\nKeep bundle tiny.') : ok(null))
+    expect(claudeFallback._tag).toBe('Ok')
+    if (claudeFallback._tag === 'Ok') {
+      expect(claudeFallback.value.valuesSource).toBe('agents_only')
+      expect(claudeFallback.value.agents).toContain('Keep bundle tiny.')
+    }
 
     const none = await loadTrustedProjectValues(async () => ok(null))
     expect(none._tag).toBe('Ok')

@@ -41,8 +41,9 @@ export function extractGlossaryBannedSection(glossary: string): string | null {
 }
 
 /**
- * Loads `VISION.md`, `AGENTS.md`, `GLOSSARY.md` banned terms, and optional `docs/adr/` names
- * through a trusted default-branch reader.
+ * Loads `VISION.md`, `AGENTS.md` (falling back to `CLAUDE.md` when absent),
+ * `GLOSSARY.md` banned terms, and optional `docs/adr/` names through a trusted
+ * default-branch reader.
  */
 export async function loadTrustedProjectValues(
   readTrustedFile: (path: string) => Promise<Result<string | null>>,
@@ -63,11 +64,20 @@ export async function loadTrustedProjectValues(
   if (adrRaw._tag === 'Err')
     return adrRaw
 
+  let agentsContent = agentsRaw.value && agentsRaw.value.trim().length > 0 ? agentsRaw.value : null
+  if (agentsContent === null) {
+    const claudeRaw = await readTrustedFile('CLAUDE.md')
+    if (claudeRaw._tag === 'Err')
+      return claudeRaw
+    if (claudeRaw.value && claudeRaw.value.trim().length > 0)
+      agentsContent = claudeRaw.value
+  }
+
   const vision = visionRaw.value && visionRaw.value.trim().length > 0
     ? boundedSection(visionRaw.value, VISION_CHARACTER_BUDGET)
     : null
-  const agents = agentsRaw.value && agentsRaw.value.trim().length > 0
-    ? boundedSection(agentsRaw.value, AGENTS_CHARACTER_BUDGET)
+  const agents = agentsContent !== null
+    ? boundedSection(agentsContent, AGENTS_CHARACTER_BUDGET)
     : null
   const glossaryBanned = glossaryRaw.value ? extractGlossaryBannedSection(glossaryRaw.value) : null
   const adrTitles = adrRaw.value
