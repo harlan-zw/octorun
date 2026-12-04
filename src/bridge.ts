@@ -1,12 +1,12 @@
-import type { BridgeCapability, BridgeProviderStatus, OpenAIChatMessage, OpenAIChatRequest, ReviewJobRequestPayload, WorkerFrame } from './bridge-protocol.ts'
+import type { BridgeCapability, BridgeProviderStatus, ConversationJobRequestPayload, OpenAIChatMessage, OpenAIChatRequest, ReviewJobRequestPayload, WorkerFrame } from './bridge-protocol.ts'
 import type { ValuesSource } from './direction.ts'
 import type { ProjectValuesContext } from './project-values.ts'
 import type { LoadedRepoContext } from './repo-config.ts'
-import type { AgentMessage, AgentProvider, AgentRequest, JsonValue, PublicationPublisher, Result, TaskFailure } from './types.ts'
+import type { AgentMessage, AgentProvider, AgentRequest, JsonValue, PublicationPublisher, Result, TaskFailure, Usage } from './types.ts'
 import { randomUUID } from 'node:crypto'
 import { formatOpenAIChatResponse, formatOpenAIError, parseRelayFrame } from './bridge-protocol.ts'
 import { DEFAULT_REPO_CONFIG, parseRepoConfig } from './repo-config.ts'
-import { adversarialReviewPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport, parseReviewSnapshot } from './review.ts'
+import { adversarialReviewPreset, conversationPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport, parseReviewSnapshot } from './review.ts'
 import { createRunner } from './runner.ts'
 import { openStore } from './store.ts'
 import { err, ok } from './types.ts'
@@ -350,7 +350,7 @@ async function executeReviewJob(
         occurredAt: startedAt,
         receivedAt: startedAt,
         semanticKey: `bridge-review:${jobId}:${payload.repository}:${payload.pullRequestNumber}:${payload.headSha}`,
-        data: {},
+        data: { full: payload.full === true },
       },
       workflow,
       policy: {
@@ -401,6 +401,150 @@ async function executeReviewJob(
       })
     }
     return ok(verifyOutput)
+  }
+  finally {
+    if (onAbort)
+      signal.removeEventListener('abort', onAbort)
+    store.close()
+  }
+}
+
+async function executeConversationJob(
+  payload: ConversationJobRequestPayload,
+  provider: AgentProvider,
+  jobId: string,
+  signal: AbortSignal,
+): Promise<Result<{ reply: string, usage: Usage }>> {
+  if (signal.aborted)
+    return err({ _tag: 'Permanent', message: 'Conversation job was cancelled.' })
+
+  const parsedSnapshot = parseReviewSnapshot(payload.snapshot)
+  if (parsedSnapshot._tag === 'Err')
+    return parsedSnapshot
+  if (parsedSnapshot.value.headSha !== payload.headSha || parsedSnapshot.value.baseSha !== payload.baseSha)
+    return err({ _tag: 'Configuration', message: 'Conversation snapshot commits do not match headSha and baseSha.' })
+
+  const parsedRepoContext = parseRepoContextPayload(payload.repoContext)
+  if (parsedRepoContext._tag === 'Err')
+    return parsedRepoContext
+
+  const repoContext = parsedRepoContext.value
+  const now = () => new Date()
+  const store = openStore({ path: ':memory:', now })
+  let onAbort: (() => void) | null = null
+
+  try {
+    const cancellableProvider: AgentProvider = {
+      id: provider.id,
+      ...(provider.inputTokenOverhead !== undefined ? { inputTokenOverhead: provider.inputTokenOverhead } : {}),
+      generate(request) {
+        return provider.generate({
+          ...request,
+          signal: AbortSignal.any([request.signal, signal]),
+        })
+      },
+    }
+
+    const taskTypes = createReviewTaskTypes({
+      provider: cancellableProvider,
+      snapshots: {
+        read: async () => ok(parsedSnapshot.value),
+      },
+      loadRepoContext: async () => ok(repoContext),
+    })
+
+    const captured: { reply: string | null } = { reply: null }
+    const noopPublisher: PublicationPublisher = {
+      authorize: async () => ok(undefined),
+      reconcile: async () => ok(null),
+      publish: async (context) => {
+        if (context.publication.effect._tag === 'Reply')
+          captured.reply = context.publication.effect.body
+        return ok({ id: 'bridge-conversation-job', url: null, data: {} })
+      },
+    }
+
+    const runner = createRunner({
+      store,
+      taskTypes,
+      publisher: noopPublisher,
+      now,
+      concurrency: 1,
+    })
+
+    const baseWorkflow = conversationPreset()
+    const workflow = {
+      ...baseWorkflow,
+      limits: {
+        ...baseWorkflow.limits,
+        maxAttempts: 1,
+      },
+    }
+
+    const startedAt = now().toISOString()
+    const started = runner.start({
+      event: {
+        id: `bridge-conversation:${jobId}`,
+        source: 'manual',
+        name: 'octorun.conversation',
+        action: 'created',
+        repository: { id: 1, fullName: payload.repository, installationId: 1 },
+        actor: null,
+        target: {
+          _tag: 'PullRequest',
+          number: payload.pullRequestNumber,
+          headSha: payload.headSha,
+          baseSha: payload.baseSha,
+        },
+        occurredAt: startedAt,
+        receivedAt: startedAt,
+        semanticKey: `bridge-conversation:${jobId}:${payload.repository}:${payload.pullRequestNumber}:${payload.headSha}`,
+        data: payload.conversation,
+      },
+      workflow,
+      policy: {
+        enabled: true,
+        capabilities: ['repository:read', 'agent:invoke', 'github:comment', 'github:review'],
+        maxConcurrency: 1,
+      },
+      configuration: {
+        source: 'bridge-conversation-job',
+        sha: payload.baseSha,
+        digest: 'bridge-conversation-job-v1',
+      },
+      requestId: `bridge-conversation-${jobId}`,
+    })
+    if (started._tag === 'Err')
+      return started
+
+    const runId = started.value.id
+    onAbort = () => {
+      runner.cancel(runId, 'Conversation job cancelled by relay.')
+    }
+    if (signal.aborted) {
+      onAbort()
+      return err({ _tag: 'Permanent', message: 'Conversation job was cancelled.' })
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    await runner.drain()
+    if (signal.aborted)
+      return err({ _tag: 'Permanent', message: 'Conversation job was cancelled.' })
+
+    const finished = runner.inspect(runId)
+    if (!finished)
+      return err({ _tag: 'Permanent', message: 'Conversation workflow did not record a run result.' })
+    if (finished.state._tag === 'Failed')
+      return err(finished.state.error)
+    if (finished.state._tag === 'Waiting')
+      return err({ _tag: 'Capacity', message: finished.state.reason })
+    if (finished.state._tag !== 'Succeeded')
+      return err({ _tag: 'Permanent', message: `Conversation workflow ended in state ${finished.state._tag}.` })
+
+    if (captured.reply === null || !captured.reply.trim() || captured.reply.length > 12_000)
+      return err({ _tag: 'Permanent', message: 'Conversation workflow returned an empty or excessive thread reply.' })
+
+    return ok({ reply: captured.reply, usage: finished.usage })
   }
   finally {
     if (onAbort)
@@ -589,6 +733,72 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
     inFlight.set(jobId, task)
   }
 
+  const runConversationJob = (socket: WebSocket, jobId: string, payload: ConversationJobRequestPayload) => {
+    const controller = new AbortController()
+    const task: InFlightTask = {
+      controller,
+      cancelledByRelay: false,
+      promise: Promise.resolve(),
+    }
+
+    emit({ _tag: 'JobStarted', jobId, model: payload.model ?? options.provider.id })
+
+    task.promise = executeConversationJob(payload, options.provider, jobId, controller.signal)
+      .then((result) => {
+        if (task.cancelledByRelay || controller.signal.aborted)
+          return
+        if (result._tag === 'Ok') {
+          sendFrame(socket, {
+            _tag: 'ConversationJobResponse',
+            jobId,
+            status: 200,
+            body: {
+              ok: true,
+              repository: payload.repository,
+              pullRequestNumber: payload.pullRequestNumber,
+              headSha: payload.headSha,
+              baseSha: payload.baseSha,
+              reply: result.value.reply,
+              providerId: options.provider.id,
+              usage: {
+                inputTokens: result.value.usage.inputTokens,
+                outputTokens: result.value.usage.outputTokens,
+                costUsd: result.value.usage.costUsd,
+              },
+            },
+          })
+          emit({ _tag: 'JobFinished', jobId, status: 200 })
+          return
+        }
+        const status = failureStatus(result.error)
+        sendFrame(socket, {
+          _tag: 'ConversationJobResponse',
+          jobId,
+          status,
+          body: formatOpenAIError(result.error.message, result.error._tag.toLowerCase()),
+        })
+        emit({ _tag: 'JobFinished', jobId, status, error: result.error.message })
+      })
+      .catch((error: unknown) => {
+        if (task.cancelledByRelay || controller.signal.aborted)
+          return
+        const message = error instanceof Error ? error.message : 'Local conversation workflow failed unexpectedly.'
+        sendFrame(socket, {
+          _tag: 'ConversationJobResponse',
+          jobId,
+          status: 500,
+          body: formatOpenAIError(message, 'provider_error'),
+        })
+        emit({ _tag: 'JobFinished', jobId, status: 500, error: message })
+      })
+      .finally(() => {
+        if (inFlight.get(jobId) === task)
+          inFlight.delete(jobId)
+      })
+
+    inFlight.set(jobId, task)
+  }
+
   const scheduleReconnect = () => {
     if (closing || state._tag === 'AuthRejected' || state._tag === 'Closed')
       return
@@ -688,6 +898,19 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
             return
           }
           runReviewJob(socket, frame.jobId, frame.payload)
+          return
+        }
+        if (frame._tag === 'ConversationJobRequest') {
+          if (closing) {
+            sendFrame(socket, {
+              _tag: 'ConversationJobResponse',
+              jobId: frame.jobId,
+              status: 503,
+              body: formatOpenAIError('Local bridge worker is shutting down.', 'worker_unavailable'),
+            })
+            return
+          }
+          runConversationJob(socket, frame.jobId, frame.payload)
           return
         }
         if (frame._tag === 'ChatCancel' || frame._tag === 'JobCancel') {

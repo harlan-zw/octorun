@@ -41,6 +41,18 @@ export interface ReviewJobRequestPayload {
   repoContext?: JsonValue
   projectValues?: JsonValue
   useGate?: boolean
+  full?: boolean
+  model?: string
+}
+
+export interface ConversationJobRequestPayload {
+  repository: string
+  pullRequestNumber: number
+  headSha: string
+  baseSha: string
+  snapshot: JsonValue
+  conversation: JsonObject
+  repoContext?: JsonValue
   model?: string
 }
 
@@ -71,6 +83,7 @@ type WorkerToRelayMessage
   | { _tag: 'Pong' }
   | { _tag: 'ChatResponse', jobId: string, status: number, body: JsonValue }
   | { _tag: 'ReviewJobResponse', jobId: string, status: number, body: JsonValue }
+  | { _tag: 'ConversationJobResponse', jobId: string, status: number, body: JsonValue }
 
 type RelayToWorkerMessage
   = | { _tag: 'Welcome', workerId: string }
@@ -78,12 +91,14 @@ type RelayToWorkerMessage
     | { _tag: 'ChatRequest', jobId: string, body: JsonObject }
     | { _tag: 'ChatCancel', jobId: string }
     | { _tag: 'ReviewJobRequest', jobId: string, payload: ReviewJobRequestPayload }
+    | { _tag: 'ConversationJobRequest', jobId: string, payload: ConversationJobRequestPayload }
     | { _tag: 'JobCancel', jobId: string }
     | { _tag: 'Error', message: string }
 
 type DispatchRequest
   = | { _tag: 'Chat', body: JsonObject }
     | { _tag: 'ReviewJob', payload: ReviewJobRequestPayload }
+    | { _tag: 'ConversationJob', payload: ConversationJobRequestPayload }
 
 type JobOutcome
   = | { _tag: 'Completed', status: number, body: JsonValue }
@@ -215,6 +230,8 @@ function parseReviewJobRequestPayload(raw: JsonObject): Result<ReviewJobRequestP
     return err('Review job requires a JSON snapshot.')
   if (raw.useGate !== undefined && typeof raw.useGate !== 'boolean')
     return err('Review job useGate must be a boolean.')
+  if (raw.full !== undefined && typeof raw.full !== 'boolean')
+    return err('Review job full must be a boolean.')
   if (raw.model !== undefined && (!isNonEmptyString(raw.model) || raw.model.length > 200))
     return err('Review job model must be a non-empty string.')
   return ok({
@@ -226,6 +243,38 @@ function parseReviewJobRequestPayload(raw: JsonObject): Result<ReviewJobRequestP
     ...(raw.repoContext !== undefined ? { repoContext: raw.repoContext } : {}),
     ...(raw.projectValues !== undefined ? { projectValues: raw.projectValues } : {}),
     ...(raw.useGate !== undefined ? { useGate: raw.useGate } : {}),
+    ...(raw.full !== undefined ? { full: raw.full } : {}),
+    ...(raw.model !== undefined ? { model: raw.model } : {}),
+  })
+}
+
+function parseConversationJobRequestPayload(raw: JsonObject): Result<ConversationJobRequestPayload, string> {
+  if (!isNonEmptyString(raw.repository) || raw.repository.length > 200 || !/^[^/\s]+\/[^/\s]+$/.test(raw.repository))
+    return err('Conversation job requires a valid owner/repository.')
+  if (typeof raw.pullRequestNumber !== 'number' || !Number.isSafeInteger(raw.pullRequestNumber) || raw.pullRequestNumber < 1 || raw.pullRequestNumber > 10_000_000)
+    return err('Conversation job requires a positive pullRequestNumber.')
+  if (typeof raw.headSha !== 'string' || !COMMIT_SHA_PATTERN.test(raw.headSha) || typeof raw.baseSha !== 'string' || !COMMIT_SHA_PATTERN.test(raw.baseSha))
+    return err('Conversation job requires valid headSha and baseSha commit digests.')
+  if (raw.snapshot === undefined)
+    return err('Conversation job requires a JSON snapshot.')
+  if (!isPlainObject(raw.conversation)
+    || typeof raw.conversation.commentId !== 'number'
+    || !Number.isSafeInteger(raw.conversation.commentId)
+    || raw.conversation.commentId < 1
+    || !isNonEmptyString(raw.conversation.question)
+    || raw.conversation.question.length > 8000) {
+    return err('Conversation job requires a conversation object with commentId and question.')
+  }
+  if (raw.model !== undefined && (!isNonEmptyString(raw.model) || raw.model.length > 200))
+    return err('Conversation job model must be a non-empty string.')
+  return ok({
+    repository: raw.repository,
+    pullRequestNumber: raw.pullRequestNumber,
+    headSha: raw.headSha,
+    baseSha: raw.baseSha,
+    snapshot: raw.snapshot,
+    conversation: raw.conversation as JsonObject,
+    ...(raw.repoContext !== undefined ? { repoContext: raw.repoContext } : {}),
     ...(raw.model !== undefined ? { model: raw.model } : {}),
   })
 }
@@ -322,7 +371,8 @@ function parseWorkerMessage(raw: string): Result<WorkerToRelayMessage, string> {
     case 'Pong':
       return ok({ _tag: 'Pong' })
     case 'ChatResponse':
-    case 'ReviewJobResponse': {
+    case 'ReviewJobResponse':
+    case 'ConversationJobResponse': {
       if (!isNonEmptyString(parsed.jobId))
         return err(`${parsed._tag} requires a non-empty jobId.`)
       if (typeof parsed.status !== 'number' || !Number.isInteger(parsed.status) || parsed.status < 100 || parsed.status > 599)
@@ -536,6 +586,12 @@ export class BridgeRelay extends DurableObject<Env> {
       return this.handleReviewJob(request)
     }
 
+    if (url.pathname === '/v1/jobs/conversation') {
+      if (request.method !== 'POST')
+        return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'POST' })
+      return this.handleConversationJob(request)
+    }
+
     return errorResponse(404, 'not_found', 'Not found.')
   }
 
@@ -590,9 +646,14 @@ export class BridgeRelay extends DurableObject<Env> {
       case 'Hello':
         return
       case 'ChatResponse':
-      case 'ReviewJobResponse': {
+      case 'ReviewJobResponse':
+      case 'ConversationJobResponse': {
         const pending = this.pendingJobs.get(parsed.value.jobId)
-        const expectedKind: DispatchRequest['_tag'] = parsed.value._tag === 'ChatResponse' ? 'Chat' : 'ReviewJob'
+        const expectedKind: DispatchRequest['_tag'] = parsed.value._tag === 'ChatResponse'
+          ? 'Chat'
+          : parsed.value._tag === 'ReviewJobResponse'
+            ? 'ReviewJob'
+            : 'ConversationJob'
         if (!pending || pending.kind !== expectedKind || pending.worker !== ws)
           return
         this.unregisterJob(pending.jobId, ws)
@@ -731,6 +792,58 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
+  private async handleConversationJob(request: Request): Promise<Response> {
+    const bearer = parseBearerToken(request.headers.get('authorization'))
+    const expectedToken = this.env.OCTORUN_CLIENT_TOKEN ?? ''
+    if (!bearer || !(await timingSafeTokenEqual(bearer, expectedToken)))
+      return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
+
+    const bodyResult = await readBoundedJsonObject(request, MAX_BODY_BYTES)
+    if (bodyResult._tag === 'Err') {
+      switch (bodyResult.error._tag) {
+        case 'PayloadTooLarge':
+          return errorResponse(413, 'invalid_request_error', 'Request body exceeds 2 MiB limit.')
+        case 'InvalidJson':
+          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+        case 'ReadFailed':
+          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+      }
+    }
+
+    const validatedPayload = parseConversationJobRequestPayload(bodyResult.value)
+    if (validatedPayload._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', validatedPayload.error)
+
+    const waitMs = parsePositiveInt(this.env.WAIT_FOR_WORKER_MS, DEFAULT_WAIT_FOR_WORKER_MS)
+    const jobTimeoutMs = parsePositiveInt(this.env.JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
+    const waitDeadline = Date.now() + waitMs
+
+    const dispatched = await this.acquireAndDispatch({ _tag: 'ConversationJob', payload: validatedPayload.value }, 'review-job', waitDeadline, jobTimeoutMs, request.signal)
+
+    if (dispatched === null) {
+      if (request.signal.aborted)
+        return errorResponse(499, 'client_closed_request', 'Client closed the request before dispatch.')
+      return errorResponse(
+        503,
+        'worker_unavailable',
+        'No local Octorun review worker is online.',
+        { 'retry-after': RETRY_AFTER_SECONDS },
+      )
+    }
+
+    const outcome = await dispatched
+    switch (outcome._tag) {
+      case 'Completed':
+        return chatResultToResponse(outcome.status, outcome.body)
+      case 'TimedOut':
+        return errorResponse(504, 'timeout_error', 'Bridge worker timed out before responding.')
+      case 'ClientAborted':
+        return errorResponse(499, 'client_closed_request', 'Client closed the request.')
+      case 'WorkerDisconnected':
+        return errorResponse(502, 'bad_gateway', `Bridge worker disconnected: ${outcome.reason}`)
+    }
+  }
+
   private async acquireAndDispatch(
     dispatchRequest: DispatchRequest,
     capability: BridgeCapability,
@@ -746,7 +859,12 @@ export class BridgeRelay extends DurableObject<Env> {
         if (dispatched !== null)
           return dispatched
         // Socket failed synchronously on send; close it and try another worker immediately.
-        safeClose(candidate.socket, 1011, `Failed to send ${dispatchRequest._tag === 'Chat' ? 'ChatRequest' : 'ReviewJobRequest'}.`)
+        const frameName = dispatchRequest._tag === 'Chat'
+          ? 'ChatRequest'
+          : dispatchRequest._tag === 'ReviewJob'
+            ? 'ReviewJobRequest'
+            : 'ConversationJobRequest'
+        safeClose(candidate.socket, 1011, `Failed to send ${frameName}.`)
         continue
       }
 
@@ -772,7 +890,9 @@ export class BridgeRelay extends DurableObject<Env> {
       : { _tag: 'JobCancel', jobId }
     const requestMessage: RelayToWorkerMessage = dispatchRequest._tag === 'Chat'
       ? { _tag: 'ChatRequest', jobId, body: dispatchRequest.body }
-      : { _tag: 'ReviewJobRequest', jobId, payload: dispatchRequest.payload }
+      : dispatchRequest._tag === 'ReviewJob'
+        ? { _tag: 'ReviewJobRequest', jobId, payload: dispatchRequest.payload }
+        : { _tag: 'ConversationJobRequest', jobId, payload: dispatchRequest.payload }
     let settled = false
     let resolveOutcome!: (outcome: JobOutcome) => void
 
@@ -976,7 +1096,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
 
-    if (url.pathname !== '/health' && url.pathname !== '/worker/connect' && url.pathname !== '/v1/chat/completions' && url.pathname !== '/v1/jobs/review')
+    if (url.pathname !== '/health' && url.pathname !== '/worker/connect' && url.pathname !== '/v1/chat/completions' && url.pathname !== '/v1/jobs/review' && url.pathname !== '/v1/jobs/conversation')
       return errorResponse(404, 'not_found', 'Not found.')
 
     const pool = parsePoolName(request.headers.get('x-octorun-pool'))

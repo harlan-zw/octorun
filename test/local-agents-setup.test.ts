@@ -445,6 +445,7 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     const bridgeParsed = parseYaml(bridgeYaml) as { jobs: { review: { if: string, steps: Array<{ uses: string, with?: Record<string, string>, env?: Record<string, string> }> } } }
     expect(bridgeParsed.jobs.review.if).toBe('github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft')
     expect(bridgeParsed.jobs.review.steps[0]!.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/)
+    expect(bridgeParsed.jobs.review.steps[0]!.with?.ref).toBe(gh('github.event.pull_request.head.sha'))
     expect(bridgeParsed.jobs.review.steps[1]!.with).toMatchObject({
       'relay-url': gh('vars.OCTORUN_RELAY_URL'),
       'relay-mode': 'job',

@@ -704,4 +704,162 @@ describe('bridge structured review job dispatch', () => {
     expect(body.ok).toBe(true)
     expect(parseReviewReport(body.report)._tag).toBe('Ok')
   })
+
+  it('routes POST /v1/jobs/conversation to review-job workers even when allowChatProxy is false and supports JobCancel', async () => {
+    const relay = await startBridgeRelay({
+      port: 0,
+      workerToken: WORKER_TOKEN,
+      clientToken: CLIENT_TOKEN,
+      waitForWorkerMs: 1000,
+    })
+    relays.push(relay)
+
+    const conversationProvider: AgentProvider = {
+      id: 'local-convo-claude',
+      async generate(request) {
+        const user = request.messages[1]?.content ?? ''
+        expect(user).toContain('Why is this a bypass?')
+        return ok({
+          text: 'Returning true when token is empty lets unauthenticated requests pass.',
+          usage: { inputTokens: 45, outputTokens: 15, costUsd: null },
+        })
+      },
+    }
+
+    const bridge = startLocalBridge({
+      relayUrl: relay.url,
+      token: WORKER_TOKEN,
+      provider: conversationProvider,
+      capabilities: ['review-job'],
+      allowChatProxy: false,
+    })
+    bridges.push(bridge)
+    await bridge.waitUntilConnected(3000)
+
+    const res = await fetch(`${relay.url}/v1/jobs/conversation`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'authorization': `Bearer ${CLIENT_TOKEN}`,
+      },
+      body: JSON.stringify({
+        repository: 'harlan-zw/octorun',
+        pullRequestNumber: 22,
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+        snapshot: makeSnapshot(),
+        conversation: {
+          commentId: 700,
+          question: 'Why is this a bypass?',
+          reviewedHeadSha: HEAD_SHA,
+          finding: { body: 'Empty token bypass', path: 'src/auth.ts', line: 2 },
+          history: [],
+        },
+      }),
+    })
+
+    expect(res.status).toBe(200)
+    const body = await res.json() as {
+      ok: boolean
+      reply: string
+      providerId: string
+      headSha: string
+      baseSha: string
+      usage: { inputTokens: number, outputTokens: number, costUsd: number | null }
+    }
+    expect(body).toMatchObject({
+      ok: true,
+      reply: 'Returning true when token is empty lets unauthenticated requests pass.',
+      providerId: 'local-convo-claude',
+      headSha: HEAD_SHA,
+      baseSha: BASE_SHA,
+      usage: { inputTokens: 45, outputTokens: 15, costUsd: null },
+    })
+
+    // Mismatched snapshot commits fail with HTTP 400
+    const mismatchRes = await fetch(`${relay.url}/v1/jobs/conversation`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'authorization': `Bearer ${CLIENT_TOKEN}`,
+      },
+      body: JSON.stringify({
+        repository: 'harlan-zw/octorun',
+        pullRequestNumber: 22,
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+        snapshot: makeSnapshot({ headSha: 'c'.repeat(40) }),
+        conversation: {
+          commentId: 700,
+          question: 'Why is this a bypass?',
+          reviewedHeadSha: HEAD_SHA,
+          finding: null,
+          history: [],
+        },
+      }),
+    })
+    expect(mismatchRes.status).toBe(400)
+
+    // Client abort propagates JobCancel to the conversation pipeline
+    const started = createDeferred<void>()
+    const aborted = createDeferred<void>()
+    const slowRelay = await startBridgeRelay({
+      port: 0,
+      workerToken: WORKER_TOKEN,
+      clientToken: CLIENT_TOKEN,
+      waitForWorkerMs: 1000,
+    })
+    relays.push(slowRelay)
+    const slowBridge = startLocalBridge({
+      relayUrl: slowRelay.url,
+      token: WORKER_TOKEN,
+      capabilities: ['review-job'],
+      allowChatProxy: false,
+      provider: {
+        id: 'slow-convo',
+        generate: request => new Promise((resolve) => {
+          started.resolve()
+          request.signal.addEventListener('abort', () => {
+            aborted.resolve()
+            resolve(err({ _tag: 'Permanent', message: 'cancelled' }))
+          }, { once: true })
+        }),
+      },
+    })
+    bridges.push(slowBridge)
+    await slowBridge.waitUntilConnected(3000)
+
+    const controller = new AbortController()
+    const pendingFetch = fetch(`${slowRelay.url}/v1/jobs/conversation`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'authorization': `Bearer ${CLIENT_TOKEN}`,
+      },
+      body: JSON.stringify({
+        repository: 'harlan-zw/octorun',
+        pullRequestNumber: 23,
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+        snapshot: makeSnapshot(),
+        conversation: {
+          commentId: 701,
+          question: 'Hold on?',
+          reviewedHeadSha: HEAD_SHA,
+          finding: null,
+          history: [],
+        },
+      }),
+      signal: controller.signal,
+    }).catch((error: unknown) => error)
+
+    await started.promise
+    controller.abort(new Error('Aborted conversation'))
+    await Promise.race([
+      aborted.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for conversation JobCancel')), 3000)),
+    ])
+    await pendingFetch
+    expect(slowRelay.stats().activeJobs).toBe(0)
+  })
 })
