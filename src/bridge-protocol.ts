@@ -90,6 +90,18 @@ export interface ReviewJobRequestPayload {
   repoContext?: JsonValue
   projectValues?: JsonValue
   useGate?: boolean
+  full?: boolean
+  model?: string
+}
+
+export interface ConversationJobRequestPayload {
+  repository: string
+  pullRequestNumber: number
+  headSha: string
+  baseSha: string
+  snapshot: JsonValue
+  conversation: JsonObject
+  repoContext?: JsonValue
   model?: string
 }
 
@@ -98,6 +110,7 @@ export type WorkerFrame
     | { _tag: 'Pong', at: number }
     | { _tag: 'ChatResponse', jobId: string, status: number, body: JsonValue }
     | { _tag: 'ReviewJobResponse', jobId: string, status: number, body: JsonValue }
+    | { _tag: 'ConversationJobResponse', jobId: string, status: number, body: JsonValue }
 
 export type RelayFrame
   = | { _tag: 'Welcome', workerId: string }
@@ -105,6 +118,7 @@ export type RelayFrame
     | { _tag: 'ChatRequest', jobId: string, body: OpenAIChatRequest }
     | { _tag: 'ChatCancel', jobId: string }
     | { _tag: 'ReviewJobRequest', jobId: string, payload: ReviewJobRequestPayload }
+    | { _tag: 'ConversationJobRequest', jobId: string, payload: ConversationJobRequestPayload }
     | { _tag: 'JobCancel', jobId: string }
     | { _tag: 'Error', message: string }
 
@@ -364,6 +378,8 @@ export function parseReviewJobRequestPayload(raw: unknown): Result<ReviewJobRequ
     return err({ _tag: 'Configuration', message: 'Review job projectValues must be valid JSON.' })
   if (raw.useGate !== undefined && typeof raw.useGate !== 'boolean')
     return err({ _tag: 'Configuration', message: 'Review job useGate must be a boolean.' })
+  if (raw.full !== undefined && typeof raw.full !== 'boolean')
+    return err({ _tag: 'Configuration', message: 'Review job full must be a boolean.' })
   if (raw.model !== undefined && !isNonEmptyString(raw.model, 200))
     return err({ _tag: 'Configuration', message: 'Review job model must be a non-empty string.' })
   return ok({
@@ -375,6 +391,39 @@ export function parseReviewJobRequestPayload(raw: unknown): Result<ReviewJobRequ
     ...(raw.repoContext !== undefined ? { repoContext: raw.repoContext } : {}),
     ...(raw.projectValues !== undefined ? { projectValues: raw.projectValues } : {}),
     ...(raw.useGate !== undefined ? { useGate: raw.useGate } : {}),
+    ...(raw.full !== undefined ? { full: raw.full } : {}),
+    ...(raw.model !== undefined ? { model: raw.model } : {}),
+  })
+}
+
+export function parseConversationJobRequestPayload(raw: unknown): Result<ConversationJobRequestPayload> {
+  if (!isPlainRecord(raw))
+    return err({ _tag: 'Configuration', message: 'Conversation job payload must be a JSON object.' })
+  if (!isNonEmptyString(raw.repository, 200) || !/^[^/\s]+\/[^/\s]+$/.test(raw.repository))
+    return err({ _tag: 'Configuration', message: 'Conversation job requires a valid owner/repository.' })
+  if (!isSafeIntInRange(raw.pullRequestNumber, 1, 10_000_000))
+    return err({ _tag: 'Configuration', message: 'Conversation job requires a positive pullRequestNumber.' })
+  if (typeof raw.headSha !== 'string' || !COMMIT_SHA_RE.test(raw.headSha) || typeof raw.baseSha !== 'string' || !COMMIT_SHA_RE.test(raw.baseSha))
+    return err({ _tag: 'Configuration', message: 'Conversation job requires valid headSha and baseSha commit digests.' })
+  if (!isJsonValue(raw.snapshot))
+    return err({ _tag: 'Configuration', message: 'Conversation job requires a JSON snapshot.' })
+  if (!isJsonObject(raw.conversation)
+    || !isSafeIntInRange(raw.conversation.commentId, 1, Number.MAX_SAFE_INTEGER)
+    || !isNonEmptyString(raw.conversation.question, 8000)) {
+    return err({ _tag: 'Configuration', message: 'Conversation job requires a conversation object with commentId and question.' })
+  }
+  if (raw.repoContext !== undefined && !isJsonValue(raw.repoContext))
+    return err({ _tag: 'Configuration', message: 'Conversation job repoContext must be valid JSON.' })
+  if (raw.model !== undefined && !isNonEmptyString(raw.model, 200))
+    return err({ _tag: 'Configuration', message: 'Conversation job model must be a non-empty string.' })
+  return ok({
+    repository: raw.repository,
+    pullRequestNumber: raw.pullRequestNumber,
+    headSha: raw.headSha,
+    baseSha: raw.baseSha,
+    snapshot: raw.snapshot,
+    conversation: raw.conversation,
+    ...(raw.repoContext !== undefined ? { repoContext: raw.repoContext } : {}),
     ...(raw.model !== undefined ? { model: raw.model } : {}),
   })
 }
@@ -426,7 +475,7 @@ export function parseWorkerFrame(raw: unknown): Result<WorkerFrame> {
     return ok({ _tag: 'Pong', at: value.at })
   }
 
-  if (value._tag === 'ChatResponse' || value._tag === 'ReviewJobResponse') {
+  if (value._tag === 'ChatResponse' || value._tag === 'ReviewJobResponse' || value._tag === 'ConversationJobResponse') {
     if (!isNonEmptyString(value.jobId, 128)
       || !isSafeIntInRange(value.status, 100, 599)
       || !isJsonValue(value.body)) {
@@ -479,6 +528,15 @@ export function parseRelayFrame(raw: unknown): Result<RelayFrame> {
     if (parsedPayload._tag === 'Err')
       return parsedPayload
     return ok({ _tag: 'ReviewJobRequest', jobId: value.jobId, payload: parsedPayload.value })
+  }
+
+  if (value._tag === 'ConversationJobRequest') {
+    if (!isNonEmptyString(value.jobId, 128))
+      return err({ _tag: 'Configuration', message: 'Invalid ConversationJobRequest jobId.' })
+    const parsedPayload = parseConversationJobRequestPayload(value.payload)
+    if (parsedPayload._tag === 'Err')
+      return parsedPayload
+    return ok({ _tag: 'ConversationJobRequest', jobId: value.jobId, payload: parsedPayload.value })
   }
 
   if (value._tag === 'ChatCancel' || value._tag === 'JobCancel') {

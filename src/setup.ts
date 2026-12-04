@@ -236,6 +236,7 @@ export function renderGitHubActionWorkflow(options: RenderGitHubActionWorkflowOp
     '      - name: Checkout pull request',
     `        uses: ${checkoutRef}`,
     '        with:',
+    `          ref: ${ghExpr('github.event.pull_request.head.sha')}`,
     '          fetch-depth: 0',
     '          persist-credentials: false',
     '',

@@ -1,10 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
-import type { BridgeCapability, BridgeProviderStatus, OpenAIChatRequest, RelayFrame, ReviewJobRequestPayload } from './bridge-protocol.ts'
+import type { BridgeCapability, BridgeProviderStatus, ConversationJobRequestPayload, OpenAIChatRequest, RelayFrame, ReviewJobRequestPayload } from './bridge-protocol.ts'
 import type { JsonValue } from './types.ts'
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
-import { formatOpenAIError, parseOpenAIChatRequest, parseReviewJobRequestPayload, parseWorkerFrame } from './bridge-protocol.ts'
+import { formatOpenAIError, parseConversationJobRequestPayload, parseOpenAIChatRequest, parseReviewJobRequestPayload, parseWorkerFrame } from './bridge-protocol.ts'
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -78,6 +78,7 @@ interface ConnectedWorker {
 type DispatchRequest
   = | { _tag: 'Chat', body: OpenAIChatRequest }
     | { _tag: 'ReviewJob', payload: ReviewJobRequestPayload }
+    | { _tag: 'ConversationJob', payload: ConversationJobRequestPayload }
 
 interface InFlightJob {
   jobId: string
@@ -552,7 +553,9 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
       : { _tag: 'JobCancel', jobId }
     const requestFrame: RelayFrame = dispatchRequest._tag === 'Chat'
       ? { _tag: 'ChatRequest', jobId, body: dispatchRequest.body }
-      : { _tag: 'ReviewJobRequest', jobId, payload: dispatchRequest.payload }
+      : dispatchRequest._tag === 'ReviewJob'
+        ? { _tag: 'ReviewJobRequest', jobId, payload: dispatchRequest.payload }
+        : { _tag: 'ConversationJobRequest', jobId, payload: dispatchRequest.payload }
 
     worker.activeJobs.add(jobId)
     if (worker.reservedSlots > 0)
@@ -682,7 +685,8 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
 
     const isChatRoute = pathname === '/v1/chat/completions'
     const isReviewJobRoute = pathname === '/v1/jobs/review'
-    if (!isChatRoute && !isReviewJobRoute) {
+    const isConversationJobRoute = pathname === '/v1/jobs/conversation'
+    if (!isChatRoute && !isReviewJobRoute && !isConversationJobRoute) {
       sendJson(response, 404, formatOpenAIError('Route not found.', 'not_found_error'))
       return
     }
@@ -691,7 +695,14 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
       sendJson(
         response,
         405,
-        formatOpenAIError(isChatRoute ? 'Use POST for chat completions.' : 'Use POST for review jobs.', 'invalid_request_error'),
+        formatOpenAIError(
+          isChatRoute
+            ? 'Use POST for chat completions.'
+            : isReviewJobRoute
+              ? 'Use POST for review jobs.'
+              : 'Use POST for conversation jobs.',
+          'invalid_request_error',
+        ),
         { allow: 'POST' },
       )
       return
@@ -744,13 +755,22 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
         dispatchRequest = { _tag: 'Chat', body: parsedRequest.value }
         requiredCapability = 'chat'
       }
-      else {
+      else if (isReviewJobRoute) {
         const parsedPayload = parseReviewJobRequestPayload(rawJson)
         if (parsedPayload._tag === 'Err') {
           sendJson(response, 400, formatOpenAIError(parsedPayload.error.message, 'invalid_request_error'))
           return
         }
         dispatchRequest = { _tag: 'ReviewJob', payload: parsedPayload.value }
+        requiredCapability = 'review-job'
+      }
+      else {
+        const parsedPayload = parseConversationJobRequestPayload(rawJson)
+        if (parsedPayload._tag === 'Err') {
+          sendJson(response, 400, formatOpenAIError(parsedPayload.error.message, 'invalid_request_error'))
+          return
+        }
+        dispatchRequest = { _tag: 'ConversationJob', payload: parsedPayload.value }
         requiredCapability = 'review-job'
       }
 
@@ -920,9 +940,13 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
         if (frame._tag === 'Pong')
           return
 
-        if (frame._tag === 'ChatResponse' || frame._tag === 'ReviewJobResponse') {
+        if (frame._tag === 'ChatResponse' || frame._tag === 'ReviewJobResponse' || frame._tag === 'ConversationJobResponse') {
           const job = inFlightJobs.get(frame.jobId)
-          const expectedKind: DispatchRequest['_tag'] = frame._tag === 'ChatResponse' ? 'Chat' : 'ReviewJob'
+          const expectedKind: DispatchRequest['_tag'] = frame._tag === 'ChatResponse'
+            ? 'Chat'
+            : frame._tag === 'ReviewJobResponse'
+              ? 'ReviewJob'
+              : 'ConversationJob'
           if (!job || job.kind !== expectedKind || job.worker.connId !== authenticatedWorker.connId)
             return
           job.resolve({ _tag: 'Response', status: frame.status, body: frame.body })

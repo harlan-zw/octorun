@@ -27,6 +27,8 @@ jobs:
     steps:
       - name: Checkout pull request
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Run read-only Octorun review
         uses: harlan-zw/octorun@v0.2.0

@@ -58,6 +58,14 @@ inputs:
     description: Publish a previously generated review artifact JSON inside a trusted workflow_run job.
     required: false
     default: ''
+  handle:
+    description: Mention handle used to trigger comment commands (without leading @).
+    required: false
+    default: octorun
+  trigger-label:
+    description: Pull request label name that triggers a review on labeled events.
+    required: false
+    default: octorun:review
   github-token:
     description: GitHub token with pull-requests write permission (read-only is sufficient for dry-run).
     required: false
@@ -88,6 +96,8 @@ runs:
         INPUT_FAIL_ON_ACTIONABLE: ${{ inputs.fail-on-actionable }}
         INPUT_OUTPUT_FILE: ${{ inputs.output-file }}
         INPUT_PUBLISH_FILE: ${{ inputs.publish-file }}
+        INPUT_HANDLE: ${{ inputs.handle }}
+        INPUT_TRIGGER_LABEL: ${{ inputs.trigger-label }}
         CLAUDE_CODE_OAUTH_TOKEN: ${{ env.CLAUDE_CODE_OAUTH_TOKEN }}
       run: |
         set -euo pipefail

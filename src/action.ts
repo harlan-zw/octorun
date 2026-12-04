@@ -1,22 +1,23 @@
-import type { ReviewJobRequestPayload } from './bridge-protocol.ts'
+import type { ConversationJobRequestPayload, ReviewJobRequestPayload } from './bridge-protocol.ts'
 import type { ProofMode } from './config.ts'
 import type { ProviderDependencies } from './providers.ts'
 import type { ReviewFile, ReviewReport } from './review.ts'
 import type { WorkflowRunner } from './runner.ts'
-import type { Actor, AgentProvider, EventTarget, JsonValue, RepositoryRef, Result, RunRecord, WorkflowDefinition } from './types.ts'
+import type { Actor, AgentProvider, EventTarget, JsonObject, JsonValue, PublicationPublisher, RepositoryRef, Result, RunRecord, TaskType, WorkflowDefinition } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
-import { parseRepositoryName } from './github-auth.ts'
-import { createGitHubPublisher, overviewMarker, publicationMarker } from './github-publication.ts'
-import { createGitHubClient, createGitHubSnapshotReader } from './github.ts'
+import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
+import { authorizeGitHubCommand, parseGitHubCommand } from './github-commands.ts'
+import { createGitHubPublisher, isOctorunFinding, overviewMarker, publicationMarker } from './github-publication.ts'
+import { createGitHubClient, createGitHubSnapshotReader, githubRepositoryPath, parseGitHubActor } from './github.ts'
 import { loadTrustedProjectValues } from './project-values.ts'
 import { createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider } from './providers.ts'
 import { loadTrustedRepoContext } from './repo-config.ts'
-import { adversarialReviewPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport } from './review.ts'
+import { adversarialReviewPreset, conversationPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport } from './review.ts'
 import { createRunner } from './runner.ts'
 import { openStore } from './store.ts'
-import { err, ok } from './types.ts'
+import { err, isJsonValue, ok } from './types.ts'
 
 const ACTION_ARTIFACT_VERSION = 1
 const MAX_ACTION_ARTIFACT_BYTES = 2 * 1024 * 1024
@@ -75,6 +76,7 @@ export interface GitHubActionOptions {
   postToGitHub?: boolean
   failOnActionable?: boolean
   useGate?: boolean
+  full?: boolean
   outputFile?: string
   statePath?: string
   fetch?: typeof globalThis.fetch
@@ -86,10 +88,16 @@ export interface GitHubActionOutcome {
   pullRequestNumber: number
   headSha: string
   baseSha?: string
-  report: ReviewReport
+  report?: ReviewReport
   published: boolean
   shouldFail: boolean
   outputFile?: string
+  skipped?: boolean
+  reply?: string
+}
+
+export interface GitHubActionReviewOutcome extends GitHubActionOutcome {
+  report: ReviewReport
 }
 
 export interface GitHubActionArtifact {
@@ -101,7 +109,7 @@ export interface GitHubActionArtifact {
   report: ReviewReport
 }
 
-export type ActionArtifactInput = Pick<GitHubActionOutcome, 'repository' | 'pullRequestNumber' | 'headSha' | 'report'> & {
+export type ActionArtifactInput = Pick<GitHubActionReviewOutcome, 'repository' | 'pullRequestNumber' | 'headSha' | 'report'> & {
   baseSha?: string
 }
 
@@ -125,6 +133,8 @@ export interface RunActionFromEnvOptions {
   relayUrl?: string
   relayToken?: string
   relayMode?: RelayMode
+  handle?: string
+  triggerLabel?: string
   fetch?: typeof globalThis.fetch
   now?: () => Date
 }
@@ -153,7 +163,7 @@ function normalizeRelayBaseUrl(relayUrl: string): string {
   }
 }
 
-function resolveRelayJobUrl(relayUrl: string): Result<string> {
+function resolveRelayJobUrl(relayUrl: string, kind: 'review' | 'conversation' = 'review'): Result<string> {
   let parsed: URL
   try {
     parsed = new URL(relayUrl)
@@ -165,12 +175,12 @@ function resolveRelayJobUrl(relayUrl: string): Result<string> {
   if ((parsed.protocol !== 'https:' && !loopback) || parsed.username || parsed.password)
     return err({ _tag: 'Configuration', message: 'Relay URL must use HTTPS or loopback HTTP without URL credentials.' })
   const trimmedPath = parsed.pathname.replace(/\/+$/, '')
-  if (trimmedPath.endsWith('/v1/jobs/review'))
-    parsed.pathname = trimmedPath
+  if (trimmedPath.endsWith('/v1/jobs/review') || trimmedPath.endsWith('/v1/jobs/conversation'))
+    parsed.pathname = trimmedPath.replace(/\/(?:review|conversation)$/, `/${kind}`)
   else if (trimmedPath.endsWith('/v1'))
-    parsed.pathname = `${trimmedPath}/jobs/review`
+    parsed.pathname = `${trimmedPath}/jobs/${kind}`
   else
-    parsed.pathname = `${trimmedPath}/v1/jobs/review`
+    parsed.pathname = `${trimmedPath}/v1/jobs/${kind}`
   parsed.hash = ''
   return ok(parsed.toString())
 }
@@ -350,6 +360,198 @@ async function dispatchReviewJob(options: {
   return err({ _tag: 'Transient', message: 'Octorun relay remained unavailable (HTTP 503) after retries.' })
 }
 
+async function dispatchConversationJob(options: {
+  jobUrl: string
+  relayToken: string
+  payload: ConversationJobRequestPayload
+  fetch: typeof globalThis.fetch
+  now: () => Date
+}): Promise<Result<string>> {
+  let totalWaitedMs = 0
+  for (let attempt = 0; attempt <= MAX_JOB_DISPATCH_RETRIES; attempt++) {
+    const response = await Promise.resolve()
+      .then(() => options.fetch(options.jobUrl, {
+        method: 'POST',
+        headers: {
+          'authorization': `Bearer ${options.relayToken}`,
+          'content-type': 'application/json',
+          'accept': 'application/json',
+          'user-agent': 'octorun',
+        },
+        body: JSON.stringify(options.payload),
+        signal: AbortSignal.timeout(JOB_DISPATCH_TIMEOUT_MS),
+        redirect: 'error',
+      }))
+      .then(ok)
+      .catch(() => err({ _tag: 'Transient' as const, message: 'Failed to reach the Octorun relay for conversation job dispatch.' }))
+
+    if (response._tag === 'Err')
+      return response
+
+    const res = response.value
+    if (res.status === 503 && attempt < MAX_JOB_DISPATCH_RETRIES) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'), options.now().getTime(), attempt)
+      await res.body?.cancel().catch(() => {
+        // Discarding a 503 body before retrying; cancellation errors do not replace the retry path.
+      })
+      const remainingBudgetMs = MAX_JOB_DISPATCH_RETRY_WAIT_MS - totalWaitedMs
+      if (remainingBudgetMs <= 0)
+        return err({ _tag: 'Transient', message: 'Octorun relay remained unavailable (HTTP 503) after retry budget was exhausted.' })
+      const waitMs = Math.min(retryAfterMs, remainingBudgetMs)
+      totalWaitedMs += waitMs
+      if (waitMs > 0)
+        await new Promise(resolveDelay => setTimeout(resolveDelay, waitMs))
+      continue
+    }
+
+    const rawText = await readBoundedResponseText(res, MAX_ACTION_ARTIFACT_BYTES)
+    if (rawText._tag === 'Err')
+      return rawText
+
+    const decoded: unknown = (() => {
+      try {
+        return JSON.parse(rawText.value)
+      }
+      catch {
+        return null
+      }
+    })()
+
+    if (!res.ok) {
+      const detail = extractRelayErrorMessage(decoded)
+      if (res.status === 401 || res.status === 403)
+        return err({ _tag: 'Authorization', message: detail ?? `Octorun relay rejected the client token (HTTP ${res.status}).` })
+      if (res.status === 400 || res.status === 422)
+        return err({ _tag: 'Configuration', message: detail ?? `Octorun relay rejected the conversation job payload (HTTP ${res.status}).` })
+      if (res.status === 429)
+        return err({ _tag: 'Capacity', message: detail ?? 'Octorun relay reached capacity (HTTP 429).' })
+      if (res.status === 502 || res.status === 503 || res.status === 504)
+        return err({ _tag: 'Transient', message: detail ?? `Octorun relay could not complete the conversation job (HTTP ${res.status}).` })
+      return err({ _tag: 'Permanent', message: detail ?? `Octorun relay returned HTTP ${res.status}.` })
+    }
+
+    if (!isRecord(decoded) || decoded.ok !== true) {
+      const detail = extractRelayErrorMessage(decoded)
+      return err({ _tag: 'Permanent', message: detail ?? 'Octorun relay returned an invalid conversation job response.' })
+    }
+
+    if (decoded.repository !== undefined) {
+      if (typeof decoded.repository !== 'string' || decoded.repository.toLowerCase() !== options.payload.repository.toLowerCase())
+        return err({ _tag: 'Authorization', message: `Relay conversation response repository does not match ${options.payload.repository}.` })
+    }
+    if (decoded.pullRequestNumber !== undefined && decoded.pullRequestNumber !== options.payload.pullRequestNumber)
+      return err({ _tag: 'Authorization', message: `Relay conversation response pull request number does not match #${options.payload.pullRequestNumber}.` })
+    if (decoded.headSha !== undefined && decoded.headSha !== options.payload.headSha)
+      return err({ _tag: 'Authorization', message: 'Relay conversation response headSha does not match the pull request head commit.' })
+    if (decoded.baseSha !== undefined && decoded.baseSha !== options.payload.baseSha)
+      return err({ _tag: 'Authorization', message: 'Relay conversation response baseSha does not match the pull request base commit.' })
+
+    if (typeof decoded.reply !== 'string' || !decoded.reply.trim() || decoded.reply.length > 12_000)
+      return err({ _tag: 'Permanent', message: 'Octorun relay returned an empty or excessive thread reply.' })
+
+    return ok(decoded.reply)
+  }
+
+  return err({ _tag: 'Transient', message: 'Octorun relay remained unavailable (HTTP 503) after retries.' })
+}
+
+async function publishDirectEffect(options: {
+  client: ReturnType<typeof createStaticTokenGitHubClient>
+  statePath?: string
+  now: () => Date
+  eventId: string
+  semanticKey: string
+  requestId: string
+  repository: RepositoryRef
+  actor: Actor
+  pullRequestNumber: number
+  headSha: string
+  baseSha: string
+  taskId: string
+  effect: { _tag: 'Comment', namespace: string, body: string } | { _tag: 'Reply', commentId: number, body: string }
+  label: string
+}): Promise<Result<void>> {
+  const store = openStore({ path: options.statePath ?? ':memory:', now: options.now })
+  try {
+    const publishTask: TaskType = {
+      id: 'action.publish-direct',
+      version: '1',
+      capabilities: options.effect._tag === 'Reply' ? ['github:review'] : ['github:comment'],
+      input: value => isJsonValue(value) ? ok(value) : err({ _tag: 'Configuration', message: 'Invalid direct publish input.' }),
+      output: value => isJsonValue(value) ? ok(value) : err({ _tag: 'Permanent', message: 'Invalid direct publish output.' }),
+      async execute(context) {
+        const published = options.effect._tag === 'Reply'
+          ? await context.publish(`reply-${options.effect.commentId}`, {
+              _tag: 'Reply',
+              repository: options.repository.fullName,
+              number: options.pullRequestNumber,
+              commentId: options.effect.commentId,
+              body: options.effect.body,
+            })
+          : await context.publish('response', {
+              _tag: 'Comment',
+              repository: options.repository.fullName,
+              number: options.pullRequestNumber,
+              namespace: options.effect.namespace,
+              body: options.effect.body,
+            })
+        return published._tag === 'Err'
+          ? { _tag: 'Failed', error: published.error }
+          : { _tag: 'Succeeded', output: { publicationId: published.value } }
+      },
+    }
+    const runner = createRunner({
+      store,
+      taskTypes: [publishTask],
+      publisher: createGitHubPublisher({ client: options.client }),
+      now: options.now,
+      concurrency: 1,
+    })
+    const workflow: WorkflowDefinition = {
+      version: 1,
+      id: options.taskId,
+      name: options.label,
+      on: [],
+      tasks: [{ id: 'publish', uses: 'action.publish-direct', with: {} }],
+      concurrency: { mode: 'queue', group: 'target' },
+      limits: { maxAttempts: 2, timeoutMs: 15_000, maxTokens: 1, maxCostUsd: null, maxDurationMs: 60_000 },
+    }
+    const started = runner.start({
+      event: {
+        id: options.eventId,
+        source: 'manual',
+        name: 'octorun.action',
+        action: 'publish',
+        repository: options.repository,
+        actor: options.actor,
+        target: {
+          _tag: 'PullRequest',
+          number: options.pullRequestNumber,
+          headSha: options.headSha,
+          baseSha: options.baseSha,
+        },
+        occurredAt: options.now().toISOString(),
+        receivedAt: options.now().toISOString(),
+        semanticKey: options.semanticKey,
+        data: {},
+      },
+      workflow,
+      policy: { enabled: true, capabilities: ['github:comment', 'github:review'], maxConcurrency: 1 },
+      configuration: { source: 'github-action-direct-publish', sha: options.baseSha, digest: 'github-action-direct-publish-v1' },
+      requestId: options.requestId,
+    })
+    if (started._tag === 'Err')
+      return started
+    const finished = await drainActionRun(runner, started.value.id, options.now)
+    if (!finished || finished.state._tag !== 'Succeeded')
+      return err({ _tag: 'Permanent', message: formatIncompleteRunReason(options.label, finished) })
+    return ok(undefined)
+  }
+  finally {
+    store.close()
+  }
+}
+
 async function publishVerifiedReport(options: {
   client: ReturnType<typeof createStaticTokenGitHubClient>
   statePath?: string
@@ -468,27 +670,10 @@ export function createStaticTokenGitHubClient(options: {
  * Parses pull request number and repository from a GitHub Actions event JSON file.
  */
 export async function readGitHubActionEvent(eventPath: string, fallbackRepository?: string, explicitPullRequestNumber?: string): Promise<Result<{ repository: string, pullRequestNumber: number }>> {
-  const raw = await readFile(eventPath, 'utf8').then(ok, () => err({ _tag: 'Configuration', message: `Cannot read GITHUB_EVENT_PATH: ${eventPath}.` }))
-  if (raw._tag === 'Err')
-    return raw
-  const parsed: unknown = (() => {
-    try {
-      return JSON.parse(raw.value)
-    }
-    catch {
-      return null
-    }
-  })()
-  if (!isRecord(parsed))
-    return err({ _tag: 'Configuration', message: 'GitHub Actions event payload is invalid JSON.' })
-  const pr = isRecord(parsed.pull_request) ? parsed.pull_request : isRecord(parsed.issue) ? parsed.issue : null
-  const repoObj = isRecord(parsed.repository) ? parsed.repository : null
-  const repository = typeof repoObj?.full_name === 'string' ? repoObj.full_name : fallbackRepository
-  const selectedNumber = explicitPullRequestNumber === undefined ? pr?.number : /^\d+$/.test(explicitPullRequestNumber) ? Number(explicitPullRequestNumber) : null
-  const number = typeof selectedNumber === 'number' && Number.isSafeInteger(selectedNumber) && selectedNumber > 0 ? selectedNumber : null
-  if (!repository || number === null)
-    return err({ _tag: 'Configuration', message: 'The GitHub Actions event does not identify a repository and pull request number.' })
-  return ok({ repository, pullRequestNumber: number })
+  const parsed = await readRawGitHubActionEvent(eventPath)
+  if (parsed._tag === 'Err')
+    return parsed
+  return extractEventIdentity(parsed.value, fallbackRepository, explicitPullRequestNumber)
 }
 
 /**
@@ -549,7 +734,7 @@ export async function writeActionArtifact(artifactPath: string, outcome: ActionA
  * Strictly parses the untrusted JSON artifact, verifies repository identity and live pull request
  * commits on GitHub, and delegates comment/review rendering to `review.publish` with zero agent execution.
  */
-export async function publishActionArtifact(options: PublishActionArtifactOptions): Promise<Result<GitHubActionOutcome>> {
+export async function publishActionArtifact(options: PublishActionArtifactOptions): Promise<Result<GitHubActionReviewOutcome>> {
   const resolvedPath = resolve(options.artifactPath)
   const info = await stat(resolvedPath).then(ok, () => err({ _tag: 'Configuration', message: `Cannot read review artifact: ${resolvedPath}.` }))
   if (info._tag === 'Err')
@@ -635,7 +820,7 @@ export async function publishActionArtifact(options: PublishActionArtifactOption
  * runs the full adversarial review preset (or dispatches one verified review job over an Octorun relay),
  * and optionally publishes comments via GITHUB_TOKEN.
  */
-export async function runGitHubAction(options: GitHubActionOptions): Promise<Result<GitHubActionOutcome>> {
+export async function runGitHubAction(options: GitHubActionOptions): Promise<Result<GitHubActionReviewOutcome>> {
   const effectiveRelayMode: RelayMode | undefined = options.relayUrl
     ? (options.relayMode ?? (options.provider ? 'chat' : 'job'))
     : options.relayMode
@@ -706,6 +891,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       repoContext: loadedRepo.value as unknown as JsonValue,
       projectValues: projectValues.value as unknown as JsonValue,
       useGate,
+      ...(options.full ? { full: true } : {}),
       ...(options.model?.trim() ? { model: options.model.trim() } : {}),
     }
 
@@ -765,7 +951,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     }
 
     const resolvedOutputFile = options.outputFile ? resolve(options.outputFile) : undefined
-    const outcome: GitHubActionOutcome = {
+    const outcome: GitHubActionReviewOutcome = {
       repository: options.repository,
       pullRequestNumber: options.pullRequestNumber,
       headSha: snapshot.value.headSha,
@@ -831,7 +1017,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
         occurredAt: now().toISOString(),
         receivedAt: now().toISOString(),
         semanticKey: `action:${options.repository}:${options.pullRequestNumber}:${snapshot.value.headSha}`,
-        data: { draft: snapshot.value.draft, state: snapshot.value.state },
+        data: { draft: snapshot.value.draft, state: snapshot.value.state, ...(options.full ? { full: true } : {}) },
       },
       workflow,
       policy: { enabled: true, capabilities, maxConcurrency: 1 },
@@ -849,7 +1035,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       return parsed
 
     const resolvedOutputFile = options.outputFile ? resolve(options.outputFile) : undefined
-    const outcome: GitHubActionOutcome = {
+    const outcome: GitHubActionReviewOutcome = {
       repository: options.repository,
       pullRequestNumber: options.pullRequestNumber,
       headSha: snapshot.value.headSha,
@@ -917,6 +1103,304 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
   return createOpenAICompatibleProvider({ baseUrl, model: effectiveModel, apiKey }, dependencies)
 }
 
+function skippedActionOutcome(repository: string, pullRequestNumber: number, headSha = ''): Result<GitHubActionOutcome> {
+  return ok({
+    repository,
+    pullRequestNumber,
+    headSha,
+    published: false,
+    shouldFail: false,
+    skipped: true,
+  })
+}
+
+async function readRawGitHubActionEvent(eventPath: string): Promise<Result<Record<string, unknown>>> {
+  const raw = await readFile(eventPath, 'utf8').then(ok, () => err({ _tag: 'Configuration' as const, message: `Cannot read GITHUB_EVENT_PATH: ${eventPath}.` }))
+  if (raw._tag === 'Err')
+    return raw
+  const parsed: unknown = (() => {
+    try {
+      return JSON.parse(raw.value)
+    }
+    catch {
+      return null
+    }
+  })()
+  if (!isRecord(parsed))
+    return err({ _tag: 'Configuration', message: 'GitHub Actions event payload is invalid JSON.' })
+  return ok(parsed)
+}
+
+function extractEventIdentity(
+  parsed: Record<string, unknown>,
+  fallbackRepository?: string,
+  explicitPullRequestNumber?: string,
+): Result<{ repository: string, pullRequestNumber: number }> {
+  const pr = isRecord(parsed.pull_request) ? parsed.pull_request : isRecord(parsed.issue) ? parsed.issue : null
+  const repoObj = isRecord(parsed.repository) ? parsed.repository : null
+  const repository = typeof repoObj?.full_name === 'string' ? repoObj.full_name : fallbackRepository
+  const selectedNumber = explicitPullRequestNumber === undefined ? pr?.number : /^\d+$/.test(explicitPullRequestNumber) ? Number(explicitPullRequestNumber) : null
+  const number = typeof selectedNumber === 'number' && Number.isSafeInteger(selectedNumber) && selectedNumber > 0 ? selectedNumber : null
+  if (!repository || number === null)
+    return err({ _tag: 'Configuration', message: 'The GitHub Actions event does not identify a repository and pull request number.' })
+  return ok({ repository, pullRequestNumber: number })
+}
+
+function formatActionHelpComment(handle: string): string {
+  const normalized = handle.replace(/^@/, '')
+  return [
+    `Start a comment with \`@${normalized}\` and one of these commands.`,
+    '',
+    '- `review`: run a pull request review',
+    '- `review full`: run a full pull request review',
+    '- `help`: show available commands',
+    '',
+    'Reply to an Octorun review comment to ask about that finding.',
+  ].join('\n')
+}
+
+async function runConversationAction(options: {
+  repository: string
+  pullRequestNumber: number
+  client: ReturnType<typeof createStaticTokenGitHubClient>
+  actor: Actor
+  rootId: number
+  rootComment: Record<string, unknown>
+  replyCommentId: number | null
+  question: string
+  botId: number
+  postToGitHub: boolean
+  relayUrl?: string
+  relayMode?: RelayMode
+  relayToken?: string
+  model?: string
+  providerEnv: NodeJS.ProcessEnv
+  fetch: typeof globalThis.fetch
+  now: () => Date
+}): Promise<Result<GitHubActionOutcome>> {
+  const { repository, pullRequestNumber, client, actor, rootId, rootComment, replyCommentId, botId, postToGitHub, now } = options
+  const question = options.question.slice(0, 8000)
+  if (!question.trim())
+    return skippedActionOutcome(repository, pullRequestNumber)
+
+  const snapshot = await client.snapshot(repository, pullRequestNumber)
+  if (snapshot._tag === 'Err')
+    return snapshot
+  if (snapshot.value.state === 'closed')
+    return err({ _tag: 'Configuration', message: 'Pull request is closed; skipping reply.' })
+
+  const comments = await client.paginate(repository, `${githubRepositoryPath(repository)}/pulls/${pullRequestNumber}/comments`)
+  if (comments._tag === 'Err')
+    return comments
+
+  const history = comments.value
+    .filter(raw => githubObject(raw)?.in_reply_to_id === rootId && githubObject(raw)?.id !== replyCommentId)
+    .slice(-20)
+    .map(raw => ({
+      role: (githubObject(githubObject(raw)?.user)?.id === botId ? 'assistant' : 'user') as 'assistant' | 'user',
+      content: String(githubObject(raw)?.body ?? '').slice(0, 4000),
+    }))
+
+  const findingPath = typeof rootComment.path === 'string' ? rootComment.path : null
+  const findingLine = typeof rootComment.line === 'number' && Number.isSafeInteger(rootComment.line) && rootComment.line >= 1
+    ? rootComment.line
+    : null
+  const reviewedHeadSha = typeof rootComment.original_commit_id === 'string' && isCommitSha(rootComment.original_commit_id)
+    ? rootComment.original_commit_id
+    : null
+
+  const conversationData: JsonObject = {
+    commentId: rootId,
+    question,
+    reviewedHeadSha,
+    finding: {
+      body: String(rootComment.body ?? '').slice(0, 10_000),
+      path: findingPath,
+      line: findingLine,
+    },
+    history,
+  }
+
+  const repoMetadata = await client.repository(repository)
+  const defaultSha = repoMetadata._tag === 'Ok'
+    ? await client.readWorkflow(repository, '.octorun.yaml').then(res => res._tag === 'Ok' ? res.value.sha : snapshot.value.baseSha)
+    : snapshot.value.baseSha
+  const loadedRepo = await loadTrustedRepoContext(path => client.readFile(repository, path, defaultSha))
+  if (loadedRepo._tag === 'Err')
+    return loadedRepo
+
+  const prTarget: Extract<EventTarget, { _tag: 'PullRequest' }> = {
+    _tag: 'PullRequest',
+    number: pullRequestNumber,
+    headSha: snapshot.value.headSha,
+    baseSha: snapshot.value.baseSha,
+  }
+
+  if (options.relayUrl && options.relayMode === 'job') {
+    const relayToken = options.relayToken?.trim()
+    if (!relayToken)
+      return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires OCTORUN_CLIENT_TOKEN.' })
+    const jobUrl = resolveRelayJobUrl(options.relayUrl, 'conversation')
+    if (jobUrl._tag === 'Err')
+      return jobUrl
+
+    const snapshotReader = createGitHubSnapshotReader(client)
+    const reviewSnapshot = await snapshotReader.read(repository, prTarget, AbortSignal.timeout(30_000))
+    if (reviewSnapshot._tag === 'Err')
+      return reviewSnapshot
+
+    const orderedFiles = findingPath
+      ? [
+          ...reviewSnapshot.value.files.filter(file => file.path === findingPath),
+          ...reviewSnapshot.value.files.filter(file => file.path !== findingPath),
+        ]
+      : reviewSnapshot.value.files
+
+    const boundedSnapshot = { ...reviewSnapshot.value, files: [] as ReviewFile[], omittedFiles: orderedFiles.length }
+    const payload: ConversationJobRequestPayload = {
+      repository,
+      pullRequestNumber,
+      headSha: snapshot.value.headSha,
+      baseSha: snapshot.value.baseSha,
+      snapshot: boundedSnapshot as unknown as JsonValue,
+      conversation: conversationData,
+      repoContext: loadedRepo.value as unknown as JsonValue,
+      ...(options.model?.trim() ? { model: options.model.trim() } : {}),
+    }
+
+    let remainingBytes = MAX_JOB_DISPATCH_BODY_BYTES - Buffer.byteLength(JSON.stringify(payload))
+    if (remainingBytes < 0)
+      return err({ _tag: 'Configuration', message: 'Trusted conversation context exceeds the relay request size limit.' })
+    for (const file of orderedFiles) {
+      const bytes = Buffer.byteLength(JSON.stringify(file)) + (boundedSnapshot.files.length > 0 ? 1 : 0)
+      if (bytes > remainingBytes)
+        continue
+      boundedSnapshot.files.push(file)
+      boundedSnapshot.omittedFiles--
+      remainingBytes -= bytes
+    }
+
+    const dispatched = await dispatchConversationJob({
+      jobUrl: jobUrl.value,
+      relayToken,
+      payload,
+      fetch: options.fetch,
+      now,
+    })
+    if (dispatched._tag === 'Err')
+      return dispatched
+
+    if (postToGitHub) {
+      const published = await publishDirectEffect({
+        client,
+        now,
+        eventId: `action-conversation:${replyCommentId ?? rootId}`,
+        semanticKey: `action-conversation:${repository}:${pullRequestNumber}:${rootId}:${replyCommentId ?? snapshot.value.headSha}`,
+        requestId: `action-conversation-${replyCommentId ?? rootId}`,
+        repository: snapshot.value.repository,
+        actor,
+        pullRequestNumber,
+        headSha: snapshot.value.headSha,
+        baseSha: snapshot.value.baseSha,
+        taskId: 'action-conversation-reply',
+        effect: { _tag: 'Reply', commentId: rootId, body: dispatched.value },
+        label: 'Conversation reply publication',
+      })
+      if (published._tag === 'Err')
+        return published
+    }
+
+    return ok({
+      repository,
+      pullRequestNumber,
+      headSha: snapshot.value.headSha,
+      baseSha: snapshot.value.baseSha,
+      published: postToGitHub,
+      shouldFail: false,
+      reply: dispatched.value,
+    })
+  }
+
+  const provider = providerFromActionEnv(options.providerEnv, { fetch: options.fetch })
+  if (provider._tag === 'Err')
+    return provider
+
+  const store = openStore({ path: ':memory:', now })
+  try {
+    const taskTypes = createReviewTaskTypes({
+      provider: provider.value,
+      snapshots: createGitHubSnapshotReader(client),
+      loadRepoContext: async () => loadedRepo,
+    })
+
+    let capturedReply: string | null = null
+    const innerPublisher: PublicationPublisher = postToGitHub
+      ? createGitHubPublisher({ client })
+      : {
+          authorize: async () => ok(undefined),
+          reconcile: async () => ok(null),
+          publish: async () => ok({ id: 'dry-run-reply', url: null, data: {} }),
+        }
+    const capturingPublisher: PublicationPublisher = {
+      authorize: context => innerPublisher.authorize(context),
+      reconcile: context => innerPublisher.reconcile(context),
+      publish: async (context) => {
+        if (context.publication.effect._tag === 'Reply')
+          capturedReply = context.publication.effect.body
+        return innerPublisher.publish(context)
+      },
+    }
+
+    const runner = createRunner({
+      store,
+      taskTypes,
+      publisher: capturingPublisher,
+      now,
+      concurrency: 1,
+    })
+
+    const startedAt = now().toISOString()
+    const started = runner.start({
+      event: {
+        id: `action-conversation:${replyCommentId ?? rootId}`,
+        source: 'manual',
+        name: 'octorun.conversation',
+        action: 'created',
+        repository: snapshot.value.repository,
+        actor,
+        target: prTarget,
+        occurredAt: startedAt,
+        receivedAt: startedAt,
+        semanticKey: `action-conversation:${repository}:${pullRequestNumber}:${rootId}:${replyCommentId ?? snapshot.value.headSha}`,
+        data: conversationData,
+      },
+      workflow: conversationPreset(),
+      policy: { enabled: true, capabilities: ['repository:read', 'agent:invoke', 'github:comment', 'github:review'], maxConcurrency: 1 },
+      configuration: { source: 'github-action-conversation', sha: defaultSha, digest: 'github-action-conversation-v1' },
+      requestId: `action-conversation-${replyCommentId ?? rootId}`,
+    })
+    if (started._tag === 'Err')
+      return started
+
+    const finished = await drainActionRun(runner, started.value.id, now)
+    if (!finished || finished.state._tag !== 'Succeeded')
+      return err({ _tag: 'Permanent', message: formatIncompleteRunReason('Conversation', finished) })
+
+    return ok({
+      repository,
+      pullRequestNumber,
+      headSha: snapshot.value.headSha,
+      baseSha: snapshot.value.baseSha,
+      published: postToGitHub,
+      shouldFail: false,
+      ...(capturedReply !== null ? { reply: capturedReply } : {}),
+    })
+  }
+  finally {
+    store.close()
+  }
+}
+
 /**
  * Executes either normal GitHub Action review mode or trusted `publish-file` mode from environment variables.
  */
@@ -949,9 +1433,26 @@ export async function runActionFromEnv(
   if (!eventPath)
     return err({ _tag: 'Configuration', message: 'octorun action requires GITHUB_TOKEN and GITHUB_EVENT_PATH.' })
 
-  const eventInfo = await readGitHubActionEvent(eventPath, firstNonEmpty(env.GITHUB_REPOSITORY) || undefined, firstNonEmpty(env.INPUT_PULL_REQUEST_NUMBER) || undefined)
+  const rawEvent = await readRawGitHubActionEvent(eventPath)
+  if (rawEvent._tag === 'Err')
+    return rawEvent
+  const payload = rawEvent.value
+
+  const eventInfo = extractEventIdentity(
+    payload,
+    firstNonEmpty(env.GITHUB_REPOSITORY) || undefined,
+    firstNonEmpty(env.INPUT_PULL_REQUEST_NUMBER) || undefined,
+  )
   if (eventInfo._tag === 'Err')
     return eventInfo
+
+  const { repository, pullRequestNumber } = eventInfo.value
+  const eventName = firstNonEmpty(env.GITHUB_EVENT_NAME)
+  const payloadAction = typeof payload.action === 'string' ? payload.action : ''
+  const payloadPr = isRecord(payload.pull_request) ? payload.pull_request : null
+  const payloadHeadSha = isRecord(payloadPr?.head) && typeof payloadPr.head.sha === 'string' ? payloadPr.head.sha : ''
+  const handle = firstNonEmpty(overrides.handle, env.INPUT_HANDLE, env.OCTORUN_HANDLE, 'octorun')
+  const triggerLabel = firstNonEmpty(overrides.triggerLabel, env.INPUT_TRIGGER_LABEL, 'octorun:review')
 
   const rawProofMode = overrides.proofMode ?? firstNonEmpty(env.INPUT_PROOF_MODE, 'off')
   if (!['off', 'node-permission', 'bwrap'].includes(rawProofMode))
@@ -959,7 +1460,8 @@ export async function runActionFromEnv(
 
   const outputFile = firstNonEmpty(overrides.outputFile, env.INPUT_OUTPUT_FILE) || undefined
   const dryRun = overrides.dryRun ?? (env.INPUT_DRY_RUN?.trim().toLowerCase() === 'true')
-  const workspacePath = firstNonEmpty(env.GITHUB_WORKSPACE) || undefined
+  const now = overrides.now ?? (() => new Date())
+  const fetchFn = overrides.fetch ?? globalThis.fetch
 
   const relayUrl = firstNonEmpty(overrides.relayUrl, env.INPUT_RELAY_URL, env.OCTORUN_RELAY_URL) || undefined
   const rawRelayMode = firstNonEmpty(overrides.relayMode, env.INPUT_RELAY_MODE, env.OCTORUN_RELAY_MODE).toLowerCase()
@@ -973,14 +1475,186 @@ export async function runActionFromEnv(
     relayMode = 'job'
   }
 
+  let fullReview = false
+
+  if ((eventName === 'pull_request' || eventName === 'pull_request_target') && payloadAction === 'labeled') {
+    const labelObj = isRecord(payload.label) ? payload.label : null
+    const labelName = typeof labelObj?.name === 'string' ? labelObj.name.trim().toLowerCase() : ''
+    if (labelName !== triggerLabel.trim().toLowerCase())
+      return skippedActionOutcome(repository, pullRequestNumber, payloadHeadSha)
+  }
+  else if (eventName === 'issue_comment') {
+    const issueObj = isRecord(payload.issue) ? payload.issue : null
+    const commentObj = isRecord(payload.comment) ? payload.comment : null
+    const senderActor = parseGitHubActor(payload.sender)
+    const commentUser = commentObj?.user !== undefined ? parseGitHubActor(commentObj.user) : null
+    if (payloadAction !== 'created'
+      || !isRecord(issueObj?.pull_request)
+      || typeof commentObj?.body !== 'string'
+      || senderActor._tag === 'Err'
+      || senderActor.value.kind !== 'User'
+      || (commentUser && commentUser._tag === 'Ok' && commentUser.value.kind === 'Bot')) {
+      return skippedActionOutcome(repository, pullRequestNumber)
+    }
+
+    const parsedCommand = parseGitHubCommand(commentObj.body, handle)
+    if (parsedCommand._tag === 'Ignored' || parsedCommand._tag === 'Unknown')
+      return skippedActionOutcome(repository, pullRequestNumber)
+
+    const command = parsedCommand.command
+    if (command._tag !== 'Help' && command._tag !== 'Review')
+      return skippedActionOutcome(repository, pullRequestNumber)
+
+    const client = createStaticTokenGitHubClient({
+      token,
+      ...(apiUrl ? { apiUrl } : {}),
+      fetch: fetchFn,
+      now: () => now().getTime(),
+    })
+    const permission = await authorizeGitHubCommand({
+      command,
+      actor: senderActor.value,
+      repository,
+      resolvePermission: (name, targetActor) => client.permission(name, targetActor),
+    })
+    if (permission._tag === 'Err')
+      return permission
+
+    if (command._tag === 'Help') {
+      const snapshot = await client.snapshot(repository, pullRequestNumber)
+      if (snapshot._tag === 'Err')
+        return snapshot
+      const helpBody = formatActionHelpComment(handle)
+      if (!dryRun) {
+        const commentId = githubId(commentObj.id) ? String(commentObj.id) : snapshot.value.headSha
+        const published = await publishDirectEffect({
+          client,
+          now,
+          eventId: `action-help:${commentId}`,
+          semanticKey: `action-help:${repository}:${pullRequestNumber}:${commentId}`,
+          requestId: `action-help-${commentId}`,
+          repository: snapshot.value.repository,
+          actor: senderActor.value,
+          pullRequestNumber,
+          headSha: snapshot.value.headSha,
+          baseSha: snapshot.value.baseSha,
+          taskId: 'action-help-response',
+          effect: { _tag: 'Comment', namespace: `command:${commentId}`, body: helpBody },
+          label: 'Help comment publication',
+        })
+        if (published._tag === 'Err')
+          return published
+      }
+      return ok({
+        repository,
+        pullRequestNumber,
+        headSha: snapshot.value.headSha,
+        baseSha: snapshot.value.baseSha,
+        published: !dryRun,
+        shouldFail: false,
+        reply: helpBody,
+      })
+    }
+
+    if (command._tag === 'Review')
+      fullReview = command.full
+  }
+  else if (eventName === 'pull_request_review_comment') {
+    const commentObj = isRecord(payload.comment) ? payload.comment : null
+    const inReplyToId = commentObj?.in_reply_to_id
+    const senderActor = parseGitHubActor(payload.sender)
+    const commentUser = commentObj?.user !== undefined ? parseGitHubActor(commentObj.user) : null
+    if (payloadAction !== 'created'
+      || !githubId(inReplyToId)
+      || typeof commentObj?.body !== 'string'
+      || senderActor._tag === 'Err'
+      || senderActor.value.kind !== 'User'
+      || (commentUser && commentUser._tag === 'Ok' && commentUser.value.kind === 'Bot')) {
+      return skippedActionOutcome(repository, pullRequestNumber, payloadHeadSha)
+    }
+
+    const client = createStaticTokenGitHubClient({
+      token,
+      ...(apiUrl ? { apiUrl } : {}),
+      fetch: fetchFn,
+      now: () => now().getTime(),
+    })
+
+    const initialRoot = await client.request(repository, 'read', `${githubRepositoryPath(repository)}/pulls/comments/${inReplyToId}`)
+    if (initialRoot._tag === 'Err')
+      return initialRoot
+    const initialRootObj = githubObject(initialRoot.value)
+    const rootId = githubId(initialRootObj?.in_reply_to_id) ? initialRootObj.in_reply_to_id : inReplyToId
+    const rootRes = rootId === inReplyToId
+      ? initialRoot
+      : await client.request(repository, 'read', `${githubRepositoryPath(repository)}/pulls/comments/${rootId}`)
+    if (rootRes._tag === 'Err')
+      return rootRes
+
+    const bot = await client.botIdentity()
+    if (bot._tag === 'Err')
+      return bot
+
+    const rootComment = githubObject(rootRes.value)
+    const rootPullUrl = typeof rootComment?.pull_request_url === 'string' ? rootComment.pull_request_url : null
+    const expectedPullSuffix = `${githubRepositoryPath(repository)}/pulls/${pullRequestNumber}`
+    if (!rootComment
+      || !isOctorunFinding(rootComment, bot.value.id)
+      || (rootPullUrl !== null && !rootPullUrl.endsWith(expectedPullSuffix))) {
+      return skippedActionOutcome(repository, pullRequestNumber, payloadHeadSha)
+    }
+
+    const permission = await authorizeGitHubCommand({
+      command: { _tag: 'Review', full: false },
+      actor: senderActor.value,
+      repository,
+      resolvePermission: (name, targetActor) => client.permission(name, targetActor),
+    })
+    if (permission._tag === 'Err')
+      return permission
+
+    const providerEnv: NodeJS.ProcessEnv = {
+      ...env,
+      ...(overrides.relayUrl ? { INPUT_RELAY_URL: overrides.relayUrl } : {}),
+      ...(overrides.relayToken ? { OCTORUN_CLIENT_TOKEN: overrides.relayToken } : {}),
+    }
+    const relayToken = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN) || undefined
+    const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
+
+    return runConversationAction({
+      repository,
+      pullRequestNumber,
+      client,
+      actor: senderActor.value,
+      rootId,
+      rootComment,
+      replyCommentId: githubId(commentObj.id) ? commentObj.id : null,
+      question: commentObj.body,
+      botId: bot.value.id,
+      postToGitHub: !dryRun,
+      ...(relayUrl ? { relayUrl } : {}),
+      ...(relayMode ? { relayMode } : {}),
+      ...(relayToken ? { relayToken } : {}),
+      ...(model ? { model } : {}),
+      providerEnv,
+      fetch: fetchFn,
+      now,
+    })
+  }
+
+  const isDefaultBranchEvent = eventName === 'issue_comment'
+    || eventName === 'pull_request_review_comment'
+    || eventName === 'pull_request_target'
+  const workspacePath = isDefaultBranchEvent ? undefined : (firstNonEmpty(env.GITHUB_WORKSPACE) || undefined)
+
   if (relayUrl && relayMode === 'job') {
     const relayToken = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN)
     if (!relayToken)
       return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires OCTORUN_CLIENT_TOKEN.' })
     const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
     return runGitHubAction({
-      repository: eventInfo.value.repository,
-      pullRequestNumber: eventInfo.value.pullRequestNumber,
+      repository,
+      pullRequestNumber,
       token,
       ...(apiUrl ? { apiUrl } : {}),
       ...(workspacePath ? { workspacePath } : {}),
@@ -989,6 +1663,7 @@ export async function runActionFromEnv(
       relayToken,
       relayMode: 'job',
       ...(model ? { model } : {}),
+      ...(fullReview ? { full: true } : {}),
       postToGitHub: !dryRun,
       failOnActionable,
       ...(outputFile ? { outputFile } : {}),
@@ -1007,8 +1682,8 @@ export async function runActionFromEnv(
     return provider
 
   return runGitHubAction({
-    repository: eventInfo.value.repository,
-    pullRequestNumber: eventInfo.value.pullRequestNumber,
+    repository,
+    pullRequestNumber,
     token,
     ...(apiUrl ? { apiUrl } : {}),
     ...(workspacePath ? { workspacePath } : {}),
@@ -1016,6 +1691,7 @@ export async function runActionFromEnv(
     provider: provider.value,
     ...(relayUrl ? { relayUrl } : {}),
     ...(relayMode ? { relayMode } : {}),
+    ...(fullReview ? { full: true } : {}),
     postToGitHub: !dryRun,
     failOnActionable,
     ...(outputFile ? { outputFile } : {}),
