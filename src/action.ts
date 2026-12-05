@@ -1070,7 +1070,8 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
             sandboxMode: proofResult.value.sandboxMode,
             status,
           },
-          ...(status === 'Passed'
+          // A single untargeted proofScript only proves a finding unambiguously when the report has one finding.
+          ...(status === 'Passed' && report.findings.length === 1
             ? { findings: report.findings.map(finding => ({ ...finding, evidenceKind: 'proof' as const })) }
             : {}),
         }

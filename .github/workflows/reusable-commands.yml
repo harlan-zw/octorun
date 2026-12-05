@@ -10,7 +10,7 @@ on:
       model:
         description: Optional model identifier passed to the bridge worker.
         required: false
-        default: claude-opus-5-5
+        default: ''
         type: string
       handle:
         description: Mention handle used to trigger comment commands (without leading @).

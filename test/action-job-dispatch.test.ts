@@ -763,5 +763,66 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       expect(result.value.report?.proof?.sandboxMode).toBe('node-permission')
       expect(result.value.report?.findings[0]?.evidenceKind).toBe('proof')
     }
+
+    // Multi-finding report: passing untargeted proofScript records report.proof without falsely tagging all findings as proof.
+    const baseReport = buildActionableReport(headSha, baseSha)
+    const secondEvidence = 'return false'
+    const secondFingerprint = findingFingerprint({ path: 'src/auth.ts', side: 'RIGHT', evidence: secondEvidence })
+    const multiReport: ReviewReport = {
+      ...baseReport,
+      findings: [
+        ...baseReport.findings,
+        {
+          ...baseReport.findings[0]!,
+          id: 'finding-2',
+          line: 3,
+          title: 'Second issue',
+          evidence: secondEvidence,
+          fingerprint: secondFingerprint,
+          evidenceKind: 'static',
+        },
+      ],
+      fingerprints: [baseReport.fingerprints[0]!, secondFingerprint],
+    }
+    const multiMock = createCombinedMockFetch({
+      repository: 'harlan-zw/octorun',
+      pullRequestNumber: 33,
+      headSha,
+      baseSha,
+      onRelayRequest(req) {
+        if (req.url.startsWith('https://vstoken.actions.githubusercontent.com/')) {
+          return new Response(JSON.stringify({ value: 'hdr.payload.sig' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          repository: 'harlan-zw/octorun',
+          pullRequestNumber: 33,
+          report: multiReport,
+          proofScript: 'import { readFileSync } from "node:fs"; readFileSync("auth.ts", "utf8");',
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+    const multiResult = await runActionFromEnv({
+      GITHUB_TOKEN: 'ghs_readonly',
+      GITHUB_EVENT_PATH: eventPath,
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_WORKSPACE: dir,
+      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_PROOF_MODE: 'node-permission',
+      INPUT_DRY_RUN: 'true',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://vstoken.actions.githubusercontent.com/oidc?api-version=2.0',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'actions-request-token',
+    }, { fetch: multiMock.fetch })
+    expect(multiResult._tag).toBe('Ok')
+    if (multiResult._tag === 'Ok') {
+      expect(multiResult.value.report?.proof?.status).toBe('Passed')
+      expect(multiResult.value.report?.findings.every(finding => finding.evidenceKind === 'static')).toBe(true)
+    }
   })
 })
