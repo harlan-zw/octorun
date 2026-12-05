@@ -696,4 +696,72 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     })
     expect(claudeProvider._tag).toBe('Ok')
   })
+
+  it('acquires GitHub Actions OIDC JWT automatically when OCTORUN_CLIENT_TOKEN is unset and executes runner-side proofs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'octorun-action-oidc-proof-'))
+    dirs.push(dir)
+    const eventPath = join(dir, 'event.json')
+    const headSha = '7'.repeat(40)
+    const baseSha = '8'.repeat(40)
+    await writeFile(eventPath, JSON.stringify({
+      repository: { full_name: 'harlan-zw/octorun' },
+      pull_request: { number: 33, head: { sha: headSha }, base: { sha: baseSha } },
+    }))
+    await writeFile(join(dir, 'auth.ts'), 'export function allow(path: string) { return path.startsWith("/public") }\n')
+
+    const oidcRequests: Array<{ url: string, auth: string | null }> = []
+    const relayPayloads: Array<Record<string, unknown>> = []
+    const mock = createCombinedMockFetch({
+      repository: 'harlan-zw/octorun',
+      pullRequestNumber: 33,
+      headSha,
+      baseSha,
+      onRelayRequest(req) {
+        if (req.url.startsWith('https://vstoken.actions.githubusercontent.com/')) {
+          oidcRequests.push({ url: req.url, auth: req.auth })
+          return new Response(JSON.stringify({ value: 'hdr.payload.sig' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (req.body)
+          relayPayloads.push(req.body)
+        return new Response(JSON.stringify({
+          ok: true,
+          repository: 'harlan-zw/octorun',
+          pullRequestNumber: 33,
+          report: buildActionableReport(headSha, baseSha),
+          proofScript: 'import { readFileSync } from "node:fs"; const src = readFileSync("auth.ts", "utf8"); if (!src.includes("startsWith")) process.exit(1);',
+        }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+
+    const result = await runActionFromEnv({
+      GITHUB_TOKEN: 'ghs_readonly',
+      GITHUB_EVENT_PATH: eventPath,
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_WORKSPACE: dir,
+      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_PROOF_MODE: 'node-permission',
+      INPUT_DRY_RUN: 'true',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://vstoken.actions.githubusercontent.com/oidc?api-version=2.0',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'actions-request-token',
+    }, { fetch: mock.fetch })
+
+    expect(result._tag).toBe('Ok')
+    expect(oidcRequests).toHaveLength(1)
+    expect(oidcRequests[0]?.auth).toBe('Bearer actions-request-token')
+    expect(new URL(oidcRequests[0]!.url).searchParams.get('audience')).toBe('https://octorun-relay.example.workers.dev')
+    expect(relayPayloads).toHaveLength(1)
+    expect(relayPayloads[0]?.proofEnabled).toBe(true)
+    expect(mock.relayRequests.at(-1)?.auth).toBe('Bearer hdr.payload.sig')
+    if (result._tag === 'Ok') {
+      expect(result.value.report?.proof?.status).toBe('Passed')
+      expect(result.value.report?.proof?.sandboxMode).toBe('node-permission')
+      expect(result.value.report?.findings[0]?.evidenceKind).toBe('proof')
+    }
+  })
 })

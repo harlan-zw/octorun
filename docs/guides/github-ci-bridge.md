@@ -95,7 +95,7 @@ Use this mode only for private repositories where all pull request authors are t
 
 ```yaml
 - name: Run Octorun review
-  uses: harlan-zw/octorun@v0.2.5
+  uses: harlan-zw/octorun@v0.3.0
   with:
     provider: claude
     model: claude-opus-5-5

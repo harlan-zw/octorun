@@ -1,0 +1,64 @@
+name: Octorun Reusable Review
+
+on:
+  workflow_call:
+    inputs:
+      relay-url:
+        description: URL of the Octorun bridge relay.
+        required: true
+        type: string
+      model:
+        description: Optional model identifier passed to the bridge worker.
+        required: false
+        default: claude-opus-5-5
+        type: string
+      proof-mode:
+        description: Sandboxed runner-side proof mode (off, node-permission, or bwrap).
+        required: false
+        default: node-permission
+        type: string
+      fail-on-actionable:
+        description: Fail the job when actionable findings are reported.
+        required: false
+        default: false
+        type: boolean
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+    secrets:
+      OCTORUN_CLIENT_TOKEN:
+        description: Optional static relay client token when not using GitHub Actions OIDC.
+        required: false
+
+jobs:
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    steps:
+      - name: Checkout pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run Octorun review
+        uses: harlan-zw/octorun@v0.3.0
+        with:
+          model: ${{ inputs.model }}
+          relay-url: ${{ inputs.relay-url }}
+          relay-mode: job
+          proof-mode: ${{ inputs.proof-mode }}
+          fail-on-actionable: ${{ inputs.fail-on-actionable }}
+          oidc-audience: ${{ inputs.oidc-audience }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}

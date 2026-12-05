@@ -1,11 +1,27 @@
+import type {
+  BridgeCapability,
+  BridgeProviderStatus,
+  ConversationJobRequestPayload,
+  OpenAIChatRequest,
+  RelayFrame,
+  ReviewJobRequestPayload,
+} from '../../src/bridge-protocol.ts'
+import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
+import type { VerifiedOidcIdentity } from './oidc.ts'
 import { DurableObject } from 'cloudflare:workers'
+import {
+  formatOpenAIError,
+  parseBridgeCapabilities,
+  parseBridgeProviderStatuses,
+  parseConversationJobRequestPayload,
+  parseOpenAIChatRequest,
+  parseReviewJobRequestPayload,
+  parseWorkerFrame,
+} from '../../src/bridge-protocol.ts'
+import { buildOidcPolicy, looksLikeJwt, verifyGitHubOidcJwt } from './oidc.ts'
 
-export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
-export interface JsonObject { [key: string]: JsonValue }
-
-export type Result<T, E>
-  = | { _tag: 'Ok', value: T }
-    | { _tag: 'Err', error: E }
+export type { BridgeCapability, BridgeProviderKind, BridgeProviderStatus, ConversationJobRequestPayload, ReviewJobRequestPayload } from '../../src/bridge-protocol.ts'
+export type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 
 const ok = <T>(value: T): Result<T, never> => ({ _tag: 'Ok', value })
 const err = <E>(error: E): Result<never, E> => ({ _tag: 'Err', error })
@@ -14,46 +30,16 @@ export interface Env {
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
   OCTORUN_CLIENT_TOKEN?: string
   OCTORUN_BRIDGE_SECRET?: string
+  OCTORUN_OIDC_ALLOWED_OWNERS?: string
+  OCTORUN_OIDC_ALLOWED_REPOS?: string
+  OCTORUN_OIDC_AUDIENCE?: string
+  OCTORUN_OIDC_ISSUER?: string
+  OCTORUN_OIDC_JWKS_URL?: string
   WAIT_FOR_WORKER_MS?: string
   JOB_TIMEOUT_MS?: string
   FALLBACK_BASE_URL?: string
   FALLBACK_API_KEY?: string
   FALLBACK_MODEL?: string
-}
-
-export type BridgeProviderKind = 'claude' | 'codex' | 'agy' | 'acp' | 'ollama' | 'http'
-
-export type BridgeCapability = 'chat' | 'review-job'
-
-export interface BridgeProviderStatus {
-  kind: BridgeProviderKind
-  id: string
-  ready: boolean
-  detail?: string
-}
-
-export interface ReviewJobRequestPayload {
-  repository: string
-  pullRequestNumber: number
-  headSha: string
-  baseSha: string
-  snapshot: JsonValue
-  repoContext?: JsonValue
-  projectValues?: JsonValue
-  useGate?: boolean
-  full?: boolean
-  model?: string
-}
-
-export interface ConversationJobRequestPayload {
-  repository: string
-  pullRequestNumber: number
-  headSha: string
-  baseSha: string
-  snapshot: JsonValue
-  conversation: JsonObject
-  repoContext?: JsonValue
-  model?: string
 }
 
 type WorkerAttachment
@@ -69,34 +55,12 @@ type WorkerAttachment
 
 type AuthenticatedAttachment = Extract<WorkerAttachment, { authenticated: true }>
 
-type WorkerToRelayMessage
-  = | {
-    _tag: 'Hello'
-    token: string
-    workerId: string
-    providerId: string
-    maxConcurrency: number
-    capabilities?: BridgeCapability[]
-    providers?: BridgeProviderStatus[]
-  }
-  | { _tag: 'Ping' }
-  | { _tag: 'Pong' }
-  | { _tag: 'ChatResponse', jobId: string, status: number, body: JsonValue }
-  | { _tag: 'ReviewJobResponse', jobId: string, status: number, body: JsonValue }
-  | { _tag: 'ConversationJobResponse', jobId: string, status: number, body: JsonValue }
-
-type RelayToWorkerMessage
-  = | { _tag: 'Welcome', workerId: string }
-    | { _tag: 'Pong' }
-    | { _tag: 'ChatRequest', jobId: string, body: JsonObject }
-    | { _tag: 'ChatCancel', jobId: string }
-    | { _tag: 'ReviewJobRequest', jobId: string, payload: ReviewJobRequestPayload }
-    | { _tag: 'ConversationJobRequest', jobId: string, payload: ConversationJobRequestPayload }
-    | { _tag: 'JobCancel', jobId: string }
-    | { _tag: 'Error', message: string }
+type JobAuthIdentity
+  = | { _tag: 'StaticToken' }
+    | VerifiedOidcIdentity
 
 type DispatchRequest
-  = | { _tag: 'Chat', body: JsonObject }
+  = | { _tag: 'Chat', body: OpenAIChatRequest }
     | { _tag: 'ReviewJob', payload: ReviewJobRequestPayload }
     | { _tag: 'ConversationJob', payload: ConversationJobRequestPayload }
 
@@ -178,107 +142,6 @@ function parseBearerToken(header: string | null): string | null {
   return match?.[1] ?? null
 }
 
-const BRIDGE_PROVIDER_KINDS = new Set<BridgeProviderKind>(['claude', 'codex', 'agy', 'acp', 'ollama', 'http'])
-const BRIDGE_CAPABILITIES = new Set<BridgeCapability>(['chat', 'review-job'])
-const COMMIT_SHA_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i
-
-function parseCapabilities(raw: unknown): Result<BridgeCapability[], string> {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 8)
-    return err('Hello capabilities must be an array of 1 to 8 entries.')
-  const result: BridgeCapability[] = []
-  for (const item of raw) {
-    if (typeof item !== 'string' || !BRIDGE_CAPABILITIES.has(item as BridgeCapability))
-      return err('Invalid Hello capabilities list.')
-    if (!result.includes(item as BridgeCapability))
-      result.push(item as BridgeCapability)
-  }
-  return ok(result)
-}
-
-function parseBridgeProviderStatuses(raw: unknown): Result<BridgeProviderStatus[], string> {
-  if (!Array.isArray(raw) || raw.length > 16)
-    return err('Bridge providers must be an array of at most 16 entries.')
-  const parsed: BridgeProviderStatus[] = []
-  for (const item of raw) {
-    if (!isPlainObject(item)
-      || typeof item.kind !== 'string'
-      || !BRIDGE_PROVIDER_KINDS.has(item.kind as BridgeProviderKind)
-      || !isNonEmptyString(item.id)
-      || item.id.length > 128
-      || typeof item.ready !== 'boolean'
-      || (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 512))) {
-      return err('Invalid bridge provider status entry.')
-    }
-    parsed.push({
-      kind: item.kind as BridgeProviderKind,
-      id: item.id,
-      ready: item.ready,
-      ...(item.detail !== undefined ? { detail: item.detail } : {}),
-    })
-  }
-  return ok(parsed)
-}
-
-function parseReviewJobRequestPayload(raw: JsonObject): Result<ReviewJobRequestPayload, string> {
-  if (!isNonEmptyString(raw.repository) || raw.repository.length > 200 || !/^[^/\s]+\/[^/\s]+$/.test(raw.repository))
-    return err('Review job requires a valid owner/repository.')
-  if (typeof raw.pullRequestNumber !== 'number' || !Number.isSafeInteger(raw.pullRequestNumber) || raw.pullRequestNumber < 1 || raw.pullRequestNumber > 10_000_000)
-    return err('Review job requires a positive pullRequestNumber.')
-  if (typeof raw.headSha !== 'string' || !COMMIT_SHA_PATTERN.test(raw.headSha) || typeof raw.baseSha !== 'string' || !COMMIT_SHA_PATTERN.test(raw.baseSha))
-    return err('Review job requires valid headSha and baseSha commit digests.')
-  if (raw.snapshot === undefined)
-    return err('Review job requires a JSON snapshot.')
-  if (raw.useGate !== undefined && typeof raw.useGate !== 'boolean')
-    return err('Review job useGate must be a boolean.')
-  if (raw.full !== undefined && typeof raw.full !== 'boolean')
-    return err('Review job full must be a boolean.')
-  if (raw.model !== undefined && (!isNonEmptyString(raw.model) || raw.model.length > 200))
-    return err('Review job model must be a non-empty string.')
-  return ok({
-    repository: raw.repository,
-    pullRequestNumber: raw.pullRequestNumber,
-    headSha: raw.headSha,
-    baseSha: raw.baseSha,
-    snapshot: raw.snapshot,
-    ...(raw.repoContext !== undefined ? { repoContext: raw.repoContext } : {}),
-    ...(raw.projectValues !== undefined ? { projectValues: raw.projectValues } : {}),
-    ...(raw.useGate !== undefined ? { useGate: raw.useGate } : {}),
-    ...(raw.full !== undefined ? { full: raw.full } : {}),
-    ...(raw.model !== undefined ? { model: raw.model } : {}),
-  })
-}
-
-function parseConversationJobRequestPayload(raw: JsonObject): Result<ConversationJobRequestPayload, string> {
-  if (!isNonEmptyString(raw.repository) || raw.repository.length > 200 || !/^[^/\s]+\/[^/\s]+$/.test(raw.repository))
-    return err('Conversation job requires a valid owner/repository.')
-  if (typeof raw.pullRequestNumber !== 'number' || !Number.isSafeInteger(raw.pullRequestNumber) || raw.pullRequestNumber < 1 || raw.pullRequestNumber > 10_000_000)
-    return err('Conversation job requires a positive pullRequestNumber.')
-  if (typeof raw.headSha !== 'string' || !COMMIT_SHA_PATTERN.test(raw.headSha) || typeof raw.baseSha !== 'string' || !COMMIT_SHA_PATTERN.test(raw.baseSha))
-    return err('Conversation job requires valid headSha and baseSha commit digests.')
-  if (raw.snapshot === undefined)
-    return err('Conversation job requires a JSON snapshot.')
-  if (!isPlainObject(raw.conversation)
-    || typeof raw.conversation.commentId !== 'number'
-    || !Number.isSafeInteger(raw.conversation.commentId)
-    || raw.conversation.commentId < 1
-    || !isNonEmptyString(raw.conversation.question)
-    || raw.conversation.question.length > 8000) {
-    return err('Conversation job requires a conversation object with commentId and question.')
-  }
-  if (raw.model !== undefined && (!isNonEmptyString(raw.model) || raw.model.length > 200))
-    return err('Conversation job model must be a non-empty string.')
-  return ok({
-    repository: raw.repository,
-    pullRequestNumber: raw.pullRequestNumber,
-    headSha: raw.headSha,
-    baseSha: raw.baseSha,
-    snapshot: raw.snapshot,
-    conversation: raw.conversation as JsonObject,
-    ...(raw.repoContext !== undefined ? { repoContext: raw.repoContext } : {}),
-    ...(raw.model !== undefined ? { model: raw.model } : {}),
-  })
-}
-
 function aggregateProviders(lists: Iterable<readonly BridgeProviderStatus[]>): BridgeProviderStatus[] {
   const byKey = new Map<string, BridgeProviderStatus>()
   for (const list of lists) {
@@ -306,7 +169,7 @@ function parseWorkerAttachment(raw: unknown): WorkerAttachment {
     return { authenticated: false }
   if (!isNonEmptyString(raw.workerId) || !isNonEmptyString(raw.providerId) || !isPositiveInteger(raw.maxConcurrency))
     return { authenticated: false }
-  const parsedCaps = raw.capabilities !== undefined ? parseCapabilities(raw.capabilities) : null
+  const parsedCaps = raw.capabilities !== undefined ? parseBridgeCapabilities(raw.capabilities) : null
   const capabilities: BridgeCapability[] = parsedCaps && parsedCaps._tag === 'Ok' ? parsedCaps.value : ['chat']
   const parsedProviders = raw.providers !== undefined ? parseBridgeProviderStatuses(raw.providers) : null
   const providers: BridgeProviderStatus[] = parsedProviders && parsedProviders._tag === 'Ok' ? parsedProviders.value : []
@@ -317,77 +180,6 @@ function parseWorkerAttachment(raw: unknown): WorkerAttachment {
     maxConcurrency: raw.maxConcurrency,
     capabilities,
     providers,
-  }
-}
-
-function parseWorkerMessage(raw: string): Result<WorkerToRelayMessage, string> {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  }
-  catch {
-    return err('Message must be valid JSON.')
-  }
-
-  if (!isPlainObject(parsed) || typeof parsed._tag !== 'string')
-    return err('Message must be a JSON object with a _tag field.')
-
-  switch (parsed._tag) {
-    case 'Hello': {
-      if (typeof parsed.token !== 'string' || parsed.token.length === 0)
-        return err('Hello requires a non-empty token.')
-      if (!isNonEmptyString(parsed.workerId))
-        return err('Hello requires a non-empty workerId.')
-      if (!isNonEmptyString(parsed.providerId))
-        return err('Hello requires a non-empty providerId.')
-      if (!isPositiveInteger(parsed.maxConcurrency))
-        return err('Hello requires a positive integer maxConcurrency.')
-      let capabilities: BridgeCapability[] | undefined
-      if (parsed.capabilities !== undefined) {
-        const parsedCaps = parseCapabilities(parsed.capabilities)
-        if (parsedCaps._tag === 'Err')
-          return parsedCaps
-        capabilities = parsedCaps.value
-      }
-      let providers: BridgeProviderStatus[] | undefined
-      if (parsed.providers !== undefined) {
-        const parsedProviders = parseBridgeProviderStatuses(parsed.providers)
-        if (parsedProviders._tag === 'Err')
-          return parsedProviders
-        providers = parsedProviders.value
-      }
-      return ok({
-        _tag: 'Hello',
-        token: parsed.token,
-        workerId: parsed.workerId,
-        providerId: parsed.providerId,
-        maxConcurrency: parsed.maxConcurrency,
-        ...(capabilities !== undefined ? { capabilities } : {}),
-        ...(providers !== undefined ? { providers } : {}),
-      })
-    }
-    case 'Ping':
-      return ok({ _tag: 'Ping' })
-    case 'Pong':
-      return ok({ _tag: 'Pong' })
-    case 'ChatResponse':
-    case 'ReviewJobResponse':
-    case 'ConversationJobResponse': {
-      if (!isNonEmptyString(parsed.jobId))
-        return err(`${parsed._tag} requires a non-empty jobId.`)
-      if (typeof parsed.status !== 'number' || !Number.isInteger(parsed.status) || parsed.status < 100 || parsed.status > 599)
-        return err(`${parsed._tag} requires a valid HTTP status code.`)
-      if (parsed.body === undefined)
-        return err(`${parsed._tag} requires a body field.`)
-      return ok({
-        _tag: parsed._tag,
-        jobId: parsed.jobId,
-        status: parsed.status,
-        body: parsed.body as JsonValue,
-      })
-    }
-    default:
-      return err(`Unknown message tag: ${parsed._tag}`)
   }
 }
 
@@ -485,16 +277,6 @@ async function readBoundedJsonObject(request: Request, maxBytes: number): Promis
   return ok(parsed as JsonObject)
 }
 
-function validateChatRequestBody(body: JsonObject): Result<JsonObject, string> {
-  if (!isNonEmptyString(body.model))
-    return err('Chat request requires a non-empty model name.')
-  if (!Array.isArray(body.messages) || body.messages.length === 0)
-    return err('Chat request requires a non-empty messages array.')
-  if (body.stream !== undefined && body.stream !== false)
-    return err('Streaming chat completions are not supported by the relay.')
-  return ok(body)
-}
-
 function jsonResponse(body: JsonValue, status: number, extraHeaders?: Record<string, string>): Response {
   const headers = new Headers(extraHeaders)
   headers.set('content-type', 'application/json; charset=utf-8')
@@ -502,7 +284,7 @@ function jsonResponse(body: JsonValue, status: number, extraHeaders?: Record<str
 }
 
 function errorResponse(status: number, type: string, message: string, extraHeaders?: Record<string, string>): Response {
-  return jsonResponse({ error: { message, type } }, status, extraHeaders)
+  return jsonResponse(formatOpenAIError(message, type) as unknown as JsonValue, status, extraHeaders)
 }
 
 function chatResultToResponse(status: number, body: JsonValue): Response {
@@ -530,7 +312,7 @@ function safeClose(ws: WebSocket, code: number, reason: string): void {
   }
 }
 
-function sendMessage(ws: WebSocket, message: RelayToWorkerMessage): boolean {
+function sendMessage(ws: WebSocket, message: RelayFrame): boolean {
   try {
     ws.send(JSON.stringify(message))
     return true
@@ -583,13 +365,13 @@ export class BridgeRelay extends DurableObject<Env> {
     if (url.pathname === '/v1/jobs/review') {
       if (request.method !== 'POST')
         return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'POST' })
-      return this.handleReviewJob(request)
+      return this.handleJobDispatch(request, 'review')
     }
 
     if (url.pathname === '/v1/jobs/conversation') {
       if (request.method !== 'POST')
         return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'POST' })
-      return this.handleConversationJob(request)
+      return this.handleJobDispatch(request, 'conversation')
     }
 
     return errorResponse(404, 'not_found', 'Not found.')
@@ -598,11 +380,11 @@ export class BridgeRelay extends DurableObject<Env> {
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const raw = typeof message === 'string' ? message : textDecoder.decode(message)
     const attachment = parseWorkerAttachment(ws.deserializeAttachment())
-    const parsed = parseWorkerMessage(raw)
+    const parsed = parseWorkerFrame(raw)
 
     if (!attachment.authenticated) {
       if (parsed._tag === 'Err' || parsed.value._tag !== 'Hello') {
-        const reason = parsed._tag === 'Err' ? parsed.error : 'Expected Hello handshake.'
+        const reason = parsed._tag === 'Err' ? parsed.error.message : 'Expected Hello handshake.'
         sendMessage(ws, { _tag: 'Error', message: reason })
         safeClose(ws, UNAUTHORIZED_CLOSE_CODE, reason)
         return
@@ -693,6 +475,41 @@ export class BridgeRelay extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client })
   }
 
+  private async authenticateJobRequest(request: Request): Promise<Result<JobAuthIdentity, Response>> {
+    const bearer = parseBearerToken(request.headers.get('authorization'))
+    if (!bearer)
+      return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
+
+    const expectedToken = this.env.OCTORUN_CLIENT_TOKEN ?? ''
+    if (expectedToken && await timingSafeTokenEqual(bearer, expectedToken))
+      return ok({ _tag: 'StaticToken' })
+
+    const oidcPolicy = buildOidcPolicy({
+      ...(this.env.OCTORUN_OIDC_ALLOWED_OWNERS ? { allowedOwners: this.env.OCTORUN_OIDC_ALLOWED_OWNERS } : {}),
+      ...(this.env.OCTORUN_OIDC_ALLOWED_REPOS ? { allowedRepos: this.env.OCTORUN_OIDC_ALLOWED_REPOS } : {}),
+      ...(this.env.OCTORUN_OIDC_AUDIENCE ? { audience: this.env.OCTORUN_OIDC_AUDIENCE } : {}),
+      ...(this.env.OCTORUN_OIDC_ISSUER ? { issuer: this.env.OCTORUN_OIDC_ISSUER } : {}),
+      ...(this.env.OCTORUN_OIDC_JWKS_URL ? { jwksUrl: this.env.OCTORUN_OIDC_JWKS_URL } : {}),
+      requestOrigin: new URL(request.url).origin,
+    })
+
+    if (oidcPolicy && looksLikeJwt(bearer)) {
+      const verified = await verifyGitHubOidcJwt({
+        token: bearer,
+        policy: oidcPolicy,
+      })
+      if (verified._tag === 'Ok')
+        return ok(verified.value)
+      if (verified.error._tag === 'Forbidden')
+        return err(errorResponse(403, 'authorization_error', verified.error.message))
+      if (verified.error._tag === 'JwksUnavailable')
+        return err(errorResponse(503, 'service_unavailable', verified.error.message))
+      return err(errorResponse(401, 'authentication_error', verified.error.message))
+    }
+
+    return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
+  }
+
   private async handleChatCompletions(request: Request): Promise<Response> {
     const bearer = parseBearerToken(request.headers.get('authorization'))
     const expectedToken = this.env.OCTORUN_CLIENT_TOKEN ?? ''
@@ -705,15 +522,14 @@ export class BridgeRelay extends DurableObject<Env> {
         case 'PayloadTooLarge':
           return errorResponse(413, 'invalid_request_error', 'Request body exceeds 2 MiB limit.')
         case 'InvalidJson':
-          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
         case 'ReadFailed':
           return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
       }
     }
 
-    const validatedBody = validateChatRequestBody(bodyResult.value)
+    const validatedBody = parseOpenAIChatRequest(bodyResult.value)
     if (validatedBody._tag === 'Err')
-      return errorResponse(400, 'invalid_request_error', validatedBody.error)
+      return errorResponse(400, 'invalid_request_error', validatedBody.error.message)
 
     const waitMs = parsePositiveInt(this.env.WAIT_FOR_WORKER_MS, DEFAULT_WAIT_FOR_WORKER_MS)
     const jobTimeoutMs = parsePositiveInt(this.env.JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
@@ -724,7 +540,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (dispatched === null) {
       if (request.signal.aborted)
         return errorResponse(499, 'client_closed_request', 'Client closed the request before dispatch.')
-      return this.handleNoWorkerAvailable(validatedBody.value, jobTimeoutMs, request.signal)
+      return this.handleNoWorkerAvailable(validatedBody.value as unknown as JsonObject, jobTimeoutMs, request.signal)
     }
 
     const outcome = await dispatched
@@ -740,11 +556,10 @@ export class BridgeRelay extends DurableObject<Env> {
     }
   }
 
-  private async handleReviewJob(request: Request): Promise<Response> {
-    const bearer = parseBearerToken(request.headers.get('authorization'))
-    const expectedToken = this.env.OCTORUN_CLIENT_TOKEN ?? ''
-    if (!bearer || !(await timingSafeTokenEqual(bearer, expectedToken)))
-      return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
+  private async handleJobDispatch(request: Request, kind: 'review' | 'conversation'): Promise<Response> {
+    const auth = await this.authenticateJobRequest(request)
+    if (auth._tag === 'Err')
+      return auth.error
 
     const bodyResult = await readBoundedJsonObject(request, MAX_BODY_BYTES)
     if (bodyResult._tag === 'Err') {
@@ -752,73 +567,41 @@ export class BridgeRelay extends DurableObject<Env> {
         case 'PayloadTooLarge':
           return errorResponse(413, 'invalid_request_error', 'Request body exceeds 2 MiB limit.')
         case 'InvalidJson':
-          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
         case 'ReadFailed':
           return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
       }
     }
 
-    const validatedPayload = parseReviewJobRequestPayload(bodyResult.value)
-    if (validatedPayload._tag === 'Err')
-      return errorResponse(400, 'invalid_request_error', validatedPayload.error)
+    let dispatchRequest: DispatchRequest
+    let payloadRepository: string
+    if (kind === 'review') {
+      const validated = parseReviewJobRequestPayload(bodyResult.value)
+      if (validated._tag === 'Err')
+        return errorResponse(400, 'invalid_request_error', validated.error.message)
+      payloadRepository = validated.value.repository
+      dispatchRequest = { _tag: 'ReviewJob', payload: validated.value }
+    }
+    else {
+      const validated = parseConversationJobRequestPayload(bodyResult.value)
+      if (validated._tag === 'Err')
+        return errorResponse(400, 'invalid_request_error', validated.error.message)
+      payloadRepository = validated.value.repository
+      dispatchRequest = { _tag: 'ConversationJob', payload: validated.value }
+    }
 
-    const waitMs = parsePositiveInt(this.env.WAIT_FOR_WORKER_MS, DEFAULT_WAIT_FOR_WORKER_MS)
-    const jobTimeoutMs = parsePositiveInt(this.env.JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
-    const waitDeadline = Date.now() + waitMs
-
-    const dispatched = await this.acquireAndDispatch({ _tag: 'ReviewJob', payload: validatedPayload.value }, 'review-job', waitDeadline, jobTimeoutMs, request.signal)
-
-    if (dispatched === null) {
-      if (request.signal.aborted)
-        return errorResponse(499, 'client_closed_request', 'Client closed the request before dispatch.')
+    if (auth.value._tag === 'Oidc' && auth.value.repository.toLowerCase() !== payloadRepository.toLowerCase()) {
       return errorResponse(
-        503,
-        'worker_unavailable',
-        'No local Octorun review worker is online.',
-        { 'retry-after': RETRY_AFTER_SECONDS },
+        403,
+        'authorization_error',
+        `OIDC token repository ${auth.value.repository} does not match job payload repository ${payloadRepository}.`,
       )
     }
 
-    const outcome = await dispatched
-    switch (outcome._tag) {
-      case 'Completed':
-        return chatResultToResponse(outcome.status, outcome.body)
-      case 'TimedOut':
-        return errorResponse(504, 'timeout_error', 'Bridge worker timed out before responding.')
-      case 'ClientAborted':
-        return errorResponse(499, 'client_closed_request', 'Client closed the request.')
-      case 'WorkerDisconnected':
-        return errorResponse(502, 'bad_gateway', `Bridge worker disconnected: ${outcome.reason}`)
-    }
-  }
-
-  private async handleConversationJob(request: Request): Promise<Response> {
-    const bearer = parseBearerToken(request.headers.get('authorization'))
-    const expectedToken = this.env.OCTORUN_CLIENT_TOKEN ?? ''
-    if (!bearer || !(await timingSafeTokenEqual(bearer, expectedToken)))
-      return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
-
-    const bodyResult = await readBoundedJsonObject(request, MAX_BODY_BYTES)
-    if (bodyResult._tag === 'Err') {
-      switch (bodyResult.error._tag) {
-        case 'PayloadTooLarge':
-          return errorResponse(413, 'invalid_request_error', 'Request body exceeds 2 MiB limit.')
-        case 'InvalidJson':
-          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
-        case 'ReadFailed':
-          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
-      }
-    }
-
-    const validatedPayload = parseConversationJobRequestPayload(bodyResult.value)
-    if (validatedPayload._tag === 'Err')
-      return errorResponse(400, 'invalid_request_error', validatedPayload.error)
-
     const waitMs = parsePositiveInt(this.env.WAIT_FOR_WORKER_MS, DEFAULT_WAIT_FOR_WORKER_MS)
     const jobTimeoutMs = parsePositiveInt(this.env.JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
     const waitDeadline = Date.now() + waitMs
 
-    const dispatched = await this.acquireAndDispatch({ _tag: 'ConversationJob', payload: validatedPayload.value }, 'review-job', waitDeadline, jobTimeoutMs, request.signal)
+    const dispatched = await this.acquireAndDispatch(dispatchRequest, 'review-job', waitDeadline, jobTimeoutMs, request.signal)
 
     if (dispatched === null) {
       if (request.signal.aborted)
@@ -885,10 +668,10 @@ export class BridgeRelay extends DurableObject<Env> {
     signal: AbortSignal,
   ): Promise<JobOutcome> | null {
     const jobId = crypto.randomUUID()
-    const cancelMessage: RelayToWorkerMessage = dispatchRequest._tag === 'Chat'
+    const cancelMessage: RelayFrame = dispatchRequest._tag === 'Chat'
       ? { _tag: 'ChatCancel', jobId }
       : { _tag: 'JobCancel', jobId }
-    const requestMessage: RelayToWorkerMessage = dispatchRequest._tag === 'Chat'
+    const requestMessage: RelayFrame = dispatchRequest._tag === 'Chat'
       ? { _tag: 'ChatRequest', jobId, body: dispatchRequest.body }
       : dispatchRequest._tag === 'ReviewJob'
         ? { _tag: 'ReviewJobRequest', jobId, payload: dispatchRequest.payload }
