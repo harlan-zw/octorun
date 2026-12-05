@@ -31,7 +31,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Run read-only Octorun review
-        uses: harlan-zw/octorun@v0.2.4
+        uses: harlan-zw/octorun@v0.2.5
         with:
           model: gpt-5
           relay-url: ${{ vars.OCTORUN_RELAY_URL }}
