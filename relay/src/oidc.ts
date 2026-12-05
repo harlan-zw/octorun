@@ -172,13 +172,21 @@ async function fetchJwksKeys(
   try {
     response = await fetchFn(jwksUrl, {
       method: 'GET',
-      headers: { accept: 'application/json' },
-      redirect: 'error',
+      headers: {
+        'accept': 'application/json',
+        'user-agent': 'octorun-relay',
+      },
+      // Cloudflare Workers fetch rejects redirect: 'error'; use 'manual' and reject 3xx responses explicitly.
+      redirect: 'manual',
     })
   }
-  catch {
-    return err({ _tag: 'JwksUnavailable', message: 'Failed to fetch OIDC signing keys.' })
+  catch (cause) {
+    const detail = cause instanceof Error && cause.message ? ` (${cause.message})` : ''
+    return err({ _tag: 'JwksUnavailable', message: `Failed to fetch OIDC signing keys${detail}.` })
   }
+
+  if (response.status >= 300 && response.status < 400)
+    return err({ _tag: 'JwksUnavailable', message: `OIDC JWKS endpoint redirected unexpectedly (HTTP ${response.status}).` })
 
   if (!response.ok)
     return err({ _tag: 'JwksUnavailable', message: `OIDC JWKS endpoint returned HTTP ${response.status}.` })
