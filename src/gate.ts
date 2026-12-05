@@ -106,7 +106,6 @@ Propose an indexed or bounded query alternative for every credible finding.`,
 export const SPECIALIZED_CHECK_IDS = Object.keys(COMPILED_SPECIALIZED_CHECKS) as SpecializedCheckId[]
 
 const PROSE_FILE_PATTERN = /(?:^|\/)(?:[^/]+\.(?:md|mdx|txt|rst)|LICENSE[^/]*|CHANGELOG[^/]*)$/i
-const PROSE_DIRECTORY_PATTERN = /^docs\//
 const REPOSITORY_POLICY_PATTERN = /^(?:docs\/)?CODEOWNERS$|(?:^|\/)\.gitattributes$|^\.gitmodules$/
 const CONFIG_OR_SCHEMA_PATTERN = /(?:^|\/)(?:package\.json|tsconfig[^/]*\.json|wrangler\.[^/]+|schema\.[^/]+|\.octorun\.ya?ml)$|migrations?\//i
 const FEAT_TITLE_PATTERN = /^(?:feat|refactor)(?:\([^)]+\))?!?:/i
@@ -118,7 +117,7 @@ export function isProtectedGatePath(path: string): boolean {
 export function isProseGatePath(path: string): boolean {
   if (isProtectedGatePath(path))
     return false
-  return PROSE_FILE_PATTERN.test(path) || PROSE_DIRECTORY_PATTERN.test(path)
+  return PROSE_FILE_PATTERN.test(path)
 }
 
 function touchedPaths(file: GateFileInput): string[] {
