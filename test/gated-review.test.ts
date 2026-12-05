@@ -15,6 +15,7 @@ async function runGatedScenario(options: {
   snapshot: ReviewSnapshot
   gate: RepoGateConfig
   checks?: RepoCheckConfig[]
+  ignorePaths?: string[]
   onGenerate: (systemPrompt: string) => string
 }) {
   const publishedEffects: unknown[] = []
@@ -40,7 +41,7 @@ async function runGatedScenario(options: {
       loadRepoContext: async () => ok({
         config: {
           ...DEFAULT_REPO_CONFIG,
-          review: { ...DEFAULT_REPO_CONFIG.review, roles: ['correctness'], mergeRisk: DEFAULT_MERGE_RISK_POLICY },
+          review: { ...DEFAULT_REPO_CONFIG.review, roles: ['correctness'], ignorePaths: options.ignorePaths ?? [], mergeRisk: DEFAULT_MERGE_RISK_POLICY },
           gate: options.gate,
           checks: options.checks ?? [],
         },
@@ -340,5 +341,30 @@ describe('gatedReviewPreset end-to-end orchestration', () => {
     expect(result.prompts.length).toBeGreaterThan(0)
     expect(result.report.plan?.skippedByGate).toBe(false)
     expect(result.report.plan?.checksRun).toEqual(['adversarial'])
+  })
+
+  it('keeps renamed source files in review when only destination matches ignorePaths', async () => {
+    const result = await runGatedScenario({
+      snapshot: {
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+        title: 'refactor: move store helper',
+        body: '',
+        files: [{
+          path: 'src/dist/query.ts',
+          previousPath: 'src/store.ts',
+          status: 'renamed',
+          truncated: false,
+          additions: 5,
+          deletions: 1,
+          patch: '@@ -1,2 +1,4 @@\n export function queryAll(db: any) {\n+  return db.prepare("SELECT * FROM runs").all()\n }\n',
+        }],
+      },
+      gate: { ...DEFAULT_REPO_GATE_CONFIG, enabled: true, directionMode: 'off' },
+      checks: [{ id: 'd1-queries', paths: ['src/store.ts'], mode: 'live', always: false, metrics: ['rows-read'] }],
+      ignorePaths: ['**/dist/**'],
+      onGenerate: () => JSON.stringify({ findings: [] }),
+    })
+    expect(result.report.plan?.checksRun).toEqual(['adversarial', 'd1-queries'])
   })
 })

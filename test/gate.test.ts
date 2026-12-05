@@ -33,6 +33,17 @@ describe('pr gate planner and .octorun.yaml gate/checks config', () => {
     expect(agentsPlan.skipAll).toBe(false)
     expect(agentsPlan.stage2.map(check => check.id)).toEqual(['adversarial'])
     expect(agentsPlan.mergeProofEligible).toBe(true)
+
+    const docsCodePlan = planPullRequestReview({
+      headSha: HEAD_SHA,
+      title: 'docs: add executable example under docs',
+      files: [{ path: 'docs/examples/session.ts', status: 'added', additions: 20, deletions: 0 }],
+      gate: { ...DEFAULT_REPO_GATE_CONFIG, enabled: true },
+      checks: [],
+      mergeRiskPolicy: DEFAULT_MERGE_RISK_POLICY,
+    })
+    expect(docsCodePlan.skipAll).toBe(false)
+    expect(docsCodePlan.stage2.map(check => check.id)).toEqual(['sanity'])
   })
 
   it('schedules sanity for tiny isolated fixes without granting mergeProofEligible', () => {

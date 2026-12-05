@@ -1,5 +1,6 @@
 name: Publish
 on:
+  workflow_dispatch:
   push:
     tags: ['v*']
 permissions:
@@ -24,4 +25,6 @@ jobs:
       - run: node --experimental-strip-types scripts/check-release.ts
       - run: pnpm check
       - run: pnpm pack --out octorun.tgz
-      - run: npm publish octorun.tgz --provenance --access public
+      - name: Publish to npm
+        if: vars.NPM_PUBLISH_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+        run: npm publish octorun.tgz --provenance --access public

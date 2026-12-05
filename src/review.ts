@@ -1045,6 +1045,13 @@ function parsePlannedReviewInput(value: unknown): Result<PlannedReviewInput> {
   })
 }
 
+function isIgnoredReviewFile(file: { path: string, previousPath?: string }, ignorePatterns: readonly string[]): boolean {
+  if (ignorePatterns.length === 0)
+    return false
+  const matches = (path: string) => ignorePatterns.some(pattern => matchesGlob(pattern, path))
+  return matches(file.path) && (file.previousPath === undefined || matches(file.previousPath))
+}
+
 function directionEvidence(snapshot: ReviewSelection) {
   let remainingPatchChars = 24_000
   const files = snapshot.files.map((file) => {
@@ -1220,7 +1227,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     const repoContext = loadedRepo.value
     const ignorePatterns = repoContext?.config.review.ignorePaths ?? []
     const files = (ignorePatterns.length > 0
-      ? input.snapshot.files.filter(file => !ignorePatterns.some(pattern => matchesGlob(pattern, file.path)))
+      ? input.snapshot.files.filter(file => !isIgnoredReviewFile(file, ignorePatterns))
       : input.snapshot.files
     ).map((file) => {
       const deltas = file.additions !== undefined && file.deletions !== undefined
@@ -1310,7 +1317,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     const repoContext = loadedRepo.value
     const ignorePatterns = repoContext?.config.review.ignorePaths ?? []
     const filteredSnapshot: ReviewSelection = ignorePatterns.length > 0
-      ? { ...input.snapshot, files: input.snapshot.files.filter(file => !ignorePatterns.some(pattern => matchesGlob(pattern, file.path))) }
+      ? { ...input.snapshot, files: input.snapshot.files.filter(file => !isIgnoredReviewFile(file, ignorePatterns)) }
       : input.snapshot
     if (!filteredSnapshot.files.some(file => file.patch))
       return { _tag: 'Succeeded', output: { candidates: [], reviewers: 0 }, usage: zeroUsage() }
@@ -1371,7 +1378,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     const repoContext = loadedRepo.value
     const ignorePatterns = repoContext?.config.review.ignorePaths ?? []
     const filteredSnapshot: ReviewSelection = ignorePatterns.length > 0
-      ? { ...input.snapshot, files: input.snapshot.files.filter(file => !ignorePatterns.some(pattern => matchesGlob(pattern, file.path))) }
+      ? { ...input.snapshot, files: input.snapshot.files.filter(file => !isIgnoredReviewFile(file, ignorePatterns)) }
       : input.snapshot
     if (!filteredSnapshot.files.some(file => file.patch)) {
       return {

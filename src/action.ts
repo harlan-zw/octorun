@@ -863,9 +863,11 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
   const loadedRepo = await loadTrustedRepoContext(path => client.readFile(options.repository, path, defaultSha))
   if (loadedRepo._tag === 'Err')
     return loadedRepo
-  const useGate = options.useGate === true
+  const useGate = options.full !== true && (
+    options.useGate === true
     || loadedRepo.value.config.gate?.enabled === true
     || (loadedRepo.value.config.checks?.length ?? 0) > 0
+  )
   const postToGitHub = options.postToGitHub !== false
 
   if (isJobDispatch && jobUrl && relayToken) {
@@ -879,9 +881,13 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     const reviewSnapshot = await snapshotReader.read(options.repository, prTarget, AbortSignal.timeout(30_000))
     if (reviewSnapshot._tag === 'Err')
       return reviewSnapshot
+    const directionMode = loadedRepo.value.config.gate?.directionMode ?? 'shadow'
     const projectValues = await loadTrustedProjectValues(path => client.readFile(options.repository, path, defaultSha))
-    if (projectValues._tag === 'Err')
+    if (projectValues._tag === 'Err' && useGate && directionMode === 'live')
       return projectValues
+    const resolvedProjectValues = projectValues._tag === 'Ok'
+      ? projectValues.value
+      : { valuesSource: 'none', vision: null, agents: null, glossaryBanned: null, adrTitles: [] }
 
     const boundedSnapshot = { ...reviewSnapshot.value, files: [] as ReviewFile[], omittedFiles: reviewSnapshot.value.files.length }
     const payload: ReviewJobRequestPayload = {
@@ -891,7 +897,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       baseSha: snapshot.value.baseSha,
       snapshot: boundedSnapshot as unknown as JsonValue,
       repoContext: loadedRepo.value as unknown as JsonValue,
-      projectValues: projectValues.value as unknown as JsonValue,
+      projectValues: resolvedProjectValues as unknown as JsonValue,
       useGate,
       ...(options.full ? { full: true } : {}),
       ...(options.model?.trim() ? { model: options.model.trim() } : {}),
