@@ -1189,7 +1189,7 @@ async function runConversationAction(options: {
   if (snapshot._tag === 'Err')
     return snapshot
   if (snapshot.value.state === 'closed')
-    return err({ _tag: 'Configuration', message: 'Pull request is closed; skipping reply.' })
+    return skippedActionOutcome(repository, pullRequestNumber, snapshot.value.headSha)
 
   const comments = await client.paginate(repository, `${githubRepositoryPath(repository)}/pulls/${pullRequestNumber}/comments`)
   if (comments._tag === 'Err')
@@ -1511,6 +1511,7 @@ export async function runActionFromEnv(
     const commentUser = commentObj?.user !== undefined ? parseGitHubActor(commentObj.user) : null
     if (payloadAction !== 'created'
       || !isRecord(issueObj?.pull_request)
+      || issueObj.state === 'closed'
       || typeof commentObj?.body !== 'string'
       || senderActor._tag === 'Err'
       || senderActor.value.kind !== 'User'
@@ -1668,12 +1669,18 @@ export async function runActionFromEnv(
     || eventName === 'pull_request_target'
   const workspacePath = isDefaultBranchEvent ? undefined : (firstNonEmpty(env.GITHUB_WORKSPACE) || undefined)
 
+  const skipIfClosedReview = (result: Result<GitHubActionReviewOutcome>): Result<GitHubActionOutcome> => {
+    if (result._tag === 'Err' && result.error._tag === 'Configuration' && result.error.message === 'Pull request is closed; skipping review.')
+      return skippedActionOutcome(repository, pullRequestNumber, payloadHeadSha)
+    return result
+  }
+
   if (relayUrl && relayMode === 'job') {
     const relayToken = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN)
     if (!relayToken)
       return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires OCTORUN_CLIENT_TOKEN.' })
     const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
-    return runGitHubAction({
+    return skipIfClosedReview(await runGitHubAction({
       repository,
       pullRequestNumber,
       token,
@@ -1690,7 +1697,7 @@ export async function runActionFromEnv(
       ...(outputFile ? { outputFile } : {}),
       ...(overrides.fetch ? { fetch: overrides.fetch } : {}),
       ...(overrides.now ? { now: overrides.now } : {}),
-    })
+    }))
   }
 
   const providerEnv: NodeJS.ProcessEnv = {
@@ -1702,7 +1709,7 @@ export async function runActionFromEnv(
   if (provider._tag === 'Err')
     return provider
 
-  return runGitHubAction({
+  return skipIfClosedReview(await runGitHubAction({
     repository,
     pullRequestNumber,
     token,
@@ -1718,7 +1725,7 @@ export async function runActionFromEnv(
     ...(outputFile ? { outputFile } : {}),
     ...(overrides.fetch ? { fetch: overrides.fetch } : {}),
     ...(overrides.now ? { now: overrides.now } : {}),
-  })
+  }))
 }
 
 export type { ReviewFile }
