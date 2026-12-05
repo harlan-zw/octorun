@@ -2,8 +2,10 @@ import type { RelayMode } from './action.ts'
 import type { BridgeProviderKind } from './bridge-protocol.ts'
 import type { InitialProviderConfiguration, InitialRepositoryIdentity, ProofMode } from './config.ts'
 import type { LocalAgentKind } from './local-agents.ts'
+import type { ModelTier } from './model-tier.ts'
 import type { GitHubActionWorkflowMode } from './setup.ts'
 import type { Result } from './types.ts'
+import { parseModelTier } from './model-tier.ts'
 import { err, ok } from './types.ts'
 
 interface CommonOptions { configPath?: string, json: boolean }
@@ -22,16 +24,16 @@ export type CliCommand = CommonOptions & (
   | { _tag: 'Restore', source: string }
   | { _tag: 'Prune', before: string }
   | { _tag: 'Action', dryRun: boolean, failOnActionable: boolean, proofMode: ProofMode, outputFile?: string, publishFile?: string, relayUrl?: string, relayMode?: RelayMode }
-  | { _tag: 'Bridge', relayUrl: string, provider: BridgeProviderKind, providers?: BridgeProviderKind[], noChatProxy: boolean, model?: string, command?: string, baseUrl?: string, workerId?: string, concurrency?: number }
+  | { _tag: 'Bridge', relayUrl: string, provider: BridgeProviderKind, providers?: BridgeProviderKind[], noChatProxy: boolean, model?: string, modelTier?: ModelTier, command?: string, baseUrl?: string, workerId?: string, concurrency?: number }
   | { _tag: 'Relay', host?: string, port?: number, waitMs?: number, fallbackUrl?: string, fallbackModel?: string }
-  | { _tag: 'Setup', mode?: GitHubActionWorkflowMode, relayUrl?: string, repository?: string, model?: string, baseUrl?: string, proofMode?: ProofMode, envFile?: string, workflowFile?: string, writeEnv: boolean, writeWorkflow: boolean }
+  | { _tag: 'Setup', mode?: GitHubActionWorkflowMode, relayUrl?: string, repository?: string, model?: string, modelTier?: ModelTier, baseUrl?: string, proofMode?: ProofMode, envFile?: string, workflowFile?: string, writeEnv: boolean, writeWorkflow: boolean }
   | { _tag: 'Auth', agent?: LocalAgentKind }
-  | { _tag: 'Bench', suite: string, provider: 'http' | 'claude' | 'acp', model?: string, command?: string, baseUrl?: string, markdown: boolean }
+  | { _tag: 'Bench', suite: string, provider: 'http' | 'claude' | 'acp', model?: string, modelTier?: ModelTier, command?: string, baseUrl?: string, markdown: boolean }
   | { _tag: 'Models', query?: string }
 )
 
 const failure = (message: string): Result<never> => err({ _tag: 'Configuration', message })
-const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'providers', 'model', 'base-url', 'command', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before', 'suite', 'query', 'app-name', 'org', 'webhook-url', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay-mode', 'relay', 'worker-id', 'concurrency', 'host', 'port', 'wait-ms', 'fallback-url', 'fallback-model', 'mode', 'env-file', 'workflow-file'])
+const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'providers', 'model', 'model-tier', 'base-url', 'command', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before', 'suite', 'query', 'app-name', 'org', 'webhook-url', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay-mode', 'relay', 'worker-id', 'concurrency', 'host', 'port', 'wait-ms', 'fallback-url', 'fallback-model', 'mode', 'env-file', 'workflow-file'])
 const booleanOptions = new Set(['json', 'help', 'version', 'online', 'manifest', 'enable-write', 'dry-run', 'fail-on-actionable', 'markdown', 'no-chat-proxy', 'write-env', 'write-workflow'])
 const number = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null
 const nonNegativeNumber = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null
@@ -94,11 +96,11 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     drain: [],
     prune: ['before'],
     action: ['dry-run', 'fail-on-actionable', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay-mode'],
-    bridge: ['relay', 'provider', 'providers', 'no-chat-proxy', 'model', 'command', 'base-url', 'worker-id', 'concurrency'],
+    bridge: ['relay', 'provider', 'providers', 'no-chat-proxy', 'model', 'model-tier', 'command', 'base-url', 'worker-id', 'concurrency'],
     relay: ['host', 'port', 'wait-ms', 'fallback-url', 'fallback-model'],
-    setup: ['mode', 'relay', 'repository', 'model', 'base-url', 'proof-mode', 'env-file', 'workflow-file', 'write-env', 'write-workflow'],
+    setup: ['mode', 'relay', 'repository', 'model', 'model-tier', 'base-url', 'proof-mode', 'env-file', 'workflow-file', 'write-env', 'write-workflow'],
     auth: [],
-    bench: ['suite', 'provider', 'model', 'command', 'base-url', 'markdown'],
+    bench: ['suite', 'provider', 'model', 'model-tier', 'command', 'base-url', 'markdown'],
     models: ['query'],
   }
   if (!command || !allowed[command])
@@ -184,6 +186,9 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     const concurrency = values.concurrency !== undefined ? number(values.concurrency) : undefined
     if (values.concurrency !== undefined && (!concurrency || concurrency > 64))
       return failure('bridge --concurrency must be an integer between 1 and 64.')
+    const parsedTier = values['model-tier'] !== undefined ? parseModelTier(values['model-tier']) : undefined
+    if (parsedTier && parsedTier._tag === 'Err')
+      return parsedTier
     return ok({
       ...common,
       _tag: 'Bridge',
@@ -192,6 +197,7 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
       ...(providersList ? { providers: providersList } : {}),
       noChatProxy: flags.has('no-chat-proxy'),
       ...(values.model ? { model: values.model } : {}),
+      ...(parsedTier && parsedTier._tag === 'Ok' ? { modelTier: parsedTier.value } : {}),
       ...(values.command ? { command: values.command } : {}),
       ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
       ...(values['worker-id'] ? { workerId: values['worker-id'] } : {}),
@@ -205,6 +211,9 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     const proofMode = values['proof-mode']
     if (proofMode !== undefined && !['off', 'node-permission', 'bwrap'].includes(proofMode))
       return failure('setup --proof-mode must be off, node-permission, or bwrap.')
+    const parsedTier = values['model-tier'] !== undefined ? parseModelTier(values['model-tier']) : undefined
+    if (parsedTier && parsedTier._tag === 'Err')
+      return parsedTier
     return ok({
       ...common,
       _tag: 'Setup',
@@ -212,6 +221,7 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
       ...(values.relay ? { relayUrl: values.relay } : {}),
       ...(values.repository ? { repository: values.repository } : {}),
       ...(values.model ? { model: values.model } : {}),
+      ...(parsedTier && parsedTier._tag === 'Ok' ? { modelTier: parsedTier.value } : {}),
       ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
       ...(proofMode ? { proofMode: proofMode as ProofMode } : {}),
       ...(values['env-file'] ? { envFile: values['env-file'] } : {}),
@@ -252,6 +262,9 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     const selected = values.provider ?? 'http'
     if (!['http', 'claude', 'acp'].includes(selected))
       return failure('bench --provider must be http, claude, or acp.')
+    const parsedTier = values['model-tier'] !== undefined ? parseModelTier(values['model-tier']) : undefined
+    if (parsedTier && parsedTier._tag === 'Err')
+      return parsedTier
     return ok({
       ...common,
       _tag: 'Bench',
@@ -259,6 +272,7 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
       provider: selected as 'http' | 'claude' | 'acp',
       markdown: flags.has('markdown'),
       ...(values.model ? { model: values.model } : {}),
+      ...(parsedTier && parsedTier._tag === 'Ok' ? { modelTier: parsedTier.value } : {}),
       ...(values.command ? { command: values.command } : {}),
       ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
     })

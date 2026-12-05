@@ -33,7 +33,6 @@ jobs:
       - name: Run read-only Octorun review
         uses: harlan-zw/octorun@v0.2.5
         with:
-          model: gpt-5
           relay-url: ${{ vars.OCTORUN_RELAY_URL }}
           api-key: ${{ secrets.OCTORUN_API_KEY }}
           proof-mode: node-permission

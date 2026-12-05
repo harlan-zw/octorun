@@ -35,7 +35,6 @@ jobs:
       - name: Run Octorun command
         uses: ./
         with:
-          model: claude-opus-5-5
           relay-url: ${{ vars.OCTORUN_RELAY_URL }}
           relay-mode: job
           handle: octorun

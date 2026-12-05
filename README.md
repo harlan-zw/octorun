@@ -64,7 +64,6 @@ jobs:
         uses: harlan-zw/octorun@v0.2.5 # Pin to the full release commit SHA in production
         with:
           provider: http
-          model: gpt-5
           api-key: ${{ secrets.OCTORUN_API_KEY }}
           proof-mode: node-permission
           github-token: ${{ secrets.GITHUB_TOKEN }}

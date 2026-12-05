@@ -11,7 +11,11 @@ inputs:
     required: false
     default: http
   model:
-    description: Model identifier passed to the selected provider (optional for publish-file and relay-url).
+    description: Optional explicit model override passed to the selected provider (prefer omitting or using model-tier).
+    required: false
+    default: ''
+  model-tier:
+    description: Model capacity tier (flagship, standard, or fast; defaults to flagship).
     required: false
     default: ''
   base-url:
@@ -85,6 +89,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         INPUT_PROVIDER: ${{ inputs.provider }}
         INPUT_MODEL: ${{ inputs.model }}
+        INPUT_MODEL_TIER: ${{ inputs.model-tier }}
         INPUT_BASE_URL: ${{ inputs.base-url }}
         INPUT_RELAY_URL: ${{ inputs.relay-url }}
         INPUT_RELAY_MODE: ${{ inputs.relay-mode }}

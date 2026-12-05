@@ -9,6 +9,8 @@ export { checkClaudeAuthentication, withClaudeReadiness } from './claude-readine
 export type { ClaudeAuthenticationOptions } from './claude-readiness.ts'
 export { estimateUsageCost, findModelSpec, loadModelCatalog, MODELS_DEV_API_URL, parseModelsDevPayload } from './model-catalog.ts'
 export type { LoadModelCatalogOptions, ModelCatalog, ModelCostPerMillion, ModelLimits, ModelSpec } from './model-catalog.ts'
+export { DEFAULT_MODEL_TIER, MODEL_TIERS, parseModelTier, PROVIDER_MODEL_ENV_KEYS, PROVIDER_TIER_MODELS, resolveProviderModel } from './model-tier.ts'
+export type { ModelTier, ResolveProviderModelOptions } from './model-tier.ts'
 
 export interface OpenAICompatibleConfiguration {
   baseUrl: string
