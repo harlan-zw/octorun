@@ -27,7 +27,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Run Octorun review
-        uses: harlan-zw/octorun@v0.2.3
+        uses: harlan-zw/octorun@v0.2.4
         with:
           # Mode 1: Job-Dispatch relay (default when OCTORUN_RELAY_URL is set).
           # Dispatches one verified review job to your local bridge running unmodified CLIs.

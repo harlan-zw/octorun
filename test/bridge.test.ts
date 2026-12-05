@@ -1,7 +1,9 @@
 import type { BridgeRelay } from '../src/bridge-relay.ts'
 import type { BridgeEvent, LocalBridge } from '../src/bridge.ts'
 import type { AgentProvider, AgentRequest } from '../src/types.ts'
+import { spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   formatOpenAIChatResponse,
@@ -656,5 +658,83 @@ describe('local agent proxy bridge and node relay', () => {
 
     const actionBoth = parseCliArguments(['action', '--output-file', 'a.json', '--publish-file', 'b.json'])
     expect(actionBoth._tag).toBe('Err')
+  })
+
+  it('keeps the Node event loop alive across WebSocket disconnect until reconnect fires', () => {
+    const bridgeModuleUrl = new URL('../src/bridge.ts', import.meta.url).href
+    const script = `
+      import { startLocalBridge } from ${JSON.stringify(bridgeModuleUrl)};
+      let attempts = 0;
+      class DropOnceWebSocket extends EventTarget {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        static CLOSED = 3;
+        readyState = 0;
+        constructor() {
+          super();
+          attempts += 1;
+          const attempt = attempts;
+          queueMicrotask(() => {
+            this.readyState = 1;
+            this.dispatchEvent(new Event('open'));
+            queueMicrotask(() => {
+              const msg = new Event('message');
+              msg.data = JSON.stringify({ _tag: 'Welcome', workerId: 'test-worker' });
+              this.dispatchEvent(msg);
+              if (attempt === 1) {
+                queueMicrotask(() => {
+                  this.readyState = 3;
+                  const closeEvt = new Event('close');
+                  closeEvt.code = 1006;
+                  closeEvt.reason = '';
+                  this.dispatchEvent(closeEvt);
+                });
+              }
+            });
+          });
+        }
+        send() {}
+        close() {
+          if (this.readyState === 3) return;
+          this.readyState = 3;
+          const closeEvt = new Event('close');
+          closeEvt.code = 1000;
+          closeEvt.reason = 'closed';
+          this.dispatchEvent(closeEvt);
+        }
+      }
+      const events = [];
+      let connectedCount = 0;
+      const bridge = startLocalBridge({
+        relayUrl: 'https://relay.example.com',
+        token: 'test-token',
+        workerId: 'test-worker',
+        initialReconnectMs: 40,
+        maxReconnectMs: 80,
+        WebSocket: DropOnceWebSocket,
+        provider: { id: 'noop', run: async () => ({ _tag: 'Err', error: { _tag: 'Transient', message: 'noop' } }) },
+        onEvent(event) {
+          events.push(event._tag);
+          if (event._tag === 'Connected') {
+            connectedCount += 1;
+            if (connectedCount === 2) {
+              void bridge.close({ force: true });
+            }
+          }
+        },
+      });
+      process.on('exit', () => {
+        process.stdout.write(JSON.stringify(events));
+      });
+    `
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    const events = JSON.parse(result.stdout) as string[]
+    expect(events).toEqual(['Connected', 'Disconnected', 'Reconnecting', 'Connected'])
   })
 })

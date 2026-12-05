@@ -806,11 +806,12 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
     reconnectDelayMs = Math.min(maxReconnectMs, reconnectDelayMs * 2)
     state = { _tag: 'Reconnecting' }
     emit({ _tag: 'Reconnecting', workerId, delayMs })
+    // Keep the timer ref'd so a long-running bridge process stays alive between
+    // socket close and reconnect; close() clears reconnectTimer explicitly.
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
       connect()
     }, delayMs)
-    reconnectTimer.unref()
   }
 
   const connect = () => {
