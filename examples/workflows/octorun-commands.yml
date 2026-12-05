@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Run Octorun command
-        uses: harlan-zw/octorun@v0.2.3
+        uses: harlan-zw/octorun@v0.2.4
         with:
           # Mode 1: Job-Dispatch relay (default when OCTORUN_RELAY_URL is set).
           relay-url: ${{ vars.OCTORUN_RELAY_URL }}

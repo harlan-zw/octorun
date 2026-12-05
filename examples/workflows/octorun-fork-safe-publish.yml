@@ -31,7 +31,7 @@ jobs:
           path: .octorun-artifact
 
       - name: Publish review to GitHub
-        uses: harlan-zw/octorun@v0.2.3
+        uses: harlan-zw/octorun@v0.2.4
         with:
           publish-file: .octorun-artifact/octorun-review.json
           github-token: ${{ secrets.GITHUB_TOKEN }}

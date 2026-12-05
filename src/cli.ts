@@ -270,6 +270,8 @@ async function main(args: string[]): Promise<number> {
       return probed ?? { kind, id: item.id, ready: true }
     })
     const capabilities = command.noChatProxy ? (['review-job'] as const) : (['chat', 'review-job'] as const)
+    let authRejectedMessage: string | null = null
+    let resolveBridgeStop: (() => void) | null = null
     const bridge = startLocalBridge({
       relayUrl: command.relayUrl,
       token,
@@ -282,6 +284,10 @@ async function main(args: string[]): Promise<number> {
       onEvent(event) {
         if (!command.json)
           process.stderr.write(`${JSON.stringify(event)}\n`)
+        if (event._tag === 'AuthRejected') {
+          authRejectedMessage = event.message
+          resolveBridgeStop?.()
+        }
       },
     })
     try {
@@ -293,16 +299,22 @@ async function main(args: string[]): Promise<number> {
       return writeResult(err({ _tag: 'Transient', message }), command.json)
     }
     writeResult(ok({ connected: true, workerId: bridge.workerId, relayUrl: command.relayUrl, provider: provider.id, providers: providerStatuses as unknown as JsonValue, capabilities: [...capabilities] }), command.json)
-    await new Promise<void>((resolveStop) => {
-      const stop = () => {
-        process.off('SIGINT', stop)
-        process.off('SIGTERM', stop)
-        resolveStop()
-      }
-      process.once('SIGINT', stop)
-      process.once('SIGTERM', stop)
-    })
+    if (authRejectedMessage === null) {
+      await new Promise<void>((resolveStop) => {
+        const stop = () => {
+          resolveBridgeStop = null
+          process.off('SIGINT', stop)
+          process.off('SIGTERM', stop)
+          resolveStop()
+        }
+        resolveBridgeStop = stop
+        process.once('SIGINT', stop)
+        process.once('SIGTERM', stop)
+      })
+    }
     await bridge.close()
+    if (authRejectedMessage !== null)
+      return writeResult(err({ _tag: 'Authorization', message: authRejectedMessage }), command.json)
     return 0
   }
   if (command._tag === 'Relay') {
