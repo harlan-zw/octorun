@@ -143,7 +143,8 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     const key2 = await createRsaTestKey('gh-key-2')
     let activeKeys = [key1.jwk]
     let fetchCount = 0
-    const mockFetch: typeof globalThis.fetch = async () => {
+    const mockFetch: typeof globalThis.fetch = async (_url, init) => {
+      expect(init?.redirect).toBe('manual')
       fetchCount++
       return new Response(JSON.stringify({ keys: activeKeys }), {
         status: 200,
@@ -237,6 +238,18 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     expect(tamperedResult._tag).toBe('Err')
     if (tamperedResult._tag === 'Err')
       expect(tamperedResult.error._tag).toBe('InvalidToken')
+
+    // 3xx redirect from JWKS endpoint is rejected explicitly without following
+    const redirectResult = await verifyGitHubOidcJwt({
+      token: validJwt,
+      policy,
+      fetch: async () => new Response(null, { status: 302, headers: { location: 'https://evil.example/jwks' } }),
+      nowMs: () => nowMs,
+      cache: new Map(),
+    })
+    expect(redirectResult._tag).toBe('Err')
+    if (redirectResult._tag === 'Err')
+      expect(redirectResult.error._tag).toBe('JwksUnavailable')
   })
 
   it('authorizes /v1/jobs/review with OIDC without OCTORUN_CLIENT_TOKEN, binds payload repository, and rejects OIDC on /v1/chat/completions', async () => {
