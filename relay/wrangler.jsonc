@@ -23,8 +23,13 @@
     }
   ],
   // Required secrets (set with `wrangler secret put <NAME>`):
-  //   OCTORUN_CLIENT_TOKEN: Bearer token for POST /v1/chat/completions requests.
   //   OCTORUN_BRIDGE_SECRET: Shared secret for GET /worker/connect Hello handshakes.
+  //
+  // Client authentication (configure GitHub Actions OIDC allowlists and/or static client token):
+  //   OCTORUN_OIDC_ALLOWED_REPOS: Comma-separated owner/repo allowlist for GitHub Actions OIDC JWTs.
+  //   OCTORUN_OIDC_ALLOWED_OWNERS: Comma-separated GitHub owner allowlist for GitHub Actions OIDC JWTs.
+  //   OCTORUN_OIDC_AUDIENCE: Optional expected OIDC audience (defaults to the relay origin).
+  //   OCTORUN_CLIENT_TOKEN: Optional static bearer token for non-GitHub callers and POST /v1/chat/completions.
   //
   // Optional fallback secrets (used when no bridge connects within WAIT_FOR_WORKER_MS):
   //   FALLBACK_BASE_URL: OpenAI-compatible API base URL (for example https://api.openai.com/v1).

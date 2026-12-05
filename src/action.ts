@@ -5,6 +5,7 @@ import type { ReviewFile, ReviewReport } from './review.ts'
 import type { WorkflowRunner } from './runner.ts'
 import type { Actor, AgentProvider, EventTarget, JsonObject, JsonValue, PublicationPublisher, RepositoryRef, Result, RunRecord, TaskType, WorkflowDefinition } from './types.ts'
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
@@ -14,6 +15,7 @@ import { createGitHubClient, createGitHubSnapshotReader, githubRepositoryPath, p
 import { loadTrustedProjectValues } from './project-values.ts'
 import { createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider } from './providers.ts'
 import { loadTrustedRepoContext } from './repo-config.ts'
+import { createReviewProofRunner, REVIEW_PROOF_MAX_SOURCE_BYTES } from './review-proof.ts'
 import { adversarialReviewPreset, conversationPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport } from './review.ts'
 import { createRunner } from './runner.ts'
 import { openStore } from './store.ts'
@@ -27,6 +29,7 @@ const MAX_JOB_DISPATCH_BODY_BYTES = 2 * 1024 * 1024
 const MAX_JOB_DISPATCH_RETRY_WAIT_MS = 60_000
 const DEFAULT_JOB_DISPATCH_RETRY_MS = 2_000
 const JOB_DISPATCH_TIMEOUT_MS = 330_000
+const OIDC_REQUEST_TIMEOUT_MS = 15_000
 
 export type RelayMode = 'job' | 'chat'
 
@@ -258,13 +261,118 @@ async function readBoundedResponseText(response: Response, maxBytes: number): Pr
   }
 }
 
+function resolveOidcAudience(relayUrl: string, explicitAudience?: string): Result<string> {
+  const trimmed = explicitAudience?.trim()
+  if (trimmed)
+    return ok(trimmed)
+  try {
+    return ok(new URL(relayUrl).origin)
+  }
+  catch {
+    return err({ _tag: 'Configuration', message: 'Relay URL must be a valid http or https URL.' })
+  }
+}
+
+/** Requests a short-lived GitHub Actions OIDC JWT bound to the relay audience. */
+export async function requestGitHubOidcToken(options: {
+  requestUrl: string
+  requestToken: string
+  audience: string
+  fetch?: typeof globalThis.fetch
+}): Promise<Result<string>> {
+  let targetUrl: URL
+  try {
+    targetUrl = new URL(options.requestUrl)
+  }
+  catch {
+    return err({ _tag: 'Configuration', message: 'ACTIONS_ID_TOKEN_REQUEST_URL must be a valid URL.' })
+  }
+  const loopback = targetUrl.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(targetUrl.hostname)
+  if (targetUrl.protocol !== 'https:' && !loopback)
+    return err({ _tag: 'Configuration', message: 'ACTIONS_ID_TOKEN_REQUEST_URL must use HTTPS or loopback HTTP.' })
+  targetUrl.searchParams.set('audience', options.audience)
+
+  const fetchFn = options.fetch ?? globalThis.fetch
+  const response = await Promise.resolve()
+    .then(() => fetchFn(targetUrl.toString(), {
+      method: 'GET',
+      headers: {
+        'authorization': `Bearer ${options.requestToken}`,
+        'accept': 'application/json',
+        'user-agent': 'octorun',
+      },
+      signal: AbortSignal.timeout(OIDC_REQUEST_TIMEOUT_MS),
+      redirect: 'error',
+    }))
+    .then(ok)
+    .catch(() => err({ _tag: 'Transient' as const, message: 'Failed to request a GitHub Actions OIDC token.' }))
+
+  if (response._tag === 'Err')
+    return response
+
+  const res = response.value
+  const rawText = await readBoundedResponseText(res, 64 * 1024)
+  if (rawText._tag === 'Err')
+    return rawText
+
+  if (!res.ok) {
+    return err({
+      _tag: 'Authorization',
+      message: `GitHub Actions OIDC token request failed (HTTP ${res.status}). Ensure workflow permissions include id-token: write.`,
+    })
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText.value)
+  }
+  catch {
+    return err({ _tag: 'Permanent', message: 'GitHub Actions OIDC endpoint returned invalid JSON.' })
+  }
+
+  if (!isRecord(parsed) || typeof parsed.value !== 'string' || !parsed.value.trim())
+    return err({ _tag: 'Permanent', message: 'GitHub Actions OIDC endpoint did not return a token value.' })
+
+  return ok(parsed.value.trim())
+}
+
+async function resolveRelayJobToken(options: {
+  relayUrl: string
+  explicitToken?: string
+  env: NodeJS.ProcessEnv
+  fetch: typeof globalThis.fetch
+}): Promise<Result<string>> {
+  const staticToken = firstNonEmpty(options.explicitToken, options.env.OCTORUN_CLIENT_TOKEN)
+  if (staticToken)
+    return ok(staticToken)
+
+  const oidcRequestUrl = firstNonEmpty(options.env.ACTIONS_ID_TOKEN_REQUEST_URL)
+  const oidcRequestToken = firstNonEmpty(options.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN)
+  if (oidcRequestUrl && oidcRequestToken) {
+    const audience = resolveOidcAudience(options.relayUrl, firstNonEmpty(options.env.INPUT_OIDC_AUDIENCE, options.env.OCTORUN_OIDC_AUDIENCE) || undefined)
+    if (audience._tag === 'Err')
+      return audience
+    return requestGitHubOidcToken({
+      requestUrl: oidcRequestUrl,
+      requestToken: oidcRequestToken,
+      audience: audience.value,
+      fetch: options.fetch,
+    })
+  }
+
+  return err({
+    _tag: 'Configuration',
+    message: 'Octorun relay job dispatch requires GitHub Actions OIDC (permissions: id-token: write) or OCTORUN_CLIENT_TOKEN.',
+  })
+}
+
 async function dispatchReviewJob(options: {
   jobUrl: string
   relayToken: string
   payload: ReviewJobRequestPayload
   fetch: typeof globalThis.fetch
   now: () => Date
-}): Promise<Result<ReviewReport>> {
+}): Promise<Result<{ report: ReviewReport, proofScript?: string }>> {
   let totalWaitedMs = 0
   for (let attempt = 0; attempt <= MAX_JOB_DISPATCH_RETRIES; attempt++) {
     const response = await Promise.resolve()
@@ -354,7 +462,15 @@ async function dispatchReviewJob(options: {
     if (parsedReport.value.baseSha !== options.payload.baseSha)
       return err({ _tag: 'Authorization', message: 'Relay review report baseSha does not match the pull request base commit.' })
 
-    return parsedReport
+    const rawProofScript = typeof decoded.proofScript === 'string' ? decoded.proofScript.trim() : ''
+    const proofScript = rawProofScript.length > 0 && Buffer.byteLength(rawProofScript, 'utf8') <= REVIEW_PROOF_MAX_SOURCE_BYTES
+      ? rawProofScript
+      : undefined
+
+    return ok({
+      report: parsedReport.value,
+      ...(proofScript !== undefined ? { proofScript } : {}),
+    })
   }
 
   return err({ _tag: 'Transient', message: 'Octorun relay remained unavailable (HTTP 503) after retries.' })
@@ -890,6 +1006,8 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       : { valuesSource: 'none', vision: null, agents: null, glossaryBanned: null, adrTitles: [] }
 
     const boundedSnapshot = { ...reviewSnapshot.value, files: [] as ReviewFile[], omittedFiles: reviewSnapshot.value.files.length }
+    const proofMode: ProofMode = options.proofMode ?? 'off'
+    const runnerProofWorkspace = options.workspacePath && proofMode !== 'off' ? resolve(options.workspacePath) : undefined
     const payload: ReviewJobRequestPayload = {
       repository: options.repository,
       pullRequestNumber: options.pullRequestNumber,
@@ -900,6 +1018,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       projectValues: resolvedProjectValues as unknown as JsonValue,
       useGate,
       ...(options.full ? { full: true } : {}),
+      ...(runnerProofWorkspace ? { proofEnabled: true } : {}),
       ...(options.model?.trim() ? { model: options.model.trim() } : {}),
     }
 
@@ -926,14 +1045,48 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     if (dispatched._tag === 'Err')
       return dispatched
 
-    const report: ReviewReport = boundedSnapshot.omittedFiles > 0
+    let report: ReviewReport = boundedSnapshot.omittedFiles > 0
       ? {
-          ...dispatched.value,
+          ...dispatched.value.report,
           coverage: 'incomplete',
-          outcome: dispatched.value.outcome === 'clean' ? 'incomplete' : dispatched.value.outcome,
-          omittedFiles: Math.max(dispatched.value.omittedFiles, boundedSnapshot.omittedFiles),
+          outcome: dispatched.value.report.outcome === 'clean' ? 'incomplete' : dispatched.value.report.outcome,
+          omittedFiles: Math.max(dispatched.value.report.omittedFiles, boundedSnapshot.omittedFiles),
         }
-      : dispatched.value
+      : dispatched.value.report
+
+    if (runnerProofWorkspace && proofMode !== 'off' && dispatched.value.proofScript && report.findings.length > 0) {
+      const proofRunner = createReviewProofRunner({
+        workspace: runnerProofWorkspace,
+        mode: proofMode,
+        now,
+      })
+      const proofResult = await proofRunner.run(dispatched.value.proofScript)
+      if (proofResult._tag === 'Ok') {
+        const status = proofResult.value.outcome._tag
+        report = {
+          ...report,
+          proof: {
+            sourceSha256: proofResult.value.sourceSha256,
+            sandboxMode: proofResult.value.sandboxMode,
+            status,
+          },
+          // A single untargeted proofScript only proves a finding unambiguously when the report has one finding.
+          ...(status === 'Passed' && report.findings.length === 1
+            ? { findings: report.findings.map(finding => ({ ...finding, evidenceKind: 'proof' as const })) }
+            : {}),
+        }
+      }
+      else {
+        report = {
+          ...report,
+          proof: {
+            sourceSha256: createHash('sha256').update(dispatched.value.proofScript).digest('hex'),
+            sandboxMode: proofMode,
+            status: 'LaunchFailed',
+          },
+        }
+      }
+    }
 
     if (postToGitHub) {
       const published = await publishVerifiedReport({
@@ -1646,7 +1799,18 @@ export async function runActionFromEnv(
       ...(overrides.relayUrl ? { INPUT_RELAY_URL: overrides.relayUrl } : {}),
       ...(overrides.relayToken ? { OCTORUN_CLIENT_TOKEN: overrides.relayToken } : {}),
     }
-    const relayToken = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN) || undefined
+    let relayToken: string | undefined = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN) || undefined
+    if (relayUrl && relayMode === 'job' && !relayToken) {
+      const resolvedToken = await resolveRelayJobToken({
+        relayUrl,
+        ...(overrides.relayToken ? { explicitToken: overrides.relayToken } : {}),
+        env,
+        fetch: fetchFn,
+      })
+      if (resolvedToken._tag === 'Err')
+        return resolvedToken
+      relayToken = resolvedToken.value
+    }
     const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
 
     return runConversationAction({
@@ -1682,9 +1846,14 @@ export async function runActionFromEnv(
   }
 
   if (relayUrl && relayMode === 'job') {
-    const relayToken = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN)
-    if (!relayToken)
-      return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires OCTORUN_CLIENT_TOKEN.' })
+    const resolvedToken = await resolveRelayJobToken({
+      relayUrl,
+      ...(overrides.relayToken ? { explicitToken: overrides.relayToken } : {}),
+      env,
+      fetch: fetchFn,
+    })
+    if (resolvedToken._tag === 'Err')
+      return resolvedToken
     const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
     return skipIfClosedReview(await runGitHubAction({
       repository,
@@ -1694,7 +1863,7 @@ export async function runActionFromEnv(
       ...(workspacePath ? { workspacePath } : {}),
       proofMode: rawProofMode as ProofMode,
       relayUrl,
-      relayToken,
+      relayToken: resolvedToken.value,
       relayMode: 'job',
       ...(model ? { model } : {}),
       ...(fullReview ? { full: true } : {}),

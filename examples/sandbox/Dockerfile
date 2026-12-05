@@ -1,16 +1,16 @@
 # Hardened non-root container for `octorun bridge` with read-only rootfs support.
 #
-# Build from this directory (installs Octorun from GitHub release tag v0.2.5):
+# Build from this directory (installs Octorun from GitHub release tag v0.3.0):
 #   docker build -t octorun-bridge:latest .
 #
 # Optional build args:
-#   --build-arg OCTORUN_REF=v0.2.5
+#   --build-arg OCTORUN_REF=v0.3.0
 #   --build-arg INSTALL_CODEX=1
 #   --build-arg INSTALL_CLAUDE=1
 #   --build-arg UID=10001 --build-arg GID=10001
 
 FROM node:24-slim AS build
-ARG OCTORUN_REF=v0.2.5
+ARG OCTORUN_REF=v0.3.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/*
