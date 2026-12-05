@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { providerFromActionEnv } from '../src/action.ts'
+import { parseCliArguments } from '../src/cli-arguments.ts'
 import { DEFAULT_MODEL_TIER, parseModelTier, resolveProviderModel } from '../src/model-tier.ts'
-import { renderGitHubActionWorkflow, writeBridgeEnvFile } from '../src/setup.ts'
+import { renderGitHubActionWorkflow, runSetupPlan, writeBridgeEnvFile } from '../src/setup.ts'
 
 describe('model tier abstraction', () => {
   it('defaults to flagship (Opus 5.5 tier) when OCTORUN_MODEL_TIER is omitted', () => {
@@ -47,6 +48,34 @@ describe('model tier abstraction', () => {
     const fastYaml = renderGitHubActionWorkflow({ mode: 'action-api', modelTier: 'fast' })
     expect(fastYaml).toContain('model-tier: fast')
     expect(fastYaml).not.toContain('model:')
+
+    const fastBridgeYaml = renderGitHubActionWorkflow({ mode: 'bridge', modelTier: 'fast' })
+    expect(fastBridgeYaml).not.toContain('model-tier:')
+    expect(fastBridgeYaml).not.toContain('model:')
+  })
+
+  it('tracks explicit --provider on bridge CLI and preserves --model-tier in deferred setup steps', async () => {
+    const omitted = parseCliArguments(['bridge', '--relay', 'https://relay.example.workers.dev'])
+    expect(omitted._tag).toBe('Ok')
+    if (omitted._tag === 'Ok' && omitted.value._tag === 'Bridge')
+      expect(omitted.value.provider).toBeUndefined()
+
+    const explicit = parseCliArguments(['bridge', '--relay', 'https://relay.example.workers.dev', '--provider', 'ollama'])
+    expect(explicit._tag).toBe('Ok')
+    if (explicit._tag === 'Ok' && explicit.value._tag === 'Bridge')
+      expect(explicit.value.provider).toBe('ollama')
+
+    const plan = await runSetupPlan({
+      mode: 'bridge',
+      relayUrl: 'https://relay.example.workers.dev',
+      modelTier: 'standard',
+      probes: [
+        { kind: 'claude', installed: true, authenticated: true, ready: true, command: 'claude', detail: 'ready' },
+      ],
+    })
+    expect(plan._tag).toBe('Ok')
+    if (plan._tag === 'Ok')
+      expect(plan.value.nextSteps.some(step => step.includes('--model-tier standard --write-env'))).toBe(true)
   })
 
   it('omits OCTORUN_MODEL_TIER in bridge.env for default flagship and writes it for non-default tiers', async () => {

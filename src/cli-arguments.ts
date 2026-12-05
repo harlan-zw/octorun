@@ -24,7 +24,7 @@ export type CliCommand = CommonOptions & (
   | { _tag: 'Restore', source: string }
   | { _tag: 'Prune', before: string }
   | { _tag: 'Action', dryRun: boolean, failOnActionable: boolean, proofMode: ProofMode, outputFile?: string, publishFile?: string, relayUrl?: string, relayMode?: RelayMode }
-  | { _tag: 'Bridge', relayUrl: string, provider: BridgeProviderKind, providers?: BridgeProviderKind[], noChatProxy: boolean, model?: string, modelTier?: ModelTier, command?: string, baseUrl?: string, workerId?: string, concurrency?: number }
+  | { _tag: 'Bridge', relayUrl: string, provider?: BridgeProviderKind, providers?: BridgeProviderKind[], noChatProxy: boolean, model?: string, modelTier?: ModelTier, command?: string, baseUrl?: string, workerId?: string, concurrency?: number }
   | { _tag: 'Relay', host?: string, port?: number, waitMs?: number, fallbackUrl?: string, fallbackModel?: string }
   | { _tag: 'Setup', mode?: GitHubActionWorkflowMode, relayUrl?: string, repository?: string, model?: string, modelTier?: ModelTier, baseUrl?: string, proofMode?: ProofMode, envFile?: string, workflowFile?: string, writeEnv: boolean, writeWorkflow: boolean }
   | { _tag: 'Auth', agent?: LocalAgentKind }
@@ -178,9 +178,10 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
         return failure('bridge --providers must be a comma-separated list of claude, agy, codex, ollama, acp, or http.')
       providersList = items as BridgeProviderKind[]
     }
-    const selected = (values.provider ?? providersList?.[0] ?? 'claude').toLowerCase()
-    if (!allowedProviders.includes(selected as BridgeProviderKind))
+    const explicitProvider = values.provider?.toLowerCase()
+    if (explicitProvider !== undefined && !allowedProviders.includes(explicitProvider as BridgeProviderKind))
       return failure('bridge --provider must be claude, agy, codex, ollama, acp, or http.')
+    const selected = explicitProvider ?? providersList?.[0] ?? 'claude'
     if ((selected === 'acp' || providersList?.includes('acp')) && !values.command)
       return failure('bridge --provider acp needs --command.')
     const concurrency = values.concurrency !== undefined ? number(values.concurrency) : undefined
@@ -193,7 +194,7 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
       ...common,
       _tag: 'Bridge',
       relayUrl: values.relay,
-      provider: selected as BridgeProviderKind,
+      ...(explicitProvider ? { provider: explicitProvider as BridgeProviderKind } : {}),
       ...(providersList ? { providers: providersList } : {}),
       noChatProxy: flags.has('no-chat-proxy'),
       ...(values.model ? { model: values.model } : {}),

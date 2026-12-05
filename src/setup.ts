@@ -196,8 +196,6 @@ export function renderGitHubActionWorkflow(options: RenderGitHubActionWorkflowOp
   if (options.mode === 'bridge') {
     if (model)
       withLines.push(`          model: ${quoteYamlScalar(model)}`)
-    else if (modelTier)
-      withLines.push(`          model-tier: ${modelTier}`)
     withLines.push(`          relay-url: ${ghExpr('vars.OCTORUN_RELAY_URL')}`)
     withLines.push('          relay-mode: job')
     withLines.push(`          proof-mode: ${proofMode}`)
@@ -289,6 +287,7 @@ function buildNextSteps(params: {
   missingLogins: readonly MissingLoginItem[]
   envFilePath: string | null
   workflowFilePath: string | null
+  modelTier?: ModelTier
 }): string[] {
   const steps: string[] = []
   const repoFlag = params.repository && REPOSITORY_RE.test(params.repository) ? ` --repo ${params.repository}` : ''
@@ -309,8 +308,9 @@ function buildNextSteps(params: {
     }
     const providerList = params.readyProviders.length > 0 ? params.readyProviders.join(',') : 'claude,codex'
     const envPath = params.envFilePath ?? defaultBridgeEnvPath()
+    const tierFlag = params.modelTier && params.modelTier !== DEFAULT_MODEL_TIER ? ` --model-tier ${params.modelTier}` : ''
     if (!params.envFilePath)
-      steps.push(`octorun setup --mode bridge --relay ${quoteShell(relayTarget)} --write-env`)
+      steps.push(`octorun setup --mode bridge --relay ${quoteShell(relayTarget)}${tierFlag} --write-env`)
     steps.push(`set -a; . ${quoteShell(envPath)} && set +a && octorun bridge --relay "$OCTORUN_RELAY_URL" --providers ${providerList} --no-chat-proxy`)
   }
   else if (params.mode === 'action-claude') {
@@ -425,6 +425,7 @@ export async function runSetupPlan(options: RunSetupPlanOptions = {}): Promise<R
     missingLogins,
     envFilePath,
     workflowFilePath,
+    ...(options.modelTier !== undefined ? { modelTier: options.modelTier } : {}),
   })
 
   const baseReport: Omit<SetupPlanReport, 'summaryText'> = {

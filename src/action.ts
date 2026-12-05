@@ -1068,10 +1068,10 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
 /** Resolves an AgentProvider directly from GitHub Action environment variables. */
 export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, dependencies?: ProviderDependencies): Result<AgentProvider> {
   const kind = firstNonEmpty(env.INPUT_PROVIDER, env.OCTORUN_PROVIDER, 'http').toLowerCase()
-  const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL)
+  const inputModel = firstNonEmpty(env.INPUT_MODEL)
   const modelTier = firstNonEmpty(env.INPUT_MODEL_TIER, env.OCTORUN_MODEL_TIER) || undefined
   if (kind === 'claude') {
-    const resolvedModel = resolveProviderModel('claude', { ...(model ? { model } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
+    const resolvedModel = resolveProviderModel('claude', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
     if (resolvedModel._tag === 'Err')
       return resolvedModel
     const claudeEnv: NodeJS.ProcessEnv = { ...env }
@@ -1092,7 +1092,7 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
     const command = firstNonEmpty(env.INPUT_COMMAND, env.OCTORUN_ACP_COMMAND)
     if (!command)
       return err({ _tag: 'Configuration', message: 'ACP provider in GitHub Action requires INPUT_COMMAND or OCTORUN_ACP_COMMAND.' })
-    const resolvedModel = resolveProviderModel('acp', { ...(model ? { model } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
+    const resolvedModel = resolveProviderModel('acp', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
     if (resolvedModel._tag === 'Err')
       return resolvedModel
     const rawArgs = firstNonEmpty(env.INPUT_ARGS)
@@ -1107,8 +1107,8 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
     ? firstNonEmpty(env.OCTORUN_CLIENT_TOKEN)
     : firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_API_KEY, env.OPENAI_API_KEY)
   const resolvedHttpModel = relayUrl
-    ? ok(model || 'default')
-    : resolveProviderModel('http', { ...(model ? { model } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
+    ? ok(firstNonEmpty(inputModel, env.OCTORUN_MODEL) || 'default')
+    : resolveProviderModel('http', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
   if (resolvedHttpModel._tag === 'Err')
     return resolvedHttpModel
   const effectiveModel = resolvedHttpModel.value ?? ''
