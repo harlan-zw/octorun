@@ -13,7 +13,7 @@ import { initConfig, readConfig, resolvePaths, resolveSecrets } from './config.t
 import { requestControl, startControlServer } from './control.ts'
 import { createAgyCliProvider, createCodexCliProvider, createFailoverProvider, createOllamaProvider, detectLocalAgents, runNativeAgentLogin, toBridgeProviderStatuses } from './local-agents.ts'
 import { startManifestSetupServer } from './manifest-init.ts'
-import { checkAcpReadiness, checkClaudeAuthentication, createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, findModelSpec, loadModelCatalog, withClaudeReadiness } from './providers.ts'
+import { checkAcpReadiness, checkClaudeAuthentication, createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, findModelSpec, loadModelCatalog, parseModelTier, resolveProviderModel, withClaudeReadiness } from './providers.ts'
 import { startServer } from './server.ts'
 import { createOctorun } from './service.ts'
 import { runSetupPlan } from './setup.ts'
@@ -168,11 +168,19 @@ async function main(args: string[]): Promise<number> {
     return writeResult(ok({ source: catalog.value.source, fetchedAt: catalog.value.fetchedAt, count: matches.length, models: matches } as unknown as JsonValue), command.json)
   }
   if (command._tag === 'Setup') {
+    const resolvedTier = command.modelTier !== undefined
+      ? ok(command.modelTier)
+      : process.env.OCTORUN_MODEL_TIER?.trim()
+        ? parseModelTier(process.env.OCTORUN_MODEL_TIER)
+        : ok(undefined)
+    if (resolvedTier._tag === 'Err')
+      return writeResult(resolvedTier, command.json)
     const plan = await runSetupPlan({
       ...(command.mode ? { mode: command.mode } : {}),
       ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
       ...(command.repository ? { repository: command.repository } : {}),
       ...(command.model ? { model: command.model } : {}),
+      ...(resolvedTier.value ? { modelTier: resolvedTier.value } : {}),
       ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}),
       ...(command.proofMode ? { proofMode: command.proofMode } : {}),
       ...(command.envFile ? { envFilePath: command.envFile } : {}),
@@ -231,22 +239,42 @@ async function main(args: string[]): Promise<number> {
     if (!token)
       return writeResult(err({ _tag: 'Configuration', message: 'octorun bridge requires OCTORUN_BRIDGE_SECRET.' }), command.json)
     const stateDir = resolvePaths().stateDir
-    const kinds: BridgeProviderKind[] = command.providers ?? [command.provider]
+    const allowedBridgeProviders: readonly BridgeProviderKind[] = ['http', 'claude', 'codex', 'agy', 'ollama', 'acp']
+    let envProviders: BridgeProviderKind[] | undefined
+    if (!command.providers && !command.provider && process.env.OCTORUN_BRIDGE_PROVIDERS?.trim()) {
+      const parsed = process.env.OCTORUN_BRIDGE_PROVIDERS.split(',').map(item => item.trim().toLowerCase()).filter(Boolean)
+      if (parsed.length === 0 || parsed.some(item => !allowedBridgeProviders.includes(item as BridgeProviderKind)))
+        return writeResult(err({ _tag: 'Configuration', message: 'OCTORUN_BRIDGE_PROVIDERS must be a comma-separated list of claude, agy, codex, ollama, acp, or http.' }), command.json)
+      envProviders = parsed as BridgeProviderKind[]
+    }
+    const kinds: BridgeProviderKind[] = command.providers ?? (command.provider ? [command.provider] : envProviders ?? ['claude'])
+    if (kinds.length > 1 && command.model)
+      return writeResult(err({ _tag: 'Configuration', message: 'bridge --model cannot be combined with multiple providers. Use --model-tier / OCTORUN_MODEL_TIER or per-provider OCTORUN_<PROVIDER>_MODEL overrides.' }), command.json)
+    const allowGlobalModelEnv = kinds.length === 1
     const buildBridgeProvider = (kind: BridgeProviderKind): Result<AgentProvider> => {
+      const resolvedModel = resolveProviderModel(kind, {
+        ...(command.model ? { model: command.model } : {}),
+        ...(command.modelTier ? { tier: command.modelTier } : {}),
+        env: process.env,
+        allowGlobalModelEnv,
+      })
+      if (resolvedModel._tag === 'Err')
+        return resolvedModel
+      const model = resolvedModel.value
       if (kind === 'claude')
-        return ok(createClaudeProvider({ command: command.command ?? 'claude', model: command.model ?? 'claude-opus-5-5', stateDir }))
+        return ok(createClaudeProvider({ command: command.command ?? 'claude', ...(model ? { model } : {}), stateDir }))
       if (kind === 'codex')
-        return ok(createCodexCliProvider({ ...(command.command ? { command: command.command } : {}), ...(command.model ? { model: command.model } : {}), stateDir }))
+        return ok(createCodexCliProvider({ ...(command.command ? { command: command.command } : {}), ...(model ? { model } : {}), stateDir }))
       if (kind === 'agy')
-        return ok(createAgyCliProvider({ ...(command.command ? { command: command.command } : {}), ...(command.model ? { model: command.model } : {}), stateDir }))
+        return ok(createAgyCliProvider({ ...(command.command ? { command: command.command } : {}), ...(model ? { model } : {}), stateDir }))
       if (kind === 'ollama')
-        return createOllamaProvider({ ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}), model: command.model ?? 'qwen2.5-coder:32b' })
+        return createOllamaProvider({ ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}), model: model ?? 'qwen2.5-coder:32b' })
       if (kind === 'acp') {
         if (!command.command)
           return err({ _tag: 'Configuration', message: 'bridge --provider acp requires --command.' })
-        return ok(createAcpProvider({ command: command.command, ...(command.model ? { model: command.model } : {}), allowTools: true, readOnly: true }))
+        return ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}), allowTools: true, readOnly: true }))
       }
-      return createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model: command.model ?? '', apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
+      return createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model: model ?? '', apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
     }
     const builtEntries: Array<{ kind: BridgeProviderKind, provider: AgentProvider }> = []
     for (const kind of kinds) {
@@ -351,9 +379,16 @@ async function main(args: string[]): Promise<number> {
     const cases = await loadBenchSuite(resolve(command.suite))
     if (cases._tag === 'Err')
       return writeResult(cases, command.json)
-    const model = command.model ?? (command.provider === 'claude' ? 'claude-opus-5-5' : '')
+    const resolvedModel = resolveProviderModel(command.provider, {
+      ...(command.model ? { model: command.model } : {}),
+      ...(command.modelTier ? { tier: command.modelTier } : {}),
+      env: process.env,
+    })
+    if (resolvedModel._tag === 'Err')
+      return writeResult(resolvedModel, command.json)
+    const model = resolvedModel.value ?? ''
     const provider = command.provider === 'claude'
-      ? ok(createClaudeProvider({ command: command.command ?? 'claude', model, stateDir: resolvePaths().stateDir }))
+      ? ok(createClaudeProvider({ command: command.command ?? 'claude', ...(model ? { model } : {}), stateDir: resolvePaths().stateDir }))
       : command.provider === 'acp'
         ? command.command
           ? ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}) }))

@@ -1,11 +1,13 @@
 import type { BridgeProviderKind, BridgeProviderStatus } from './bridge-protocol.ts'
 import type { DetectLocalAgentsOptions, LocalAgentProbe, LoginCapableAgentKind } from './local-agents.ts'
+import type { ModelTier } from './model-tier.ts'
 import type { Result } from './types.ts'
 import { randomBytes } from 'node:crypto'
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { detectLocalAgents, nativeLoginCommand, toBridgeProviderStatuses } from './local-agents.ts'
+import { DEFAULT_MODEL_TIER, parseModelTier } from './model-tier.ts'
 import { err, ok } from './types.ts'
 
 export type GitHubActionWorkflowMode = 'bridge' | 'action-claude' | 'action-api'
@@ -20,6 +22,7 @@ export interface BridgeEnvFileInput {
   bridgeSecret: string
   clientToken: string
   providers?: readonly BridgeProviderKind[]
+  modelTier?: ModelTier
 }
 
 export interface RenderGitHubActionWorkflowOptions {
@@ -27,6 +30,7 @@ export interface RenderGitHubActionWorkflowOptions {
   actionRef?: string
   checkoutRef?: string
   model?: string
+  modelTier?: ModelTier
   baseUrl?: string
   proofMode?: 'off' | 'node-permission' | 'bwrap'
   workflowName?: string
@@ -44,6 +48,7 @@ export interface RunSetupPlanOptions {
   relayUrl?: string
   repository?: string
   model?: string
+  modelTier?: ModelTier
   baseUrl?: string
   proofMode?: 'off' | 'node-permission' | 'bwrap'
   actionRef?: string
@@ -135,6 +140,14 @@ export async function writeBridgeEnvFile(
   if (parsedUrl.protocol !== 'https:' && !isLoopback)
     return err({ _tag: 'Configuration', message: 'Bridge relayUrl must use HTTPS or a loopback HTTP URL.' })
 
+  let validatedTier: ModelTier | undefined
+  if (input.modelTier !== undefined) {
+    const parsedTier = parseModelTier(input.modelTier)
+    if (parsedTier._tag === 'Err')
+      return parsedTier
+    validatedTier = parsedTier.value
+  }
+
   const resolvedPath = resolve(filePath)
   const parentDir = dirname(resolvedPath)
   const lines = [
@@ -145,6 +158,8 @@ export async function writeBridgeEnvFile(
   ]
   if (input.providers && input.providers.length > 0)
     lines.push(`OCTORUN_BRIDGE_PROVIDERS=${input.providers.join(',')}`)
+  if (validatedTier && validatedTier !== DEFAULT_MODEL_TIER)
+    lines.push(`OCTORUN_MODEL_TIER=${validatedTier}`)
 
   const content = `${lines.join('\n')}\n`
 
@@ -180,6 +195,8 @@ export function renderGitHubActionWorkflow(options: RenderGitHubActionWorkflowOp
     : DEFAULT_ACTION_REF
   const proofMode = options.proofMode ?? 'node-permission'
   const model = options.model && isSingleLineValue(options.model) ? options.model.trim() : undefined
+  const parsedModelTier = options.modelTier !== undefined ? parseModelTier(options.modelTier) : undefined
+  const modelTier = parsedModelTier && parsedModelTier._tag === 'Ok' && parsedModelTier.value !== DEFAULT_MODEL_TIER ? parsedModelTier.value : undefined
   const baseUrl = options.baseUrl && isSingleLineValue(options.baseUrl) ? options.baseUrl.trim() : undefined
 
   const withLines: string[] = []
@@ -196,14 +213,20 @@ export function renderGitHubActionWorkflow(options: RenderGitHubActionWorkflowOp
   }
   else if (options.mode === 'action-claude') {
     withLines.push('          provider: claude')
-    withLines.push(`          model: ${quoteYamlScalar(model ?? 'claude-opus-5-5')}`)
+    if (model)
+      withLines.push(`          model: ${quoteYamlScalar(model)}`)
+    else if (modelTier)
+      withLines.push(`          model-tier: ${modelTier}`)
     withLines.push(`          proof-mode: ${proofMode}`)
     withLines.push(`          github-token: ${ghExpr('secrets.GITHUB_TOKEN')}`)
     envLines.push(`          CLAUDE_CODE_OAUTH_TOKEN: ${ghExpr('secrets.CLAUDE_CODE_OAUTH_TOKEN')}`)
   }
   else {
     withLines.push('          provider: http')
-    withLines.push(`          model: ${quoteYamlScalar(model ?? 'gpt-5')}`)
+    if (model)
+      withLines.push(`          model: ${quoteYamlScalar(model)}`)
+    else if (modelTier)
+      withLines.push(`          model-tier: ${modelTier}`)
     if (baseUrl)
       withLines.push(`          base-url: ${quoteYamlScalar(baseUrl)}`)
     withLines.push(`          api-key: ${ghExpr('secrets.OCTORUN_API_KEY')}`)
@@ -273,6 +296,7 @@ function buildNextSteps(params: {
   missingLogins: readonly MissingLoginItem[]
   envFilePath: string | null
   workflowFilePath: string | null
+  modelTier?: ModelTier
 }): string[] {
   const steps: string[] = []
   const repoFlag = params.repository && REPOSITORY_RE.test(params.repository) ? ` --repo ${params.repository}` : ''
@@ -293,8 +317,9 @@ function buildNextSteps(params: {
     }
     const providerList = params.readyProviders.length > 0 ? params.readyProviders.join(',') : 'claude,codex'
     const envPath = params.envFilePath ?? defaultBridgeEnvPath()
+    const tierFlag = params.modelTier && params.modelTier !== DEFAULT_MODEL_TIER ? ` --model-tier ${params.modelTier}` : ''
     if (!params.envFilePath)
-      steps.push(`octorun setup --mode bridge --relay ${quoteShell(relayTarget)} --write-env`)
+      steps.push(`octorun setup --mode bridge --relay ${quoteShell(relayTarget)}${tierFlag} --write-env`)
     steps.push(`set -a; . ${quoteShell(envPath)} && set +a && octorun bridge --relay "$OCTORUN_RELAY_URL" --providers ${providerList} --no-chat-proxy`)
   }
   else if (params.mode === 'action-claude') {
@@ -367,6 +392,7 @@ export async function runSetupPlan(options: RunSetupPlanOptions = {}): Promise<R
       bridgeSecret: secrets.bridgeSecret,
       clientToken: secrets.clientToken,
       ...(readyProviders.length > 0 ? { providers: readyProviders } : {}),
+      ...(options.modelTier !== undefined ? { modelTier: options.modelTier } : {}),
     })
     if (written._tag === 'Err')
       return written
@@ -377,6 +403,7 @@ export async function runSetupPlan(options: RunSetupPlanOptions = {}): Promise<R
     mode,
     ...(options.actionRef !== undefined ? { actionRef: options.actionRef } : {}),
     ...(options.model !== undefined ? { model: options.model } : {}),
+    ...(options.modelTier !== undefined ? { modelTier: options.modelTier } : {}),
     ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
     ...(options.proofMode !== undefined ? { proofMode: options.proofMode } : {}),
   })
@@ -407,6 +434,7 @@ export async function runSetupPlan(options: RunSetupPlanOptions = {}): Promise<R
     missingLogins,
     envFilePath,
     workflowFilePath,
+    ...(options.modelTier !== undefined ? { modelTier: options.modelTier } : {}),
   })
 
   const baseReport: Omit<SetupPlanReport, 'summaryText'> = {

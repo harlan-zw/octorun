@@ -15,7 +15,7 @@ Run the standalone controller when you need webhooks and SQLite state.
 ## Features
 
 - ⚡ **GitHub Actions review and command workflows:** Trigger reviews on `pull_request`, `@octorun review`, finding thread replies, `octorun:review` labels, or schedules.
-- 🌉 **Job-Dispatch Relay with OIDC:** Run `octorun bridge --no-chat-proxy` with a Cloudflare Durable Object or Node relay. Authenticate GitHub Actions workflows via OIDC (`id-token: write`, zero static secrets) or an optional static token. Local CLIs (`claude`, `codex`, `ollama`) review diff JSON without uploading OAuth tokens or running PR code locally.
+- 🌉 **Job-Dispatch Relay with OIDC:** Run `octorun bridge --no-chat-proxy` with a Cloudflare Durable Object or Node relay. The Cloudflare Durable Object relay supports GitHub Actions OIDC (`id-token: write`, zero static secrets), while the Node relay uses `OCTORUN_CLIENT_TOKEN`. Local CLIs (`claude`, `codex`, `ollama`) review diff JSON without uploading OAuth tokens or running PR code locally.
 - 🔁 **Local setup and provider failover:** Verify logins with `octorun auth` and generate secrets or GitHub Actions workflows with `octorun setup`. Fail over across local agent providers on capacity or transient errors.
 - 🛡️ **Gated reviews and sandboxed proofs:** Score changes with a Direction check and pre-review gate. Inspect code with read-only workspace tools and run `node-permission` or `bwrap` proofs.
 - 💾 **Durable standalone controller:** Run `octorun serve` with SQLite state, GitHub App webhooks, polling, repository policy limits, and restart recovery.
@@ -65,7 +65,6 @@ jobs:
         uses: harlan-zw/octorun@v0.3.0 # Pin to the full release commit SHA in production
         with:
           provider: http
-          model: gpt-5
           api-key: ${{ secrets.OCTORUN_API_KEY }}
           proof-mode: node-permission
           github-token: ${{ secrets.GITHUB_TOKEN }}

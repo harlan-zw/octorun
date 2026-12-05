@@ -13,7 +13,7 @@ import { authorizeGitHubCommand, parseGitHubCommand } from './github-commands.ts
 import { createGitHubPublisher, isOctorunFinding, overviewMarker, publicationMarker } from './github-publication.ts'
 import { createGitHubClient, createGitHubSnapshotReader, githubRepositoryPath, parseGitHubActor } from './github.ts'
 import { loadTrustedProjectValues } from './project-values.ts'
-import { createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider } from './providers.ts'
+import { createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, resolveProviderModel } from './providers.ts'
 import { loadTrustedRepoContext } from './repo-config.ts'
 import { createReviewProofRunner, REVIEW_PROOF_MAX_SOURCE_BYTES } from './review-proof.ts'
 import { adversarialReviewPreset, conversationPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport } from './review.ts'
@@ -1221,8 +1221,12 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
 /** Resolves an AgentProvider directly from GitHub Action environment variables. */
 export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, dependencies?: ProviderDependencies): Result<AgentProvider> {
   const kind = firstNonEmpty(env.INPUT_PROVIDER, env.OCTORUN_PROVIDER, 'http').toLowerCase()
-  const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL)
+  const inputModel = firstNonEmpty(env.INPUT_MODEL)
+  const modelTier = firstNonEmpty(env.INPUT_MODEL_TIER, env.OCTORUN_MODEL_TIER) || undefined
   if (kind === 'claude') {
+    const resolvedModel = resolveProviderModel('claude', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
+    if (resolvedModel._tag === 'Err')
+      return resolvedModel
     const claudeEnv: NodeJS.ProcessEnv = { ...env }
     const oauthToken = firstNonEmpty(env.CLAUDE_CODE_OAUTH_TOKEN)
     if (oauthToken)
@@ -1231,7 +1235,7 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
       delete claudeEnv.CLAUDE_CODE_OAUTH_TOKEN
     return ok(createClaudeProvider({
       command: firstNonEmpty(env.INPUT_COMMAND, 'claude'),
-      model: model || 'claude-opus-5-5',
+      ...(resolvedModel.value ? { model: resolvedModel.value } : {}),
       stateDir: firstNonEmpty(env.RUNNER_TEMP, '/tmp'),
       env: claudeEnv,
       allowOAuthToken: Boolean(oauthToken),
@@ -1241,24 +1245,40 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
     const command = firstNonEmpty(env.INPUT_COMMAND, env.OCTORUN_ACP_COMMAND)
     if (!command)
       return err({ _tag: 'Configuration', message: 'ACP provider in GitHub Action requires INPUT_COMMAND or OCTORUN_ACP_COMMAND.' })
+    const resolvedModel = resolveProviderModel('acp', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
+    if (resolvedModel._tag === 'Err')
+      return resolvedModel
     const rawArgs = firstNonEmpty(env.INPUT_ARGS)
     const args = rawArgs ? rawArgs.split(/\s+/) : []
-    return ok(createAcpProvider({ command, args, ...(model ? { model } : {}), allowTools: true, readOnly: true, env }))
+    return ok(createAcpProvider({ command, args, ...(resolvedModel.value ? { model: resolvedModel.value } : {}), allowTools: true, readOnly: true, env }))
   }
   const relayUrl = firstNonEmpty(env.INPUT_RELAY_URL, env.OCTORUN_RELAY_URL)
+  const relayClientToken = firstNonEmpty(env.OCTORUN_CLIENT_TOKEN)
+  const explicitHttpApiKey = firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_API_KEY)
+  if (!relayUrl && relayClientToken && !explicitHttpApiKey) {
+    return err({
+      _tag: 'Configuration',
+      message: 'OCTORUN_CLIENT_TOKEN is set without OCTORUN_RELAY_URL. Set relay-url or OCTORUN_RELAY_URL for relay mode, or pass an explicit api-key / OCTORUN_API_KEY for direct HTTP mode.',
+    })
+  }
   const baseUrl = relayUrl
     ? normalizeRelayBaseUrl(relayUrl)
     : firstNonEmpty(env.INPUT_BASE_URL, env.OCTORUN_BASE_URL, 'https://api.openai.com/v1')
   const apiKey = relayUrl
-    ? firstNonEmpty(env.OCTORUN_CLIENT_TOKEN)
-    : firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_API_KEY, env.OPENAI_API_KEY)
-  const effectiveModel = model || (relayUrl ? 'default' : '')
+    ? relayClientToken
+    : firstNonEmpty(explicitHttpApiKey, env.OPENAI_API_KEY)
+  const resolvedHttpModel = relayUrl
+    ? ok(firstNonEmpty(inputModel, env.OCTORUN_MODEL) || 'default')
+    : resolveProviderModel('http', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
+  if (resolvedHttpModel._tag === 'Err')
+    return resolvedHttpModel
+  const effectiveModel = resolvedHttpModel.value ?? ''
   if (!effectiveModel || !apiKey) {
     return err({
       _tag: 'Configuration',
       message: relayUrl
         ? 'Octorun relay provider requires OCTORUN_CLIENT_TOKEN.'
-        : 'HTTP provider requires model (INPUT_MODEL) and API key (INPUT_API_KEY or OCTORUN_API_KEY).',
+        : 'HTTP provider requires an API key (INPUT_API_KEY or OCTORUN_API_KEY).',
     })
   }
   return createOpenAICompatibleProvider({ baseUrl, model: effectiveModel, apiKey }, dependencies)

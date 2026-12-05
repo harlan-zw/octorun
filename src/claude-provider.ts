@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { chmod, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { claudeEnvironment } from './claude-environment.ts'
+import { DEFAULT_MODEL_TIER, PROVIDER_TIER_MODELS } from './model-tier.ts'
 
 export interface ClaudeProviderOptions {
   stateDir: string
@@ -53,7 +54,7 @@ const integer = (value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value 
 function configuration(options: ClaudeProviderOptions): Result<Configuration> {
   const configured: Configuration = {
     stateDir: resolve(options.stateDir),
-    model: options.model ?? 'claude-opus-5-5',
+    model: options.model ?? PROVIDER_TIER_MODELS.claude[DEFAULT_MODEL_TIER]!,
     command: options.command ?? 'claude',
     args: [...(options.args ?? [])],
     timeoutMs: options.timeoutMs ?? 180_000,
