@@ -75,7 +75,7 @@ export interface SetupPlanReport {
 }
 
 export const DEFAULT_CHECKOUT_REF = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-export const DEFAULT_ACTION_REF = 'harlan-zw/octorun@v0.2.0'
+export const DEFAULT_ACTION_REF = 'harlan-zw/octorun@v0.3.0'
 export const DEFAULT_BRIDGE_ENV_RELATIVE_PATH = join('.config', 'octorun', 'bridge.env')
 
 const SINGLE_LINE_VALUE_RE = /^[^\r\n\0]+$/

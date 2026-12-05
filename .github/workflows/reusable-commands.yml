@@ -1,0 +1,61 @@
+name: Octorun Reusable Commands
+
+on:
+  workflow_call:
+    inputs:
+      relay-url:
+        description: URL of the Octorun bridge relay.
+        required: true
+        type: string
+      model:
+        description: Optional model identifier passed to the bridge worker.
+        required: false
+        default: ''
+        type: string
+      handle:
+        description: Mention handle used to trigger comment commands (without leading @).
+        required: false
+        default: octorun
+        type: string
+      trigger-label:
+        description: Pull request label that triggers a review on labeled events.
+        required: false
+        default: octorun:review
+        type: string
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+    secrets:
+      OCTORUN_CLIENT_TOKEN:
+        description: Optional static relay client token when not using GitHub Actions OIDC.
+        required: false
+
+jobs:
+  command:
+    if: >-
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.issue.state == 'open' && github.event.sender.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'pull_request_review_comment' && github.event.pull_request.state == 'open' && github.event.pull_request.head.repo.full_name == github.repository && github.event.comment.in_reply_to_id != null && github.event.sender.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == inputs.trigger-label && github.event.sender.type == 'User')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    steps:
+      - name: Run Octorun command
+        uses: harlan-zw/octorun@v0.3.0
+        with:
+          model: ${{ inputs.model }}
+          relay-url: ${{ inputs.relay-url }}
+          relay-mode: job
+          handle: ${{ inputs.handle }}
+          trigger-label: ${{ inputs.trigger-label }}
+          proof-mode: off
+          oidc-audience: ${{ inputs.oidc-audience }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}

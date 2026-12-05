@@ -31,7 +31,11 @@ inputs:
     required: false
     default: job
   api-key:
-    description: Provider API key (pass via secrets). Relays require OCTORUN_CLIENT_TOKEN.
+    description: 'Provider API key (pass via secrets). Relays use GitHub Actions OIDC (id-token: write) or optional OCTORUN_CLIENT_TOKEN.'
+    required: false
+    default: ''
+  oidc-audience:
+    description: Optional OIDC token audience when authenticating to a relay via GitHub Actions OIDC (defaults to relay origin).
     required: false
     default: ''
   pull-request-number:
@@ -94,6 +98,7 @@ runs:
         INPUT_RELAY_URL: ${{ inputs.relay-url }}
         INPUT_RELAY_MODE: ${{ inputs.relay-mode }}
         INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
         INPUT_PULL_REQUEST_NUMBER: ${{ inputs.pull-request-number }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_PROOF_MODE: ${{ inputs.proof-mode }}

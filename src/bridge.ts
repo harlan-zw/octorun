@@ -260,7 +260,7 @@ async function executeReviewJob(
   provider: AgentProvider,
   jobId: string,
   signal: AbortSignal,
-): Promise<Result<JsonValue>> {
+): Promise<Result<{ report: JsonValue, proofScript?: string }>> {
   if (signal.aborted)
     return err({ _tag: 'Permanent', message: 'Review job was cancelled.' })
 
@@ -305,6 +305,7 @@ async function executeReviewJob(
       snapshots: {
         read: async () => ok(parsedSnapshot.value),
       },
+      ...(payload.proofEnabled ? { deferredProof: true } : {}),
       loadRepoContext: async () => ok(repoContext),
       ...(projectValues !== undefined ? { loadProjectValues: async () => ok(projectValues) } : {}),
     })
@@ -400,7 +401,16 @@ async function executeReviewJob(
         message: parsedReport._tag === 'Err' ? parsedReport.error.message : 'Review pipeline did not produce a verified report.',
       })
     }
-    return ok(verifyOutput)
+    let proofScript: string | undefined
+    if (payload.proofEnabled && parsedReport.value.findings.length > 0) {
+      const reviewTask = finished.tasks.find(task => task.definition.uses === 'review.adversarial' || task.definition.uses === 'review.planned')
+      if (isPlainRecord(reviewTask?.output) && typeof reviewTask.output.proofScript === 'string' && reviewTask.output.proofScript.trim().length > 0)
+        proofScript = reviewTask.output.proofScript
+    }
+    return ok({
+      report: verifyOutput,
+      ...(proofScript !== undefined ? { proofScript } : {}),
+    })
   }
   finally {
     if (onAbort)
@@ -697,7 +707,8 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
             status: 200,
             body: {
               ok: true,
-              report: result.value,
+              report: result.value.report,
+              ...(result.value.proofScript !== undefined ? { proofScript: result.value.proofScript } : {}),
               providerId: options.provider.id,
             },
           })
@@ -861,9 +872,11 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
           return
         }
         if (frame._tag === 'Ping') {
-          sendFrame(socket, { _tag: 'Pong', at: frame.at })
+          sendFrame(socket, { _tag: 'Pong', ...(frame.at !== undefined ? { at: frame.at } : {}) })
           return
         }
+        if (frame._tag === 'Pong')
+          return
         if (frame._tag === 'ChatRequest') {
           if (closing) {
             sendFrame(socket, {

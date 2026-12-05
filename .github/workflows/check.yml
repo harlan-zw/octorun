@@ -36,3 +36,5 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - name: Verify bundled action is up to date
+        run: git diff --exit-code -- dist/action.mjs

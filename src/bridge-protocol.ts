@@ -91,6 +91,7 @@ export interface ReviewJobRequestPayload {
   projectValues?: JsonValue
   useGate?: boolean
   full?: boolean
+  proofEnabled?: boolean
   model?: string
 }
 
@@ -107,14 +108,16 @@ export interface ConversationJobRequestPayload {
 
 export type WorkerFrame
   = | { _tag: 'Hello', token: string, workerId: string, providerId: string, maxConcurrency: number, capabilities?: BridgeCapability[], providers?: BridgeProviderStatus[] }
-    | { _tag: 'Pong', at: number }
+    | { _tag: 'Ping', at?: number }
+    | { _tag: 'Pong', at?: number }
     | { _tag: 'ChatResponse', jobId: string, status: number, body: JsonValue }
     | { _tag: 'ReviewJobResponse', jobId: string, status: number, body: JsonValue }
     | { _tag: 'ConversationJobResponse', jobId: string, status: number, body: JsonValue }
 
 export type RelayFrame
   = | { _tag: 'Welcome', workerId: string }
-    | { _tag: 'Ping', at: number }
+    | { _tag: 'Ping', at?: number }
+    | { _tag: 'Pong', at?: number }
     | { _tag: 'ChatRequest', jobId: string, body: OpenAIChatRequest }
     | { _tag: 'ChatCancel', jobId: string }
     | { _tag: 'ReviewJobRequest', jobId: string, payload: ReviewJobRequestPayload }
@@ -338,6 +341,19 @@ const BRIDGE_PROVIDER_KINDS = new Set<BridgeProviderKind>(['claude', 'codex', 'a
 const BRIDGE_CAPABILITIES = new Set<BridgeCapability>(['chat', 'review-job'])
 const COMMIT_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i
 
+export function parseBridgeCapabilities(raw: unknown): Result<BridgeCapability[]> {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 8)
+    return err({ _tag: 'Configuration', message: 'Invalid Hello capabilities list.' })
+  const result: BridgeCapability[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !BRIDGE_CAPABILITIES.has(item as BridgeCapability))
+      return err({ _tag: 'Configuration', message: 'Invalid Hello capabilities list.' })
+    if (!result.includes(item as BridgeCapability))
+      result.push(item as BridgeCapability)
+  }
+  return ok(result)
+}
+
 export function parseBridgeProviderStatuses(raw: unknown): Result<BridgeProviderStatus[]> {
   if (!Array.isArray(raw) || raw.length > 16)
     return err({ _tag: 'Configuration', message: 'Bridge providers must be an array of at most 16 entries.' })
@@ -380,6 +396,8 @@ export function parseReviewJobRequestPayload(raw: unknown): Result<ReviewJobRequ
     return err({ _tag: 'Configuration', message: 'Review job useGate must be a boolean.' })
   if (raw.full !== undefined && typeof raw.full !== 'boolean')
     return err({ _tag: 'Configuration', message: 'Review job full must be a boolean.' })
+  if (raw.proofEnabled !== undefined && typeof raw.proofEnabled !== 'boolean')
+    return err({ _tag: 'Configuration', message: 'Review job proofEnabled must be a boolean.' })
   if (raw.model !== undefined && !isNonEmptyString(raw.model, 200))
     return err({ _tag: 'Configuration', message: 'Review job model must be a non-empty string.' })
   return ok({
@@ -392,6 +410,7 @@ export function parseReviewJobRequestPayload(raw: unknown): Result<ReviewJobRequ
     ...(raw.projectValues !== undefined ? { projectValues: raw.projectValues } : {}),
     ...(raw.useGate !== undefined ? { useGate: raw.useGate } : {}),
     ...(raw.full !== undefined ? { full: raw.full } : {}),
+    ...(raw.proofEnabled !== undefined ? { proofEnabled: raw.proofEnabled } : {}),
     ...(raw.model !== undefined ? { model: raw.model } : {}),
   })
 }
@@ -445,11 +464,10 @@ export function parseWorkerFrame(raw: unknown): Result<WorkerFrame> {
     }
     let capabilities: BridgeCapability[] | undefined
     if (value.capabilities !== undefined) {
-      if (!Array.isArray(value.capabilities) || value.capabilities.length === 0 || value.capabilities.length > 8
-        || value.capabilities.some(item => typeof item !== 'string' || !BRIDGE_CAPABILITIES.has(item as BridgeCapability))) {
-        return err({ _tag: 'Configuration', message: 'Invalid Hello capabilities list.' })
-      }
-      capabilities = value.capabilities as BridgeCapability[]
+      const parsedCapabilities = parseBridgeCapabilities(value.capabilities)
+      if (parsedCapabilities._tag === 'Err')
+        return parsedCapabilities
+      capabilities = parsedCapabilities.value
     }
     let providers: BridgeProviderStatus[] | undefined
     if (value.providers !== undefined) {
@@ -469,10 +487,10 @@ export function parseWorkerFrame(raw: unknown): Result<WorkerFrame> {
     })
   }
 
-  if (value._tag === 'Pong') {
-    if (typeof value.at !== 'number' || !Number.isFinite(value.at) || value.at < 0)
-      return err({ _tag: 'Configuration', message: 'Invalid Pong frame payload.' })
-    return ok({ _tag: 'Pong', at: value.at })
+  if (value._tag === 'Ping' || value._tag === 'Pong') {
+    if (value.at !== undefined && (typeof value.at !== 'number' || !Number.isFinite(value.at) || value.at < 0))
+      return err({ _tag: 'Configuration', message: `Invalid ${value._tag} frame payload.` })
+    return ok({ _tag: value._tag, ...(value.at !== undefined ? { at: value.at } : {}) })
   }
 
   if (value._tag === 'ChatResponse' || value._tag === 'ReviewJobResponse' || value._tag === 'ConversationJobResponse') {
@@ -506,10 +524,10 @@ export function parseRelayFrame(raw: unknown): Result<RelayFrame> {
     return ok({ _tag: 'Welcome', workerId: value.workerId })
   }
 
-  if (value._tag === 'Ping') {
-    if (typeof value.at !== 'number' || !Number.isFinite(value.at) || value.at < 0)
-      return err({ _tag: 'Configuration', message: 'Invalid Ping frame payload.' })
-    return ok({ _tag: 'Ping', at: value.at })
+  if (value._tag === 'Ping' || value._tag === 'Pong') {
+    if (value.at !== undefined && (typeof value.at !== 'number' || !Number.isFinite(value.at) || value.at < 0))
+      return err({ _tag: 'Configuration', message: `Invalid ${value._tag} frame payload.` })
+    return ok({ _tag: value._tag, ...(value.at !== undefined ? { at: value.at } : {}) })
   }
 
   if (value._tag === 'ChatRequest') {

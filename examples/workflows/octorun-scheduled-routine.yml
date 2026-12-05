@@ -60,7 +60,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Octorun review via Job-Dispatch relay
-        uses: harlan-zw/octorun@v0.2.5
+        uses: harlan-zw/octorun@v0.3.0
         with:
           pull-request-number: ${{ matrix.pr_number }}
           relay-url: ${{ vars.OCTORUN_RELAY_URL }}

@@ -11,7 +11,7 @@ import { COMPILED_SPECIALIZED_CHECKS, planPullRequestReview, SANITY_ROLE_PROMPT,
 import { combineMergeRisk, DEFAULT_MERGE_RISK_POLICY, matchesGlob, mergeRiskFloor } from './merge-risk.ts'
 import { formatProjectValuesContext } from './project-values.ts'
 import { DEFAULT_REPO_GATE_CONFIG } from './repo-config.ts'
-import { createReviewProofRunner } from './review-proof.ts'
+import { createReviewProofRunner, REVIEW_PROOF_MAX_SOURCE_BYTES } from './review-proof.ts'
 import { err, isJsonValue, ok } from './types.ts'
 import { captureWorkspaceStatus, createWorkspaceReviewTools, verifyWorkspaceClean } from './workspace.ts'
 
@@ -129,6 +129,8 @@ export interface ReviewDependencies {
   snapshots: SnapshotReader
   previousReview?: (context: TaskContext) => Promise<PreviousReview | null>
   prepareWorkspace?: (repository: string, target: Extract<EventTarget, { _tag: 'PullRequest' }>, signal: AbortSignal) => Promise<Result<ReviewWorkspaceLease | null>>
+  /** Allows remote/bridge reviewers without a local workspace to emit an optional bounded proofScript for runner-side sandboxed execution. */
+  deferredProof?: boolean
   loadRepoContext?: (repository: string, signal: AbortSignal) => Promise<Result<LoadedRepoContext>>
   loadProjectValues?: (repository: string, signal: AbortSignal) => Promise<Result<ProjectValuesContext>>
 }
@@ -672,9 +674,19 @@ interface ReviewOutput {
   premise?: ReviewPremise
   mergeRiskClaim?: MergeRisk
   proof?: ReviewProofSummary
+  proofScript?: string
   checksRun?: PlannedCheckId[]
   skippedByGate?: boolean
   shortCircuitedByDirection?: boolean
+}
+
+function parseOptionalProofScript(value: unknown): string | undefined {
+  if (typeof value !== 'string')
+    return undefined
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || Buffer.byteLength(trimmed, 'utf8') > REVIEW_PROOF_MAX_SOURCE_BYTES)
+    return undefined
+  return trimmed
 }
 
 function parseReviewOutput(value: unknown): Result<ReviewOutput> {
@@ -692,6 +704,13 @@ function parseReviewOutput(value: unknown): Result<ReviewOutput> {
   const proof = parseProofSummary(value.proof)
   if (proof._tag === 'Err')
     return proof
+  let proofScript: string | undefined
+  if (value.proofScript !== undefined) {
+    const parsedScript = parseOptionalProofScript(value.proofScript)
+    if (parsedScript === undefined)
+      return invalid('Reviewer proofScript must be bounded non-empty TypeScript source.')
+    proofScript = parsedScript
+  }
   if (value.checksRun !== undefined && (!Array.isArray(value.checksRun) || value.checksRun.length > 16 || value.checksRun.some(id => !isPlannedCheckId(id))))
     return invalid('Reviewer checksRun list is invalid.')
   if (value.skippedByGate !== undefined && typeof value.skippedByGate !== 'boolean')
@@ -704,6 +723,7 @@ function parseReviewOutput(value: unknown): Result<ReviewOutput> {
     ...(premise.value === undefined ? {} : { premise: premise.value }),
     ...(mergeRiskClaim.value === undefined ? {} : { mergeRiskClaim: mergeRiskClaim.value }),
     ...(proof.value === undefined ? {} : { proof: proof.value }),
+    ...(proofScript === undefined ? {} : { proofScript }),
     ...(value.checksRun === undefined ? {} : { checksRun: value.checksRun as PlannedCheckId[] }),
     ...(value.skippedByGate === undefined ? {} : { skippedByGate: value.skippedByGate }),
     ...(value.shortCircuitedByDirection === undefined ? {} : { shortCircuitedByDirection: value.shortCircuitedByDirection }),
@@ -1100,7 +1120,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     repoContext: LoadedRepoContext | null,
     options: { roles: string[], maxFindings: number, maxOutputTokens: number, maxParallelReviewers: number },
     initialUsage: Usage,
-  ): Promise<{ _tag: 'Ok', candidates: ReviewCandidate[], reviewers: number, premise?: ReviewPremise, mergeRiskClaim?: MergeRisk, proof?: ReviewProofSummary, usage: Usage } | { _tag: 'Err', error: TaskFailure, usage: Usage }> {
+  ): Promise<{ _tag: 'Ok', candidates: ReviewCandidate[], reviewers: number, premise?: ReviewPremise, mergeRiskClaim?: MergeRisk, proof?: ReviewProofSummary, proofScript?: string, usage: Usage } | { _tag: 'Err', error: TaskFailure, usage: Usage }> {
     const lease = dependencies.prepareWorkspace && context.event.target._tag === 'PullRequest'
       ? await dependencies.prepareWorkspace(context.event.repository.fullName, context.event.target, context.signal)
       : ok(null)
@@ -1139,21 +1159,26 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       : null
 
     const guidance = repoGuidanceSuffix(repoContext)
+    const deferredProofEnabled = !proofRunner && dependencies.deferredProof === true
     const toolNotice = toolBundle
       ? `You have read-only workspace tools (\`review_read\`, \`review_search\`${proofRunner ? ', and one `review_proof` invocation' : ''}). Inspect callers outside the diff when needed. Never modify files.`
       : inertInstructions
+    const deferredProofNotice = deferredProofEnabled
+      ? ' If you report a concrete critical or high finding that a short read-only Node TypeScript script can reproduce against the checked-out repository, you may include an optional top-level "proofScript" string (at most 20000 bytes); the CI runner executes it in a read-only sandbox before publishing.'
+      : ''
 
     let usage = initialUsage
     const candidates: ReviewCandidate[] = []
     let premise: ReviewPremise | undefined
     let mergeRiskClaim: MergeRisk | undefined
+    let proofScript: string | undefined
     try {
       // Each bounded batch reserves input and output tokens before it invokes a provider.
       for (let offset = 0; offset < options.roles.length; offset += options.maxParallelReviewers) {
         const roles = options.roles.slice(offset, offset + options.maxParallelReviewers)
         const planned = await reserveTurns(context, roles.map(role => ({
           messages: [
-            { role: 'system', content: `${toolNotice}\n${githubCommentStyle}\nReview as a ${role} specialist. Report only concrete defects introduced by the diff. In each finding, name the defect, say when it occurs, and explain what breaks. Return JSON {"premise":{"verdict":"sound","reason":"short reason"},"mergeRisk":{"verdict":"contained","reason":"short reason"},"findings":[{"path":"file","side":"RIGHT","line":1,"title":"short title","body":"concrete trigger and impact","evidence":"exact changed source text","severity":"high","confidence":90,"impact":85,"suggestion":"optional single-hunk replacement line(s) without backtick fences"}]}. premise, mergeRisk, impact, and suggestion are optional. Allowed sides: LEFT, RIGHT. Allowed severities: critical, high, medium, low. Allowed mergeRisk verdicts: contained, reviewable, sensitive. Use an empty findings array when there are no actionable findings. Do not report style preferences. Maximum ${options.maxFindings} findings.${guidance}` },
+            { role: 'system', content: `${toolNotice}\n${githubCommentStyle}\nReview as a ${role} specialist. Report only concrete defects introduced by the diff. In each finding, name the defect, say when it occurs, and explain what breaks. Return JSON {"premise":{"verdict":"sound","reason":"short reason"},"mergeRisk":{"verdict":"contained","reason":"short reason"},"findings":[{"path":"file","side":"RIGHT","line":1,"title":"short title","body":"concrete trigger and impact","evidence":"exact changed source text","severity":"high","confidence":90,"impact":85,"suggestion":"optional single-hunk replacement line(s) without backtick fences"}]}. premise, mergeRisk, impact, and suggestion are optional. Allowed sides: LEFT, RIGHT. Allowed severities: critical, high, medium, low. Allowed mergeRisk verdicts: contained, reviewable, sensitive. Use an empty findings array when there are no actionable findings. Do not report style preferences. Maximum ${options.maxFindings} findings.${deferredProofNotice}${guidance}` },
             { role: 'user', content: JSON.stringify(reviewEvidence(filteredSnapshot)) },
           ],
           maxOutputTokens: options.maxOutputTokens,
@@ -1189,6 +1214,8 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
               const parsedRisk = parseMergeRiskValue(response.mergeRisk)
               if (parsedRisk._tag === 'Ok' && parsedRisk.value)
                 mergeRiskClaim = mergeRiskClaim ? combineMergeRisk(mergeRiskClaim, parsedRisk.value) : parsedRisk.value
+              if (deferredProofEnabled && !proofScript)
+                proofScript = parseOptionalProofScript(response.proofScript)
             }
           }
         }
@@ -1216,6 +1243,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       ...(premise === undefined ? {} : { premise }),
       ...(mergeRiskClaim === undefined ? {} : { mergeRiskClaim }),
       ...(proof === undefined ? {} : { proof }),
+      ...(proofScript === undefined ? {} : { proofScript }),
       usage,
     }
   }
@@ -1338,6 +1366,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
         ...(pass.premise === undefined ? {} : { premise: pass.premise }),
         ...(pass.mergeRiskClaim === undefined ? {} : { mergeRiskClaim: pass.mergeRiskClaim }),
         ...(pass.proof === undefined ? {} : { proof: pass.proof }),
+        ...(pass.proofScript === undefined ? {} : { proofScript: pass.proofScript }),
       }),
       usage: pass.usage,
     }
@@ -1400,6 +1429,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
     let premise: ReviewPremise | undefined
     let mergeRiskClaim: MergeRisk | undefined
     let proof: ReviewProofSummary | undefined
+    let proofScript: string | undefined
     const guidance = repoGuidanceSuffix(repoContext)
 
     for (const check of input.plan.stage2) {
@@ -1422,6 +1452,8 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
           mergeRiskClaim = mergeRiskClaim ? combineMergeRisk(mergeRiskClaim, pass.mergeRiskClaim) : pass.mergeRiskClaim
         if (pass.proof)
           proof = pass.proof
+        if (pass.proofScript && !proofScript)
+          proofScript = pass.proofScript
         checksRun.push('adversarial')
         continue
       }
@@ -1510,6 +1542,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
         ...(premise === undefined ? {} : { premise }),
         ...(mergeRiskClaim === undefined ? {} : { mergeRiskClaim }),
         ...(proof === undefined ? {} : { proof }),
+        ...(proofScript === undefined ? {} : { proofScript }),
       }),
       usage,
     }

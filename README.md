@@ -15,7 +15,7 @@ Run the standalone controller when you need webhooks and SQLite state.
 ## Features
 
 - ⚡ **GitHub Actions review and command workflows:** Trigger reviews on `pull_request`, `@octorun review`, finding thread replies, `octorun:review` labels, or schedules.
-- 🌉 **Job-Dispatch Relay:** Run `octorun bridge --no-chat-proxy` with a Cloudflare Durable Object or Node relay. Local CLIs (`claude`, `codex`, `ollama`) review diff JSON without uploading OAuth tokens or running PR code locally.
+- 🌉 **Job-Dispatch Relay with OIDC:** Run `octorun bridge --no-chat-proxy` with a Cloudflare Durable Object or Node relay. Authenticate GitHub Actions workflows via OIDC (`id-token: write`, zero static secrets) or an optional static token. Local CLIs (`claude`, `codex`, `ollama`) review diff JSON without uploading OAuth tokens or running PR code locally.
 - 🔁 **Local setup and provider failover:** Verify logins with `octorun auth` and generate secrets or GitHub Actions workflows with `octorun setup`. Fail over across local agent providers on capacity or transient errors.
 - 🛡️ **Gated reviews and sandboxed proofs:** Score changes with a Direction check and pre-review gate. Inspect code with read-only workspace tools and run `node-permission` or `bwrap` proofs.
 - 💾 **Durable standalone controller:** Run `octorun serve` with SQLite state, GitHub App webhooks, polling, repository policy limits, and restart recovery.
@@ -23,7 +23,8 @@ Run the standalone controller when you need webhooks and SQLite state.
 ## Setup
 
 Octorun requires Node.js 24 or newer.
-`@harlan-zw/octorun` is currently distributed through GitHub Releases (`v0.2.5`) and source checkouts, with no npm registry package yet.
+`@harlan-zw/octorun` is currently distributed through GitHub Releases (`v0.3.0`) and source checkouts, with no npm registry package yet.
+Each release includes a pre-bundled `dist/action.mjs` with zero runtime `npm install` overhead in GitHub Actions.
 
 ### Option 1: GitHub Actions with an API key (fastest)
 
@@ -61,7 +62,7 @@ jobs:
           persist-credentials: false
 
       - name: Run Octorun review
-        uses: harlan-zw/octorun@v0.2.5 # Pin to the full release commit SHA in production
+        uses: harlan-zw/octorun@v0.3.0 # Pin to the full release commit SHA in production
         with:
           provider: http
           api-key: ${{ secrets.OCTORUN_API_KEY }}
@@ -77,10 +78,10 @@ jobs:
 Use this path to review pull requests with your local `claude`, `codex`, or `ollama` setup.
 Read [COMPLIANCE.md](COMPLIANCE.md) before connecting a personal subscription to CI.
 
-Install the `octorun` CLI globally from the `v0.2.5` GitHub tag:
+Install the `octorun` CLI globally from the `v0.3.0` GitHub tag:
 
 ```bash
-pnpm add --global github:harlan-zw/octorun#v0.2.5
+pnpm add --global github:harlan-zw/octorun#v0.3.0
 octorun version
 ```
 

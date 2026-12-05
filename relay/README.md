@@ -24,18 +24,24 @@ pnpm deploy
 
 Note the deployed URL, such as `https://octorun-relay.<your-subdomain>.workers.dev`.
 
-### 3. Configure Required Secrets
+### 3. Configure Required Secrets and OIDC Allowlist
 
-Generate two strong random secrets.
-Set them on your deployed Cloudflare Worker.
+Generate a strong random bridge secret and set it on your deployed Cloudflare Worker.
+For GitHub Actions callers, configure an OIDC allowlist (`OCTORUN_OIDC_ALLOWED_REPOS` or `OCTORUN_OIDC_ALLOWED_OWNERS`) so workflows authenticate with short-lived GitHub OIDC JWTs and zero repository secrets.
+You can also set an optional `OCTORUN_CLIENT_TOKEN` for non-GitHub callers or `/v1/chat/completions`.
 
 ```bash
-pnpm exec wrangler secret put OCTORUN_CLIENT_TOKEN
 pnpm exec wrangler secret put OCTORUN_BRIDGE_SECRET
+pnpm exec wrangler secret put OCTORUN_OIDC_ALLOWED_REPOS
+# Optional static token fallback (also required for /v1/chat/completions):
+pnpm exec wrangler secret put OCTORUN_CLIENT_TOKEN
 ```
 
-- `OCTORUN_CLIENT_TOKEN`: Bearer token required by `POST /v1/jobs/review` and `POST /v1/chat/completions`.
 - `OCTORUN_BRIDGE_SECRET`: Shared secret required by the `GET /worker/connect` handshake.
+- `OCTORUN_OIDC_ALLOWED_REPOS`: Comma-separated `owner/repo` allowlist verified against GitHub's JWKS and bound to each job payload's `repository`.
+- `OCTORUN_OIDC_ALLOWED_OWNERS`: Optional comma-separated GitHub owner allowlist for GitHub Actions OIDC JWTs.
+- `OCTORUN_OIDC_AUDIENCE`: Optional expected JWT audience (defaults to the relay origin URL).
+- `OCTORUN_CLIENT_TOKEN`: Optional static bearer token accepted by `POST /v1/jobs/review`, `POST /v1/jobs/conversation`, and `POST /v1/chat/completions`.
 
 ### 4. Configure Optional Fallback Secrets
 
@@ -72,8 +78,9 @@ The `providers` list aggregates provider readiness across connected bridges, ded
 | --- | --- | --- |
 | `GET` | `/health` | Returns connected bridge count, active job count, and aggregated `providers` status. |
 | `GET` | `/worker/connect` | Accepts hibernatable WebSocket connections from `octorun bridge`. |
-| `POST` | `/v1/jobs/review` | Dispatches a structured pull request review job to a `review-job` capable bridge and returns the verified report. |
-| `POST` | `/v1/chat/completions` | Forwards OpenAI-compatible chat requests to an available bridge. |
+| `POST` | `/v1/jobs/review` | Dispatches a structured pull request review job to a `review-job` capable bridge and returns the verified report. Accepts GitHub Actions OIDC JWTs or `OCTORUN_CLIENT_TOKEN`. |
+| `POST` | `/v1/jobs/conversation` | Dispatches a review thread reply job to a `review-job` capable bridge. Accepts GitHub Actions OIDC JWTs or `OCTORUN_CLIENT_TOKEN`. |
+| `POST` | `/v1/chat/completions` | Forwards OpenAI-compatible chat requests to an available bridge. Requires `OCTORUN_CLIENT_TOKEN`. |
 
 ## Optional Pool Routing
 

@@ -16,6 +16,7 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
+  id-token: write
 
 jobs:
   review:
@@ -27,7 +28,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Run Octorun review
-        uses: harlan-zw/octorun@v0.2.5
+        uses: harlan-zw/octorun@v0.3.0
         with:
           # Mode 1: Job-Dispatch relay (default when OCTORUN_RELAY_URL is set).
           # Dispatches one verified review job to your local bridge running unmodified CLIs.
