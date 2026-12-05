@@ -125,5 +125,28 @@ describe('model tier abstraction', () => {
       INPUT_MODEL_TIER: 'standard',
     })
     expect(claudeStandard._tag).toBe('Ok')
+
+    const relayMissingUrl = providerFromActionEnv({
+      INPUT_PROVIDER: 'http',
+      OCTORUN_CLIENT_TOKEN: 'relay-client-secret',
+      OPENAI_API_KEY: 'sk-inherited-runner-key',
+    })
+    expect(relayMissingUrl._tag).toBe('Err')
+  })
+
+  it('rejects untrusted runtime modelTier values in writeBridgeEnvFile', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'octorun-tier-invalid-'))
+    try {
+      const invalid = await writeBridgeEnvFile(join(dir, 'bad.env'), {
+        relayUrl: 'https://relay.example.workers.dev',
+        bridgeSecret: 'secret-1',
+        clientToken: 'token-1',
+        modelTier: 'fast\nEXPLOIT=1' as never,
+      })
+      expect(invalid._tag).toBe('Err')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

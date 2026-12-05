@@ -1100,12 +1100,20 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
     return ok(createAcpProvider({ command, args, ...(resolvedModel.value ? { model: resolvedModel.value } : {}), allowTools: true, readOnly: true, env }))
   }
   const relayUrl = firstNonEmpty(env.INPUT_RELAY_URL, env.OCTORUN_RELAY_URL)
+  const relayClientToken = firstNonEmpty(env.OCTORUN_CLIENT_TOKEN)
+  const explicitHttpApiKey = firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_API_KEY)
+  if (!relayUrl && relayClientToken && !explicitHttpApiKey) {
+    return err({
+      _tag: 'Configuration',
+      message: 'OCTORUN_CLIENT_TOKEN is set without OCTORUN_RELAY_URL. Set relay-url or OCTORUN_RELAY_URL for relay mode, or pass an explicit api-key / OCTORUN_API_KEY for direct HTTP mode.',
+    })
+  }
   const baseUrl = relayUrl
     ? normalizeRelayBaseUrl(relayUrl)
     : firstNonEmpty(env.INPUT_BASE_URL, env.OCTORUN_BASE_URL, 'https://api.openai.com/v1')
   const apiKey = relayUrl
-    ? firstNonEmpty(env.OCTORUN_CLIENT_TOKEN)
-    : firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_API_KEY, env.OPENAI_API_KEY)
+    ? relayClientToken
+    : firstNonEmpty(explicitHttpApiKey, env.OPENAI_API_KEY)
   const resolvedHttpModel = relayUrl
     ? ok(firstNonEmpty(inputModel, env.OCTORUN_MODEL) || 'default')
     : resolveProviderModel('http', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })

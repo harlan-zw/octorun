@@ -7,7 +7,7 @@ import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { detectLocalAgents, nativeLoginCommand, toBridgeProviderStatuses } from './local-agents.ts'
-import { DEFAULT_MODEL_TIER } from './model-tier.ts'
+import { DEFAULT_MODEL_TIER, parseModelTier } from './model-tier.ts'
 import { err, ok } from './types.ts'
 
 export type GitHubActionWorkflowMode = 'bridge' | 'action-claude' | 'action-api'
@@ -140,6 +140,14 @@ export async function writeBridgeEnvFile(
   if (parsedUrl.protocol !== 'https:' && !isLoopback)
     return err({ _tag: 'Configuration', message: 'Bridge relayUrl must use HTTPS or a loopback HTTP URL.' })
 
+  let validatedTier: ModelTier | undefined
+  if (input.modelTier !== undefined) {
+    const parsedTier = parseModelTier(input.modelTier)
+    if (parsedTier._tag === 'Err')
+      return parsedTier
+    validatedTier = parsedTier.value
+  }
+
   const resolvedPath = resolve(filePath)
   const parentDir = dirname(resolvedPath)
   const lines = [
@@ -150,8 +158,8 @@ export async function writeBridgeEnvFile(
   ]
   if (input.providers && input.providers.length > 0)
     lines.push(`OCTORUN_BRIDGE_PROVIDERS=${input.providers.join(',')}`)
-  if (input.modelTier && input.modelTier !== DEFAULT_MODEL_TIER)
-    lines.push(`OCTORUN_MODEL_TIER=${input.modelTier}`)
+  if (validatedTier && validatedTier !== DEFAULT_MODEL_TIER)
+    lines.push(`OCTORUN_MODEL_TIER=${validatedTier}`)
 
   const content = `${lines.join('\n')}\n`
 
@@ -187,7 +195,8 @@ export function renderGitHubActionWorkflow(options: RenderGitHubActionWorkflowOp
     : DEFAULT_ACTION_REF
   const proofMode = options.proofMode ?? 'node-permission'
   const model = options.model && isSingleLineValue(options.model) ? options.model.trim() : undefined
-  const modelTier = options.modelTier && options.modelTier !== DEFAULT_MODEL_TIER ? options.modelTier : undefined
+  const parsedModelTier = options.modelTier !== undefined ? parseModelTier(options.modelTier) : undefined
+  const modelTier = parsedModelTier && parsedModelTier._tag === 'Ok' && parsedModelTier.value !== DEFAULT_MODEL_TIER ? parsedModelTier.value : undefined
   const baseUrl = options.baseUrl && isSingleLineValue(options.baseUrl) ? options.baseUrl.trim() : undefined
 
   const withLines: string[] = []
