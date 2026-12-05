@@ -50,6 +50,7 @@ function makeOctorunFindingBody(): string {
 function createActionMockFetch(options: {
   repository: string
   pullRequestNumber: number
+  pullRequestState?: 'open' | 'closed'
   headSha?: string
   baseSha?: string
   permissions?: Record<string, { id: number, permission: string }>
@@ -106,7 +107,7 @@ function createActionMockFetch(options: {
         number: options.pullRequestNumber,
         title: 'Fix token check',
         body: 'Guard empty tokens.',
-        state: 'open',
+        state: options.pullRequestState ?? 'open',
         draft: false,
         changed_files: 1,
         updated_at: '2026-12-04T00:00:00Z',
@@ -678,6 +679,85 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     }, { fetch: mock.fetch })
 
     expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(mock.githubRequests.filter(req => req.method !== 'GET')).toHaveLength(0)
+  })
+
+  it('cleanly skips review-thread replies and review commands on closed pull requests without failing the workflow', async () => {
+    const rootComment = {
+      id: 960,
+      user: { id: BOT_ID, login: 'github-actions[bot]', type: 'Bot' },
+      body: makeOctorunFindingBody(),
+      path: 'src/auth.ts',
+      line: 2,
+      original_commit_id: HEAD_SHA,
+      pull_request_url: 'https://api.github.com/repos/acme/repo/pulls/14',
+    }
+    const replyEventPath = await writeEvent({
+      action: 'created',
+      repository: { full_name: 'acme/repo' },
+      pull_request: { number: 14, state: 'closed', head: { sha: HEAD_SHA } },
+      comment: {
+        id: 961,
+        in_reply_to_id: 960,
+        body: 'Follow-up after merge.',
+        user: { id: 10, login: 'maintainer', type: 'User' },
+      },
+      sender: { id: 10, login: 'maintainer', type: 'User' },
+    })
+    const reviewEventPath = await writeEvent({
+      action: 'created',
+      repository: { full_name: 'acme/repo' },
+      issue: { number: 14, state: 'closed', pull_request: { url: 'https://api.github.com/repos/acme/repo/pulls/14' } },
+      comment: {
+        id: 962,
+        body: '@octorun review',
+        user: { id: 10, login: 'maintainer', type: 'User' },
+      },
+      sender: { id: 10, login: 'maintainer', type: 'User' },
+    })
+
+    const mock = createActionMockFetch({
+      repository: 'acme/repo',
+      pullRequestNumber: 14,
+      pullRequestState: 'closed',
+      permissions: { maintainer: { id: 10, permission: 'write' } },
+      rootComments: { 960: rootComment },
+      pullComments: [rootComment],
+      onExternalRequest: () => {
+        throw new Error('Closed pull request must not invoke LLM or relay')
+      },
+    })
+
+    const replyResult = await runActionFromEnv({
+      GITHUB_TOKEN: 'ghs_test',
+      GITHUB_EVENT_NAME: 'pull_request_review_comment',
+      GITHUB_EVENT_PATH: replyEventPath,
+      INPUT_RELAY_URL: 'https://relay.example.net',
+      OCTORUN_CLIENT_TOKEN: 'oct_client',
+    }, { fetch: mock.fetch })
+
+    expect(replyResult._tag).toBe('Ok')
+    if (replyResult._tag === 'Ok') {
+      expect(replyResult.value.skipped).toBe(true)
+      expect(replyResult.value.published).toBe(false)
+      expect(replyResult.value.shouldFail).toBe(false)
+    }
+
+    const reviewResult = await runActionFromEnv({
+      GITHUB_TOKEN: 'ghs_test',
+      GITHUB_EVENT_NAME: 'issue_comment',
+      GITHUB_EVENT_PATH: reviewEventPath,
+      INPUT_RELAY_URL: 'https://relay.example.net',
+      OCTORUN_CLIENT_TOKEN: 'oct_client',
+    }, { fetch: mock.fetch })
+
+    expect(reviewResult._tag).toBe('Ok')
+    if (reviewResult._tag === 'Ok') {
+      expect(reviewResult.value.skipped).toBe(true)
+      expect(reviewResult.value.published).toBe(false)
+      expect(reviewResult.value.shouldFail).toBe(false)
+    }
+    expect(mock.externalRequests).toHaveLength(0)
     expect(mock.githubRequests.filter(req => req.method !== 'GET')).toHaveLength(0)
   })
 })
