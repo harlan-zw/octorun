@@ -17,6 +17,7 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
+  id-token: write
 
 jobs:
   command:
@@ -41,5 +42,3 @@ jobs:
           trigger-label: octorun:review
           proof-mode: off
           github-token: ${{ secrets.GITHUB_TOKEN }}
-        env:
-          OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}
