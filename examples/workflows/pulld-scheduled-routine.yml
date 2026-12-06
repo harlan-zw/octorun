@@ -1,9 +1,7 @@
-# Weekly repository-scoped scheduled review routine using GitHub Actions.
-# Reviews up to 5 open non-draft pull requests on a weekly schedule or on demand.
-#
-# GitHub Actions 60-day inactivity rule:
-# GitHub pauses `on: schedule` workflows automatically after 60 days without commits.
-# Trigger `workflow_dispatch` manually or re-enable the workflow in the Actions tab if paused.
+# Scheduled maintenance workflow for a single repository.
+# Copy to .github/workflows/pulld-scheduled.yml to pair with pulld-fleet-schedule.yml.
+# Priority -10 keeps interactive pull request reviews ahead in the daemon queue.
+# Defaults to allowed-outputs: propose_patch,upsert_issue,comment and state-key: <routine> for GitHub Issue state.
 
 name: Pulld Scheduled Routine
 
@@ -12,61 +10,32 @@ on:
     - cron: '0 9 * * 1'
   workflow_dispatch:
     inputs:
-      pr_number:
-        description: Optional pull request number to review immediately
+      routine:
+        description: Scheduled maintenance routine to run
         required: false
-        default: ''
+        default: ci-review
+        type: choice
+        options:
+          - ci-review
+          - dependency-updates
+          - stale-prs
 
 concurrency:
-  group: pulld-scheduled-routine
+  group: pulld-scheduled-${{ inputs.routine || 'ci-review' }}
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  id-token: write
+  contents: write
   pull-requests: write
   issues: write
+  actions: read
 
 jobs:
-  select:
-    runs-on: ubuntu-latest
-    outputs:
-      prs: ${{ steps.select.outputs.prs }}
-    steps:
-      - name: Select open pull requests
-        id: select
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_PR_NUMBER: ${{ github.event.inputs.pr_number }}
-        run: |
-          set -euo pipefail
-          if [ -n "$INPUT_PR_NUMBER" ]; then
-            echo "prs=[$INPUT_PR_NUMBER]" >> "$GITHUB_OUTPUT"
-          else
-            PRS=$(gh pr list --repo "${{ github.repository }}" --state open --search 'draft:false' --limit 5 --json number --jq '[.[].number]')
-            echo "prs=$PRS" >> "$GITHUB_OUTPUT"
-          fi
-
-  weekly-review:
-    needs: select
-    if: needs.select.outputs.prs != '[]' && needs.select.outputs.prs != ''
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        pr_number: ${{ fromJson(needs.select.outputs.prs) }}
-    steps:
-      - name: Checkout default branch
-        uses: actions/checkout@v4
-
-      - name: Run Pulld review via Job-Dispatch relay
-        uses: harlan-zw/pulld@v0.4.0
-        with:
-          pull-request-number: ${{ matrix.pr_number }}
-          relay-url: ${{ vars.PULLD_RELAY_URL }}
-          relay-mode: job
-          # Or leave PULLD_RELAY_URL unset and pass api-key: ${{ secrets.PULLD_API_KEY }} + model.
-          proof-mode: off
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-        env:
-          PULLD_CLIENT_TOKEN: ${{ secrets.PULLD_CLIENT_TOKEN }}
+  scheduled:
+    uses: harlan-zw/pulld/.github/workflows/schedule.yml@v0
+    with:
+      relay-url: ${{ vars.PULLD_RELAY_URL }}
+      routine: ${{ inputs.routine || 'ci-review' }}
+      verify: pnpm test
+      priority: -10

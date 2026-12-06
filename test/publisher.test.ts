@@ -2,9 +2,17 @@ import type { GitHubAppAuth } from '../src/github-auth.ts'
 import type { SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  clampAllowedOutputsForTrustTier,
+  isValidStateKey,
+  normalizeStateKey,
+  parseSafeOutputProposal,
+} from '../src/protocol.ts'
+import {
   createSafeOutputsPublisher,
   extractPatchPaths,
   formatIdempotencyMarker,
+  formatStateMarker,
+  isTrustedStateAuthor,
   validateProposalPolicy,
 } from '../src/publisher.ts'
 import { ok } from '../src/types.ts'
@@ -325,5 +333,275 @@ describe('createSafeOutputsPublisher', () => {
       base: 'main',
       draft: true,
     })
+  })
+
+  it('validates upsert_issue proposals, normalizes stateKey to lowercase, enforces allowedStateKey, and clamps untrusted outputs', () => {
+    expect(isValidStateKey('ci-review')).toBe(true)
+    expect(isValidStateKey('routine:deps_v2.1')).toBe(true)
+    expect(isValidStateKey('foo --> bar')).toBe(false)
+    expect(isValidStateKey('')).toBe(false)
+    expect(isValidStateKey('-leading-dash')).toBe(false)
+    expect(normalizeStateKey(' CI-Review ')).toBe('ci-review')
+    expect(formatStateMarker('CI-Review')).toBe('<!-- pulld:state:ci-review -->')
+
+    const valid = parseSafeOutputProposal({
+      type: 'upsert_issue',
+      stateKey: ' CI-Review ',
+      title: ' CI Review Tracker ',
+      body: 'Current failures.',
+      state: 'closed',
+      labels: [' ci ', 'tracking'],
+    })
+    expect(valid).toEqual(ok({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review Tracker',
+      body: 'Current failures.',
+      state: 'closed',
+      labels: ['ci', 'tracking'],
+    }))
+
+    const breakout = parseSafeOutputProposal({
+      type: 'upsert_issue',
+      stateKey: 'foo --> bar',
+      title: 'Bad',
+      body: 'Body',
+    })
+    expect(breakout).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+
+    const badState = parseSafeOutputProposal({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'Bad state',
+      body: 'Body',
+      state: 'archived',
+    })
+    expect(badState).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+
+    // allowedStateKey binding in validateProposalPolicy
+    const missingAllowedKey = validateProposalPolicy(
+      { type: 'upsert_issue', stateKey: 'ci-review', title: 'T', body: 'B' },
+      { allowedOutputs: ['upsert_issue'] },
+    )
+    expect(missingAllowedKey).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    const mismatchedAllowedKey = validateProposalPolicy(
+      { type: 'upsert_issue', stateKey: 'other-key', title: 'T', body: 'B' },
+      { allowedOutputs: ['upsert_issue'], allowedStateKey: 'ci-review' },
+    )
+    expect(mismatchedAllowedKey).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    const matchedCaseInsensitive = validateProposalPolicy(
+      { type: 'upsert_issue', stateKey: 'CI-Review', title: 'T', body: 'B' },
+      { allowedOutputs: ['upsert_issue'], allowedStateKey: 'ci-review' },
+    )
+    expect(matchedCaseInsensitive._tag).toBe('Ok')
+
+    expect(clampAllowedOutputsForTrustTier(['comment', 'upsert_issue', 'propose_patch'], 'untrusted')).toEqual(['comment'])
+    expect(clampAllowedOutputsForTrustTier(['comment', 'upsert_issue', 'propose_patch'], 'trusted')).toEqual(['comment', 'upsert_issue', 'propose_patch'])
+
+    // isTrustedStateAuthor checks
+    expect(isTrustedStateAuthor({ author_association: 'OWNER', user: { login: 'harlan-zw' } })).toBe(true)
+    expect(isTrustedStateAuthor({ author_association: 'MEMBER', user: { login: 'dev' } })).toBe(true)
+    expect(isTrustedStateAuthor({ author_association: 'COLLABORATOR', user: { login: 'collab' } })).toBe(true)
+    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'github-actions[bot]' } })).toBe(true)
+    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'pulld[bot]' } })).toBe(false)
+    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'pulld[bot]' } }, { actorLogin: 'pulld[bot]' })).toBe(true)
+    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'My-Bot[bot]' } }, { actorLogin: 'my-bot[bot]' })).toBe(true)
+    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'other[bot]' }, performed_via_github_app: { id: 9876 } }, { appId: 9876 })).toBe(true)
+    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'random-user' }, performed_via_github_app: { id: 1111 } }, { appId: 9876, actorLogin: 'my-bot[bot]' })).toBe(false)
+    expect(isTrustedStateAuthor({ author_association: 'FIRST_TIME_CONTRIBUTOR', user: { login: 'attacker' } })).toBe(false)
+  })
+
+  it('publishes upsert_issue: ignores untrusted issues and PRs, strips foreign markers, creates/updates/closes/noops, and paginates', async () => {
+    const requests: Array<{ method: string, path: string, body?: unknown }> = []
+    const store: {
+      openStateIssue: { number: number, title: string, body: string, state: 'open' | 'closed', labels?: string[], html_url: string, user: { login: string }, author_association: string } | null
+    } = { openStateIssue: null }
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      requests.push({ method, path: `${url.pathname}${url.search}`, body })
+
+      if (method === 'GET' && url.pathname.endsWith('/issues')) {
+        const page = Number(url.searchParams.get('page') ?? '1')
+        if (page === 1) {
+          const prWithMarker = {
+            number: 400,
+            body: `PR mentioning ${formatStateMarker('ci-review')}`,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/400',
+            author_association: 'OWNER',
+            user: { login: 'harlan-zw' },
+            pull_request: { url: 'https://api.github.com/repos/harlan-zw/pulld/pulls/400' },
+          }
+          const attackerIssue = {
+            number: 401,
+            body: `Hijacked issue ${formatStateMarker('ci-review')}`,
+            html_url: 'https://github.com/harlan-zw/pulld/issues/401',
+            author_association: 'NONE',
+            user: { login: 'random-attacker' },
+          }
+          const headers: Record<string, string> = store.openStateIssue && store.openStateIssue.state === 'open'
+            ? { link: '<https://api.github.com/repos/harlan-zw/pulld/issues?state=open&per_page=100&page=2>; rel="next"' }
+            : {}
+          return new Response(JSON.stringify([prWithMarker, attackerIssue]), { status: 200, headers })
+        }
+        const list = store.openStateIssue && store.openStateIssue.state === 'open'
+          ? [store.openStateIssue]
+          : []
+        return new Response(JSON.stringify(list), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues')) {
+        store.openStateIssue = {
+          number: 88,
+          title: String(body?.title ?? ''),
+          body: String(body?.body ?? ''),
+          state: 'open',
+          ...(Array.isArray(body?.labels) ? { labels: body.labels as string[] } : {}),
+          html_url: 'https://github.com/harlan-zw/pulld/issues/88',
+          author_association: 'NONE',
+          user: { login: 'harlan-github-agent[bot]' },
+        }
+        return new Response(JSON.stringify(store.openStateIssue), { status: 201 })
+      }
+      if (method === 'PATCH' && url.pathname.endsWith('/issues/88')) {
+        if (!store.openStateIssue)
+          return new Response('{}', { status: 404 })
+        store.openStateIssue = {
+          ...store.openStateIssue,
+          title: String(body?.title ?? store.openStateIssue.title),
+          body: String(body?.body ?? store.openStateIssue.body),
+          state: (body?.state as 'open' | 'closed' | undefined) ?? store.openStateIssue.state,
+          ...(Array.isArray(body?.labels) ? { labels: body.labels as string[] } : {}),
+        }
+        return new Response(JSON.stringify(store.openStateIssue), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['upsert_issue'],
+      allowedStateKey: 'CI-Review',
+      token: 'ghs_test_token_1234567890123456',
+      idempotencyKey: 'schedule-ci-review',
+      identity: {
+        actorLogin: 'harlan-github-agent[bot]',
+        disclosure: '_Automated by harlan-github-agent[bot]_',
+      },
+      fetch: mockFetch,
+    })
+
+    // 1. Missing trusted issue (PR + attacker's untrusted issue #401 ignored) + state: 'closed' -> noop without POST or PATCH
+    const noopRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review',
+      body: 'All green.',
+      state: 'closed',
+    })
+    expect(noopRes).toEqual(ok({
+      type: 'upsert_issue',
+      number: 0,
+      stateKey: 'ci-review',
+      action: 'noop',
+    }))
+    expect(requests.some(r => r.method === 'POST' || r.method === 'PATCH')).toBe(false)
+
+    // 2. Missing trusted issue -> creates #88 and strips foreign marker from body
+    const createdRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'CI-Review',
+      title: 'CI Review: 2 failures',
+      body: 'Failure details here. <!-- pulld:state:other-routine -->',
+      labels: ['ci'],
+    })
+    expect(createdRes).toEqual(ok({
+      type: 'upsert_issue',
+      number: 88,
+      stateKey: 'ci-review',
+      url: 'https://github.com/harlan-zw/pulld/issues/88',
+      action: 'created',
+    }))
+    expect(store.openStateIssue?.body).not.toContain('pulld:state:other-routine')
+    expect(store.openStateIssue?.body).toContain(formatStateMarker('ci-review'))
+    expect(store.openStateIssue?.body).toContain(formatIdempotencyMarker('schedule-ci-review'))
+    expect(store.openStateIssue?.body).toContain('_Automated by harlan-github-agent[bot]_')
+
+    // 3. Existing trusted open issue on page 2 -> follows rel="next", updates #88 in place, preserves maintainer-added labels
+    if (store.openStateIssue)
+      store.openStateIssue.labels = ['ci', 'maintainer-pinned']
+    const updatedRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review: 1 failure remaining',
+      body: `Updated summary.\n\n${formatStateMarker('ci-review')}`,
+      labels: ['ci', 'triage'],
+    })
+    expect(updatedRes).toEqual(ok({
+      type: 'upsert_issue',
+      number: 88,
+      stateKey: 'ci-review',
+      url: 'https://github.com/harlan-zw/pulld/issues/88',
+      action: 'updated',
+    }))
+    expect(requests.some(r => r.method === 'GET' && r.path.includes('page=2'))).toBe(true)
+    expect(store.openStateIssue?.body.match(/<!-- pulld:state:ci-review -->/g)).toHaveLength(1)
+    expect(store.openStateIssue?.labels).toEqual(['ci', 'maintainer-pinned', 'triage'])
+
+    // 4. Existing open issue + state: 'closed' -> patches #88 to closed
+    const closedRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review: resolved',
+      body: 'All checks pass.',
+      state: 'closed',
+    })
+    expect(closedRes).toEqual(ok({
+      type: 'upsert_issue',
+      number: 88,
+      stateKey: 'ci-review',
+      url: 'https://github.com/harlan-zw/pulld/issues/88',
+      action: 'closed',
+    }))
+    expect(store.openStateIssue?.state).toBe('closed')
+
+    // 5. Rejects mismatched stateKey with Authorization error
+    const mismatchedRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'dependency-updates',
+      title: 'Wrong key',
+      body: 'Should be blocked',
+    })
+    expect(mismatchedRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    // 6. Rejects invalid stateKey defensively
+    const invalidRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'bad --> key',
+      title: 'Bad',
+      body: 'Bad',
+    })
+    expect(invalidRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+
+    // 7. Rejects cross-issue comment, post_review, and set_labels when allowedTargetNumbers is bound
+    expect(validateProposalPolicy(
+      { type: 'comment', target: 'issue', number: 42, body: 'Injected into state issue' },
+      { allowedOutputs: ['comment', 'post_review', 'set_labels'], allowedTargetNumbers: [12] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(validateProposalPolicy(
+      { type: 'post_review', prNumber: 99, event: 'COMMENT', body: 'Wrong PR', comments: [] },
+      { allowedOutputs: ['comment', 'post_review', 'set_labels'], allowedTargetNumbers: [12] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(validateProposalPolicy(
+      { type: 'set_labels', number: 42, add: ['bug'] },
+      { allowedOutputs: ['comment', 'post_review', 'set_labels'], allowedTargetNumbers: [12] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(validateProposalPolicy(
+      { type: 'comment', target: 'pr', number: 12, body: 'Allowed on target PR' },
+      { allowedOutputs: ['comment', 'post_review', 'set_labels'], allowedTargetNumbers: [12] },
+    )).toEqual(ok(undefined))
   })
 })

@@ -18,6 +18,7 @@ import {
   readGitHubJson,
 } from './github-auth.ts'
 import { isProtectedPath } from './profile.ts'
+import { isValidStateKey, normalizeStateKey } from './protocol.ts'
 import { scrubProposal } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
@@ -31,6 +32,10 @@ export interface SafePublisherOptions {
   identity?: PublisherIdentity
   protectedPaths?: readonly string[]
   privateDetails?: readonly string[]
+  /** Required when publishing `upsert_issue`: binds the job to one normalized stateKey. */
+  allowedStateKey?: string
+  /** Optional target PR/issue numbers permitted for comment, post_review, and set_labels proposals. */
+  allowedTargetNumbers?: readonly number[]
   workspaceDir?: string
   baseRef?: string
   idempotencyKey?: string
@@ -47,6 +52,7 @@ export type PublishedOutput
     | { type: 'post_review', id: number, url?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }
+    | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }
     | { type: 'propose_patch', branch: string, prNumber: number, url?: string, created: boolean, draft: boolean }
 
 export interface SafeOutputsPublisher {
@@ -202,7 +208,12 @@ function isUnsafeRawDiffPath(filePath: string): boolean {
 
 export function validateProposalPolicy(
   proposal: SafeOutputProposal,
-  options: { allowedOutputs: readonly SafeOutputType[], protectedPaths?: readonly string[] },
+  options: {
+    allowedOutputs: readonly SafeOutputType[]
+    protectedPaths?: readonly string[]
+    allowedStateKey?: string
+    allowedTargetNumbers?: readonly number[]
+  },
 ): Result<void, TaskFailure> {
   if (!options.allowedOutputs.includes(proposal.type)) {
     return err({
@@ -228,6 +239,50 @@ export function validateProposalPolicy(
     }
   }
 
+  if (proposal.type === 'upsert_issue') {
+    const normalizedProposalKey = normalizeStateKey(proposal.stateKey)
+    if (!isValidStateKey(normalizedProposalKey)) {
+      return err({
+        _tag: 'Configuration',
+        message: `Invalid stateKey for upsert_issue: "${proposal.stateKey}".`,
+      })
+    }
+    const normalizedAllowedKey = options.allowedStateKey ? normalizeStateKey(options.allowedStateKey) : ''
+    if (!normalizedAllowedKey || !isValidStateKey(normalizedAllowedKey)) {
+      return err({
+        _tag: 'Authorization',
+        message: 'upsert_issue requires allowedStateKey to be configured for this job.',
+      })
+    }
+    if (normalizedProposalKey !== normalizedAllowedKey) {
+      return err({
+        _tag: 'Authorization',
+        message: `upsert_issue stateKey "${normalizedProposalKey}" does not match allowedStateKey "${normalizedAllowedKey}".`,
+      })
+    }
+  }
+
+  if (options.allowedTargetNumbers !== undefined) {
+    if (proposal.type === 'comment' && !options.allowedTargetNumbers.includes(proposal.number)) {
+      return err({
+        _tag: 'Authorization',
+        message: `comment target #${proposal.number} is not permitted for this job.`,
+      })
+    }
+    if (proposal.type === 'post_review' && !options.allowedTargetNumbers.includes(proposal.prNumber)) {
+      return err({
+        _tag: 'Authorization',
+        message: `post_review target #${proposal.prNumber} is not permitted for this job.`,
+      })
+    }
+    if (proposal.type === 'set_labels' && !options.allowedTargetNumbers.includes(proposal.number)) {
+      return err({
+        _tag: 'Authorization',
+        message: `set_labels target #${proposal.number} is not permitted for this job.`,
+      })
+    }
+  }
+
   return ok(undefined)
 }
 
@@ -235,13 +290,93 @@ export function formatIdempotencyMarker(key: string): string {
   return `<!-- pulld:idempotency:${key} -->`
 }
 
-function decorateBody(body: string, marker?: string, disclosure?: string): string {
+export function formatStateMarker(stateKey: string): string {
+  return `<!-- pulld:state:${normalizeStateKey(stateKey)} -->`
+}
+
+export const MAX_STATE_ISSUE_PAGES = 10
+
+const TRUSTED_AUTHOR_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+const BUILTIN_TRUSTED_BOT_LOGINS = new Set(['github-actions[bot]'])
+
+export interface TrustedStateAuthorOptions {
+  actorLogin?: string
+  appId?: number
+}
+
+export function isTrustedMaintainerAuthor(item: Record<string, unknown>): boolean {
+  return typeof item.author_association === 'string' && TRUSTED_AUTHOR_ASSOCIATIONS.has(item.author_association.toUpperCase())
+}
+
+export function isTrustedStateAuthor(
+  item: Record<string, unknown>,
+  options: TrustedStateAuthorOptions = {},
+): boolean {
+  if (isTrustedMaintainerAuthor(item))
+    return true
+
+  const user = githubObject(item.user)
+  if (typeof user?.login === 'string') {
+    const login = user.login.trim().toLowerCase()
+    if (BUILTIN_TRUSTED_BOT_LOGINS.has(login))
+      return true
+    const configuredLogin = options.actorLogin?.trim().toLowerCase()
+    if (configuredLogin && login === configuredLogin)
+      return true
+  }
+
+  if (options.appId !== undefined && githubId(options.appId)) {
+    const performedVia = githubObject(item.performed_via_github_app)
+    if (performedVia && githubId(performedVia.id) && performedVia.id === options.appId)
+      return true
+  }
+
+  return false
+}
+
+export function parseGitHubLinkHeader(header: string | null): Partial<Record<'next' | 'last' | 'prev' | 'first', string>> {
+  if (!header)
+    return {}
+  const links: Partial<Record<'next' | 'last' | 'prev' | 'first', string>> = {}
+  for (const part of header.split(',')) {
+    const match = /<([^>]+)>[^,]*;\s*rel="(next|last|prev|first)"/i.exec(part.trim())
+    if (match?.[1] && match[2]) {
+      const rel = match[2].toLowerCase() as 'next' | 'last' | 'prev' | 'first'
+      links[rel] = match[1]
+    }
+  }
+  return links
+}
+
+export function toSameOriginApiPath(linkUrl: string, apiBase: string): string | null {
+  try {
+    const base = new URL(apiBase)
+    const target = new URL(linkUrl, base)
+    if (target.origin !== base.origin)
+      return null
+    const basePath = base.pathname.replace(/\/+$/, '')
+    if (basePath && !target.pathname.startsWith(`${basePath}/`) && target.pathname !== basePath)
+      return null
+    const relativePath = basePath ? target.pathname.slice(basePath.length) : target.pathname
+    return `${relativePath}${target.search}`
+  }
+  catch {
+    return null
+  }
+}
+
+function decorateBody(body: string, markers: readonly (string | undefined)[], disclosure?: string): string {
   const parts: string[] = [body.trimEnd()]
   const trimmedDisclosure = disclosure?.trim()
   if (trimmedDisclosure && !body.includes(trimmedDisclosure))
     parts.push(trimmedDisclosure)
-  if (marker && !body.includes(marker))
-    parts.push(marker)
+  const seen = new Set<string>()
+  for (const marker of markers) {
+    if (marker && !seen.has(marker) && !body.includes(marker)) {
+      seen.add(marker)
+      parts.push(marker)
+    }
+  }
   return parts.filter(part => part.length > 0).join('\n\n')
 }
 
@@ -337,7 +472,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
     access: GitHubAccess,
     path: string,
     init: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE', body?: unknown, signal?: AbortSignal | undefined } = {},
-  ): Promise<Result<{ status: number, data: unknown }, TaskFailure>> => {
+  ): Promise<Result<{ status: number, data: unknown, linkHeader: string | null }, TaskFailure>> => {
     const tokenResult = await resolveToken(access, init.signal)
     if (tokenResult._tag === 'Err')
       return tokenResult
@@ -366,12 +501,13 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       return err(failure)
     }
 
+    const linkHeader = response.value.headers.get('link')
     if (response.value.status === 204)
-      return ok({ status: 204, data: null })
+      return ok({ status: 204, data: null, linkHeader })
     const json = await readGitHubJson(response.value, undefined, init.signal)
     if (json._tag === 'Err')
       return json
-    return ok({ status: response.value.status, data: json.value })
+    return ok({ status: response.value.status, data: json.value, linkHeader })
   }
 
   const publish = async (
@@ -382,10 +518,14 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
     if (parsedRepo._tag === 'Err')
       return parsedRepo
 
-    const rawPolicy = validateProposalPolicy(rawProposal, {
+    const policyOptions = {
       allowedOutputs: options.allowedOutputs,
       ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
-    })
+      ...(options.allowedStateKey ? { allowedStateKey: options.allowedStateKey } : {}),
+      ...(options.allowedTargetNumbers !== undefined ? { allowedTargetNumbers: options.allowedTargetNumbers } : {}),
+    }
+
+    const rawPolicy = validateProposalPolicy(rawProposal, policyOptions)
     if (rawPolicy._tag === 'Err')
       return rawPolicy
 
@@ -394,10 +534,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       options.privateDetails ? { privateDetails: options.privateDetails } : {},
     )
 
-    const scrubbedPolicy = validateProposalPolicy(scrubbed, {
-      allowedOutputs: options.allowedOutputs,
-      ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
-    })
+    const scrubbedPolicy = validateProposalPolicy(scrubbed, policyOptions)
     if (scrubbedPolicy._tag === 'Err')
       return scrubbedPolicy
 
@@ -405,7 +542,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
 
     switch (scrubbed.type) {
       case 'comment': {
-        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         if (marker) {
           const listed = await githubRequest('comment', `${repoPath}/issues/${scrubbed.number}/comments?per_page=100`, { signal })
           if (listed._tag === 'Err')
@@ -442,7 +579,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       }
 
       case 'post_review': {
-        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         const reviewEvent = scrubbed.event === 'APPROVE' && options.allowApprove !== true ? 'COMMENT' : scrubbed.event
         const comments = scrubbed.comments.map(c => ({
           path: c.path,
@@ -461,7 +598,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           const inlineNotes = comments.length > 0
             ? `\n\n### Review notes\n\n${comments.map(c => `- \`${c.path}:${c.line}\`: ${c.body}`).join('\n')}`
             : ''
-          const fallbackBody = decorateBody(`${scrubbed.body}${inlineNotes}`, marker, options.identity?.disclosure)
+          const fallbackBody = decorateBody(`${scrubbed.body}${inlineNotes}`, [marker], options.identity?.disclosure)
           created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
             method: 'POST',
             body: { event: 'COMMENT', body: fallbackBody, comments: [] },
@@ -500,7 +637,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       }
 
       case 'create_issue': {
-        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         if (marker) {
           const listed = await githubRequest('comment', `${repoPath}/issues?state=open&per_page=100`, { signal })
           if (listed._tag === 'Err')
@@ -530,6 +667,132 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const number = githubId(obj?.number) ? obj.number : 0
         const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
         return ok({ type: 'create_issue', number, ...(url ? { url } : {}), created: true })
+      }
+
+      case 'upsert_issue': {
+        const stateKey = normalizeStateKey(scrubbed.stateKey)
+        if (!isValidStateKey(stateKey)) {
+          return err({
+            _tag: 'Configuration',
+            message: `Invalid stateKey for upsert_issue: "${scrubbed.stateKey}".`,
+          })
+        }
+        const stateMarker = formatStateMarker(stateKey)
+        const body = decorateBody(scrubbed.body, [stateMarker, marker], options.identity?.disclosure)
+        const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
+        const trustOptions: TrustedStateAuthorOptions = {
+          ...(options.identity?.actorLogin ? { actorLogin: options.identity.actorLogin } : {}),
+          ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
+        }
+
+        let existing: Record<string, unknown> | undefined
+        let nextPath: string | null = `${repoPath}/issues?state=open&per_page=100`
+        for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
+          const listed = await githubRequest('comment', nextPath, { signal })
+          if (listed._tag === 'Err')
+            return listed
+
+          if (Array.isArray(listed.value.data)) {
+            existing = listed.value.data
+              .map(githubObject)
+              .find(item =>
+                item !== null
+                && !('pull_request' in item)
+                && githubId(item.number)
+                && typeof item.body === 'string'
+                && item.body.includes(stateMarker)
+                && isTrustedStateAuthor(item, trustOptions),
+              ) ?? undefined
+          }
+          if (existing)
+            break
+
+          const links = parseGitHubLinkHeader(listed.value.linkHeader)
+          nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+        }
+
+        if (existing && githubId(existing.number)) {
+          let mergedLabels: string[] | undefined
+          if (scrubbed.labels && scrubbed.labels.length > 0) {
+            const existingLabels: string[] = []
+            if (Array.isArray(existing.labels)) {
+              for (const rawLabel of existing.labels) {
+                if (typeof rawLabel === 'string' && rawLabel.trim().length > 0) {
+                  existingLabels.push(rawLabel.trim())
+                }
+                else {
+                  const labelObj = githubObject(rawLabel)
+                  if (typeof labelObj?.name === 'string' && labelObj.name.trim().length > 0)
+                    existingLabels.push(labelObj.name.trim())
+                }
+              }
+            }
+            const seen = new Set(existingLabels.map(l => l.toLowerCase()))
+            mergedLabels = [...existingLabels]
+            for (const label of scrubbed.labels) {
+              if (!seen.has(label.toLowerCase())) {
+                seen.add(label.toLowerCase())
+                mergedLabels.push(label)
+              }
+            }
+          }
+          const updated = await githubRequest('comment', `${repoPath}/issues/${existing.number}`, {
+            method: 'PATCH',
+            body: {
+              title: scrubbed.title,
+              body,
+              ...(scrubbed.state ? { state: scrubbed.state } : {}),
+              ...(mergedLabels ? { labels: mergedLabels } : {}),
+            },
+            signal,
+          })
+          if (updated._tag === 'Err')
+            return updated
+          const obj = githubObject(updated.value.data)
+          const url = typeof obj?.html_url === 'string'
+            ? obj.html_url
+            : typeof existing.html_url === 'string'
+              ? existing.html_url
+              : undefined
+          return ok({
+            type: 'upsert_issue',
+            number: existing.number,
+            stateKey,
+            ...(url ? { url } : {}),
+            action: scrubbed.state === 'closed' ? 'closed' : 'updated',
+          })
+        }
+
+        if (scrubbed.state === 'closed') {
+          return ok({
+            type: 'upsert_issue',
+            number: 0,
+            stateKey,
+            action: 'noop',
+          })
+        }
+
+        const created = await githubRequest('comment', `${repoPath}/issues`, {
+          method: 'POST',
+          body: {
+            title: scrubbed.title,
+            body,
+            ...(scrubbed.labels ? { labels: scrubbed.labels } : {}),
+          },
+          signal,
+        })
+        if (created._tag === 'Err')
+          return created
+        const obj = githubObject(created.value.data)
+        const number = githubId(obj?.number) ? obj.number : 0
+        const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        return ok({
+          type: 'upsert_issue',
+          number,
+          stateKey,
+          ...(url ? { url } : {}),
+          action: 'created',
+        })
       }
 
       case 'propose_patch': {
@@ -584,7 +847,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         if (pushed._tag === 'Err')
           return pushed
 
-        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         const draft = scrubbed.draft ?? true
 
         const existingPrs = await githubRequest(

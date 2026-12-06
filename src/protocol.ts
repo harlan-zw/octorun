@@ -8,7 +8,7 @@ export const MAX_PROMPT_CHARS = 200_000
 export const MAX_VERIFY_OUTPUT_CHARS = 32_000
 
 export type TrustTier = 'untrusted' | 'trusted'
-export type SafeOutputType = 'comment' | 'post_review' | 'set_labels' | 'propose_patch' | 'create_issue'
+export type SafeOutputType = 'comment' | 'post_review' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue'
 export type JobTrigger = 'pr_review' | 'issue_comment' | 'issue_opened' | 'ci_failure' | 'schedule' | 'post_release' | 'manual'
 export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
 export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
@@ -16,12 +16,21 @@ export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
 export type JobState = 'queued' | 'running' | JobTerminalStatus
 
 export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
-export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'set_labels', 'propose_patch', 'create_issue'])
+export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue'])
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'issue_opened', 'ci_failure', 'schedule', 'post_release', 'manual'])
 export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
 export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
 
 export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review']
+export const STATE_KEY_PATTERN = /^[a-z0-9][\w.:-]{0,63}$/i
+
+export function normalizeStateKey(value: string): string {
+  return value.trim().toLowerCase()
+}
+
+export function isValidStateKey(value: string): boolean {
+  return STATE_KEY_PATTERN.test(value)
+}
 
 export interface JobRepoContext {
   owner: string
@@ -95,6 +104,14 @@ export type SafeOutputProposal
     type: 'create_issue'
     title: string
     body: string
+    labels?: string[]
+  }
+  | {
+    type: 'upsert_issue'
+    stateKey: string
+    title: string
+    body: string
+    state?: 'open' | 'closed'
     labels?: string[]
   }
 
@@ -406,6 +423,31 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         type: 'create_issue',
         title: raw.title.trim(),
         body: raw.body,
+        ...(labels !== undefined ? { labels } : {}),
+      })
+    }
+    case 'upsert_issue': {
+      if (typeof raw.stateKey !== 'string')
+        return err({ _tag: 'Configuration', message: 'upsert_issue requires a valid stateKey.' })
+      const stateKey = normalizeStateKey(raw.stateKey)
+      if (!isValidStateKey(stateKey))
+        return err({ _tag: 'Configuration', message: 'upsert_issue requires a valid stateKey.' })
+      if (!isNonEmptyString(raw.title, 256) || typeof raw.body !== 'string' || raw.body.length > 65_536)
+        return err({ _tag: 'Configuration', message: 'upsert_issue requires title and body.' })
+      if (raw.state !== undefined && raw.state !== 'open' && raw.state !== 'closed')
+        return err({ _tag: 'Configuration', message: 'upsert_issue state must be open or closed.' })
+      let labels: string[] | undefined
+      if (raw.labels !== undefined) {
+        if (!Array.isArray(raw.labels) || raw.labels.length > 20 || raw.labels.some(x => !isNonEmptyString(x, 64)))
+          return err({ _tag: 'Configuration', message: 'upsert_issue labels must be an array of strings.' })
+        labels = raw.labels.map(x => (x as string).trim())
+      }
+      return ok({
+        type: 'upsert_issue',
+        stateKey,
+        title: raw.title.trim(),
+        body: raw.body,
+        ...(raw.state !== undefined ? { state: raw.state } : {}),
         ...(labels !== undefined ? { labels } : {}),
       })
     }

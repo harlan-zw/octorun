@@ -1,0 +1,36 @@
+# Post-release verification workflow.
+# Runs an optional live smoke check after a GitHub release is published.
+# Wakes the daemon only when the smoke check fails (unless always-run-agent is true).
+
+name: Pulld Verify Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: Release tag to verify
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: pulld-verify-release-${{ inputs.release-tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  verify-release:
+    uses: harlan-zw/pulld/.github/workflows/verify-release.yml@v0
+    with:
+      relay-url: ${{ vars.PULLD_RELAY_URL }}
+      release-tag: ${{ inputs.release-tag || github.event.release.tag_name }}
+      smoke-command: curl -fsS https://example.com/health
+      verify: pnpm test
+      allowed-outputs: propose_patch,create_issue,comment
