@@ -96,6 +96,20 @@ export interface ReviewRiskFlag {
   reason?: string
 }
 
+export interface ReviewScoreBreakdown {
+  worth?: ReviewWorthTier
+  value?: number
+  visionFit?: ReviewVisionFit
+  scopeFit?: ReviewScopeFit
+  easeFloor?: number
+  risk?: 'Contained' | 'Reviewable' | 'Sensitive'
+  riskReasons?: readonly string[]
+  preset?: string
+  model?: string
+  backend?: string
+  runUrl?: string
+}
+
 export interface CanonicalReviewInput {
   repository?: string
   headSha?: string
@@ -106,6 +120,7 @@ export interface CanonicalReviewInput {
   visionFit?: ReviewVisionFit
   scopeFit?: ReviewScopeFit
   riskFlag?: ReviewRiskFlag
+  scoreBreakdown?: ReviewScoreBreakdown
   autoMergeEnabled?: boolean
   summaryNote?: string
   backend?: string
@@ -649,6 +664,126 @@ function buildFollowUpSection(
   ]
 }
 
+const MAX_SCORE_BREAKDOWN_REASONS = 3
+
+function cleanCodeToken(value: string): string {
+  return cleanLine(value)
+    .replaceAll('`', '')
+    .replaceAll(/[<>]/g, '')
+    .replaceAll(/\s*[\u2014\u2013]\s*/g, ', ')
+    .replaceAll(/\s+-\s+/g, ', ')
+    .replaceAll(/\s+/g, ' ')
+    .trim()
+}
+
+function cleanBreakdownReason(value: string): string {
+  return cleanLine(value)
+    .replaceAll(/[<>]/g, '')
+    .replaceAll(/\s*[\u2014\u2013]\s*/g, ', ')
+    .replaceAll(/\s+-\s+/g, ', ')
+    .replaceAll(/\s+/g, ' ')
+    .replace(/\.+$/, '')
+    .trim()
+}
+
+function buildScoreBreakdownSection(breakdown: ReviewScoreBreakdown | undefined): string[] {
+  if (!breakdown)
+    return []
+
+  const preset = breakdown.preset ? cleanCodeToken(breakdown.preset) : ''
+  const hasExplicitValue = breakdown.value !== undefined && Number.isFinite(breakdown.value)
+  const hasEaseFloor = breakdown.easeFloor !== undefined && Number.isFinite(breakdown.easeFloor)
+
+  const hasMeaningfulField = breakdown.worth !== undefined
+    || hasExplicitValue
+    || breakdown.visionFit !== undefined
+    || breakdown.scopeFit !== undefined
+    || breakdown.risk !== undefined
+    || hasEaseFloor
+    || preset.length > 0
+
+  if (!hasMeaningfulField)
+    return []
+
+  const bullets: string[] = []
+
+  const isHardReject = breakdown.worth === 0
+    || breakdown.visionFit === 'Misaligned'
+    || breakdown.scopeFit === 'WrongPremise'
+  const effectiveValue = hasExplicitValue
+    ? Math.max(0, Math.min(100, Math.round(breakdown.value!)))
+    : breakdown.worth !== undefined
+      ? (isHardReject ? 0 : worthToValue(breakdown.worth, breakdown.visionFit ?? 'Aligned'))
+      : undefined
+  const valueDetails: string[] = []
+  if (breakdown.worth !== undefined)
+    valueDetails.push(`worth ${breakdown.worth}/5`)
+  if (breakdown.visionFit !== undefined)
+    valueDetails.push(`vision ${breakdown.visionFit}`)
+  if (breakdown.scopeFit !== undefined)
+    valueDetails.push(`scope ${breakdown.scopeFit}`)
+  if (effectiveValue !== undefined && valueDetails.length > 0)
+    bullets.push(`- **Value:** \`V${effectiveValue}\` (${valueDetails.join(' · ')})`)
+  else if (effectiveValue !== undefined)
+    bullets.push(`- **Value:** \`V${effectiveValue}\``)
+  else if (valueDetails.length > 0)
+    bullets.push(`- **Value:** ${valueDetails.join(' · ')}`)
+
+  const riskHeadParts: string[] = []
+  if (breakdown.risk !== undefined)
+    riskHeadParts.push(`\`${breakdown.risk}\``)
+  if (hasEaseFloor) {
+    const clampedEase = Math.max(0, Math.min(5, Math.round(breakdown.easeFloor!)))
+    riskHeadParts.push(`ease ${clampedEase}/5`)
+  }
+  const reasons: string[] = []
+  for (const rawReason of breakdown.riskReasons ?? []) {
+    const cleaned = cleanBreakdownReason(rawReason)
+    if (cleaned.length > 0 && !reasons.includes(cleaned)) {
+      reasons.push(cleaned)
+      if (reasons.length >= MAX_SCORE_BREAKDOWN_REASONS)
+        break
+    }
+  }
+  const riskHead = riskHeadParts.join(' · ')
+  if (riskHead && reasons.length > 0)
+    bullets.push(`- **Risk floor:** ${riskHead} (${reasons.join('; ')})`)
+  else if (riskHead)
+    bullets.push(`- **Risk floor:** ${riskHead}`)
+  else if (reasons.length > 0)
+    bullets.push(`- **Risk floor:** ${reasons.join('; ')}`)
+
+  const backend = breakdown.backend ? cleanCodeToken(breakdown.backend) : ''
+  const model = breakdown.model ? cleanCodeToken(breakdown.model) : ''
+  const configParts: string[] = []
+  if (preset)
+    configParts.push(`preset \`${preset}\``)
+  if (backend && model)
+    configParts.push(`\`${backend}\` (\`${model}\`)`)
+  else if (backend)
+    configParts.push(`\`${backend}\``)
+  else if (model)
+    configParts.push(`\`${model}\``)
+  if (configParts.length > 0)
+    bullets.push(`- **Config:** ${configParts.join(' · ')}`)
+
+  const safeRunUrl = sanitizeRunUrl(breakdown.runUrl)
+  if (safeRunUrl)
+    bullets.push(`- **Logs:** [View CI run](${safeRunUrl})`)
+
+  if (bullets.length === 0)
+    return []
+
+  return [
+    '<details><summary>Score breakdown</summary>',
+    '',
+    ...bullets,
+    '',
+    '</details>',
+    '',
+  ]
+}
+
 /** Renders the single canonical PR overview comment from structured review findings. */
 export function renderCanonicalReviewComment(input: CanonicalReviewInput): string {
   const dismissed = input.dismissedFingerprints
@@ -730,7 +865,11 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     '',
   ]
 
-  const below: string[] = [footer]
+  const scoreBreakdownLines = buildScoreBreakdownSection(input.scoreBreakdown)
+  const below: string[] = [
+    ...scoreBreakdownLines,
+    footer,
+  ]
 
   // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
   const fixedAndReviewLines: string[] = [

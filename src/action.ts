@@ -16,7 +16,7 @@ import type {
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { RepoPulldConfig } from './repo-policy.ts'
-import type { ReviewRiskFlag } from './review-format.ts'
+import type { ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
@@ -46,7 +46,7 @@ import {
 } from './pr-conformance.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
-import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, isBlockingFinding } from './presets/scoring.ts'
+import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, isBlockingFinding, worthToValue } from './presets/scoring.ts'
 import {
   clampAllowedOutputsForTrustTier,
   isValidStateKey,
@@ -3360,6 +3360,35 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       repoConfig,
     })
 
+    const reviewScoreBreakdown: ReviewScoreBreakdown | undefined = postReviewProposal
+      ? (() => {
+          const worth = postReviewProposal.worth
+          const visionFit = postReviewProposal.visionFit
+          const scopeFit = postReviewProposal.scopeFit
+          const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
+          const value = worth !== undefined
+            ? (isHardReject ? 0 : worthToValue(worth, visionFit ?? 'Aligned'))
+            : undefined
+          return {
+            ...(worth !== undefined ? { worth } : {}),
+            ...(value !== undefined ? { value } : {}),
+            ...(visionFit !== undefined ? { visionFit } : {}),
+            ...(scopeFit !== undefined ? { scopeFit } : {}),
+            ...(mergeRiskFloor
+              ? {
+                  easeFloor: mergeRiskFloor.easeFloor,
+                  risk: mergeRiskFloor.risk._tag,
+                  ...(mergeRiskFloor.reasons.length > 0 ? { riskReasons: [...mergeRiskFloor.reasons] } : {}),
+                }
+              : {}),
+            ...(repoConfig.policy.name ? { preset: repoConfig.policy.name } : {}),
+            ...(backend ? { backend } : {}),
+            ...(model ? { model } : {}),
+            ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+          }
+        })()
+      : undefined
+
     const mainProposals = finalProposals.filter(
       proposal => proposal.type !== 'enable_auto_merge' && proposal.type !== 'update_pr',
     )
@@ -3370,7 +3399,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
     )
 
-    const buildPublisher = (extra: { riskFlag?: ReviewRiskFlag, autoMergeEnabled?: boolean } = {}): SafeOutputsPublisher =>
+    const buildPublisher = (extra: { riskFlag?: ReviewRiskFlag, scoreBreakdown?: ReviewScoreBreakdown, autoMergeEnabled?: boolean } = {}): SafeOutputsPublisher =>
       options.publisher ?? createSafeOutputsPublisher({
         repository: options.repository,
         allowedOutputs,
@@ -3395,6 +3424,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
         ...(trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
         ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
+        ...(extra.scoreBreakdown ? { scoreBreakdown: extra.scoreBreakdown } : {}),
         ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
         mergeRiskPolicy: repoConfig.policy.mergeRisk,
         reviewPolicy: repoConfig.policy,
@@ -3407,6 +3437,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Publishing ${mainProposals.length} safe output(s)...`)
       const mainPublisher = buildPublisher({
         ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
+        ...(reviewScoreBreakdown ? { scoreBreakdown: reviewScoreBreakdown } : {}),
       })
       const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
       if (publishRes._tag === 'Err') {
@@ -3463,6 +3494,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (postReviewProposal) {
         const badgePublisher = buildPublisher({
           ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
+          ...(reviewScoreBreakdown ? { scoreBreakdown: reviewScoreBreakdown } : {}),
           autoMergeEnabled: true,
         })
         const badgeRes = await badgePublisher.publish(postReviewProposal, options.signal)
