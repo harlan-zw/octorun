@@ -34,6 +34,8 @@ export interface SafePublisherOptions {
   privateDetails?: readonly string[]
   /** Required when publishing `upsert_issue`: binds the job to one normalized stateKey. */
   allowedStateKey?: string
+  /** Optional target PR/issue numbers permitted for comment, post_review, and set_labels proposals. */
+  allowedTargetNumbers?: readonly number[]
   workspaceDir?: string
   baseRef?: string
   idempotencyKey?: string
@@ -206,7 +208,12 @@ function isUnsafeRawDiffPath(filePath: string): boolean {
 
 export function validateProposalPolicy(
   proposal: SafeOutputProposal,
-  options: { allowedOutputs: readonly SafeOutputType[], protectedPaths?: readonly string[], allowedStateKey?: string },
+  options: {
+    allowedOutputs: readonly SafeOutputType[]
+    protectedPaths?: readonly string[]
+    allowedStateKey?: string
+    allowedTargetNumbers?: readonly number[]
+  },
 ): Result<void, TaskFailure> {
   if (!options.allowedOutputs.includes(proposal.type)) {
     return err({
@@ -255,6 +262,27 @@ export function validateProposalPolicy(
     }
   }
 
+  if (options.allowedTargetNumbers !== undefined) {
+    if (proposal.type === 'comment' && !options.allowedTargetNumbers.includes(proposal.number)) {
+      return err({
+        _tag: 'Authorization',
+        message: `comment target #${proposal.number} is not permitted for this job.`,
+      })
+    }
+    if (proposal.type === 'post_review' && !options.allowedTargetNumbers.includes(proposal.prNumber)) {
+      return err({
+        _tag: 'Authorization',
+        message: `post_review target #${proposal.prNumber} is not permitted for this job.`,
+      })
+    }
+    if (proposal.type === 'set_labels' && !options.allowedTargetNumbers.includes(proposal.number)) {
+      return err({
+        _tag: 'Authorization',
+        message: `set_labels target #${proposal.number} is not permitted for this job.`,
+      })
+    }
+  }
+
   return ok(undefined)
 }
 
@@ -276,11 +304,15 @@ export interface TrustedStateAuthorOptions {
   appId?: number
 }
 
+export function isTrustedMaintainerAuthor(item: Record<string, unknown>): boolean {
+  return typeof item.author_association === 'string' && TRUSTED_AUTHOR_ASSOCIATIONS.has(item.author_association.toUpperCase())
+}
+
 export function isTrustedStateAuthor(
   item: Record<string, unknown>,
   options: TrustedStateAuthorOptions = {},
 ): boolean {
-  if (typeof item.author_association === 'string' && TRUSTED_AUTHOR_ASSOCIATIONS.has(item.author_association.toUpperCase()))
+  if (isTrustedMaintainerAuthor(item))
     return true
 
   const user = githubObject(item.user)
@@ -490,6 +522,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       allowedOutputs: options.allowedOutputs,
       ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
       ...(options.allowedStateKey ? { allowedStateKey: options.allowedStateKey } : {}),
+      ...(options.allowedTargetNumbers !== undefined ? { allowedTargetNumbers: options.allowedTargetNumbers } : {}),
     }
 
     const rawPolicy = validateProposalPolicy(rawProposal, policyOptions)

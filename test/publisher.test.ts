@@ -585,5 +585,23 @@ describe('createSafeOutputsPublisher', () => {
       body: 'Bad',
     })
     expect(invalidRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+
+    // 7. Rejects cross-issue comment, post_review, and set_labels when allowedTargetNumbers is bound
+    expect(validateProposalPolicy(
+      { type: 'comment', target: 'issue', number: 42, body: 'Injected into state issue' },
+      { allowedOutputs: ['comment', 'post_review', 'set_labels'], allowedTargetNumbers: [12] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(validateProposalPolicy(
+      { type: 'post_review', prNumber: 99, event: 'COMMENT', body: 'Wrong PR', comments: [] },
+      { allowedOutputs: ['comment', 'post_review', 'set_labels'], allowedTargetNumbers: [12] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(validateProposalPolicy(
+      { type: 'set_labels', number: 42, add: ['bug'] },
+      { allowedOutputs: ['comment', 'post_review', 'set_labels'], allowedTargetNumbers: [12] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(validateProposalPolicy(
+      { type: 'comment', target: 'pr', number: 12, body: 'Allowed on target PR' },
+      { allowedOutputs: ['comment', 'post_review', 'set_labels'], allowedTargetNumbers: [12] },
+    )).toEqual(ok(undefined))
   })
 })

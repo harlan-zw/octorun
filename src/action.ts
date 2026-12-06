@@ -43,6 +43,7 @@ import {
 import {
   createSafeOutputsPublisher,
   formatStateMarker,
+  isTrustedMaintainerAuthor,
   isTrustedStateAuthor,
   MAX_STATE_ISSUE_PAGES,
   parseGitHubLinkHeader,
@@ -289,7 +290,9 @@ export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Re
     const parsed: StateIssueComment[] = []
     for (const rawComment of rawData) {
       const commentObj = githubObject(rawComment)
-      if (!commentObj || !githubId(commentObj.id) || !isTrustedStateAuthor(commentObj, trustOptions))
+      // Only human maintainer comments (OWNER/MEMBER/COLLABORATOR) may steer trusted state runs;
+      // bot comments (including untrusted fork-review outputs) are excluded to prevent cross-tier injection.
+      if (!commentObj || !githubId(commentObj.id) || !isTrustedMaintainerAuthor(commentObj))
         continue
       const userObj = githubObject(commentObj.user)
       parsed.push({
@@ -785,6 +788,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       : undefined
   )
 
+  const explicitTargetNumbers = [options.prNumber, options.issueNumber].filter((n): n is number => n !== undefined)
+  const allowedTargetNumbers: readonly number[] | undefined = explicitTargetNumbers.length > 0
+    ? [...new Set(explicitTargetNumbers)]
+    : trustTier === 'untrusted'
+      ? []
+      : undefined
+
   let effectivePrompt = options.prompt
   let effectiveContextJson: JsonObject | undefined = options.contextJson
   if (stateKey) {
@@ -1258,6 +1268,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
       ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
       ...(stateKey ? { allowedStateKey: stateKey } : {}),
+      ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
       ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
       ...(options.baseRef ? { baseRef: options.baseRef } : {}),
       ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),

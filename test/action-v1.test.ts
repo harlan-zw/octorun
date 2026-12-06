@@ -642,8 +642,8 @@ describe('pulld action v1', () => {
     stateCommentsResponse = [
       ...Array.from({ length: 24 }, (_, i) => ({
         id: i + 1,
-        user: { login: i % 2 === 0 ? 'github-actions[bot]' : 'maintainer' },
-        author_association: i % 2 === 0 ? 'NONE' : 'COLLABORATOR',
+        user: { login: i % 2 === 0 ? 'team-member' : 'maintainer' },
+        author_association: i % 2 === 0 ? 'MEMBER' : 'COLLABORATOR',
         created_at: `2026-12-06T00:${String(i).padStart(2, '0')}:00Z`,
         body: `trusted comment ${i + 1}`,
       })),
@@ -656,6 +656,13 @@ describe('pulld action v1', () => {
       },
       {
         id: 26,
+        user: { login: 'github-actions[bot]' },
+        author_association: 'NONE',
+        created_at: '2026-12-06T00:25:30Z',
+        body: 'Bot comment from another workflow must not steer trusted runs.',
+      },
+      {
+        id: 27,
         user: { login: 'harlan-zw' },
         author_association: 'OWNER',
         created_at: '2026-12-06T00:26:00Z',
@@ -676,9 +683,9 @@ describe('pulld action v1', () => {
       expect(loadedDirect.value?.labels).toEqual(['ci', 'automated'])
       expect(loadedDirect.value?.body.length).toBeLessThanOrEqual(12_000)
       expect(loadedDirect.value?.comments).toHaveLength(20)
-      expect(loadedDirect.value?.comments.some(c => c.author === 'drive-by-attacker')).toBe(false)
+      expect(loadedDirect.value?.comments.some(c => c.author === 'drive-by-attacker' || c.author === 'github-actions[bot]')).toBe(false)
       expect(loadedDirect.value?.comments[0]?.id).toBe(6)
-      expect(loadedDirect.value?.comments[19]?.id).toBe(26)
+      expect(loadedDirect.value?.comments[19]?.id).toBe(27)
       expect(loadedDirect.value?.comments[19]?.author).toBe('harlan-zw')
       expect(loadedDirect.value?.comments[19]?.authorAssociation).toBe('OWNER')
       expect(loadedDirect.value?.comments[19]?.body.length).toBeLessThanOrEqual(2_000)
@@ -893,7 +900,8 @@ describe('pulld action v1', () => {
           return new Response(JSON.stringify([
             { id: 301, user: { login: 'random-user' }, author_association: 'NONE', created_at: '2026-12-06T00:01:00Z', body: 'untrusted spam' },
             { id: 302, user: { login: 'harlan-zw' }, author_association: 'OWNER', created_at: '2026-12-06T00:02:00Z', body: 'newest trusted 1' },
-            { id: 303, user: { login: 'custom-app[bot]' }, author_association: 'NONE', performed_via_github_app: { id: 777 }, created_at: '2026-12-06T00:03:00Z', body: 'newest trusted 2' },
+            { id: 303, user: { login: 'github-actions[bot]' }, author_association: 'NONE', created_at: '2026-12-06T00:02:30Z', body: 'bot comment excluded from steering' },
+            { id: 304, user: { login: 'collab-dev' }, author_association: 'COLLABORATOR', created_at: '2026-12-06T00:03:00Z', body: 'newest trusted 2' },
           ]), { status: 200 })
         }
       }
@@ -914,8 +922,8 @@ describe('pulld action v1', () => {
       expect(paginated.value?.comments).toHaveLength(20)
       expect(paginated.value?.comments[0]?.id).toBe(200)
       expect(paginated.value?.comments[18]?.id).toBe(302)
-      expect(paginated.value?.comments[19]?.id).toBe(303)
-      expect(paginated.value?.comments.some(c => c.id === 301)).toBe(false)
+      expect(paginated.value?.comments[19]?.id).toBe(304)
+      expect(paginated.value?.comments.some(c => c.id === 301 || c.id === 303)).toBe(false)
     }
     expect(requestedPaths).toContain('/repos/harlan-zw/pulld/issues?state=open&per_page=100&page=2')
     expect(requestedPaths).toContain('/repos/harlan-zw/pulld/issues/150/comments?per_page=100&page=3')
