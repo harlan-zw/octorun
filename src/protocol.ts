@@ -24,6 +24,10 @@ export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 
 export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review']
 export const STATE_KEY_PATTERN = /^[a-z0-9][\w.:-]{0,63}$/i
 
+export function normalizeStateKey(value: string): string {
+  return value.trim().toLowerCase()
+}
+
 export function isValidStateKey(value: string): boolean {
   return STATE_KEY_PATTERN.test(value)
 }
@@ -423,7 +427,10 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
       })
     }
     case 'upsert_issue': {
-      if (typeof raw.stateKey !== 'string' || !isValidStateKey(raw.stateKey.trim()))
+      if (typeof raw.stateKey !== 'string')
+        return err({ _tag: 'Configuration', message: 'upsert_issue requires a valid stateKey.' })
+      const stateKey = normalizeStateKey(raw.stateKey)
+      if (!isValidStateKey(stateKey))
         return err({ _tag: 'Configuration', message: 'upsert_issue requires a valid stateKey.' })
       if (!isNonEmptyString(raw.title, 256) || typeof raw.body !== 'string' || raw.body.length > 65_536)
         return err({ _tag: 'Configuration', message: 'upsert_issue requires title and body.' })
@@ -437,7 +444,7 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
       }
       return ok({
         type: 'upsert_issue',
-        stateKey: raw.stateKey.trim(),
+        stateKey,
         title: raw.title.trim(),
         body: raw.body,
         ...(raw.state !== undefined ? { state: raw.state } : {}),

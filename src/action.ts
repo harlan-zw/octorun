@@ -12,7 +12,7 @@ import type {
   SafeOutputType,
   TrustTier,
 } from './protocol.ts'
-import type { PublishedOutput, SafeOutputsPublisher } from './publisher.ts'
+import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
@@ -34,12 +34,21 @@ import {
   clampAllowedOutputsForTrustTier,
   isValidStateKey,
   MAX_VERIFY_OUTPUT_CHARS,
+  normalizeStateKey,
   VALID_BACKENDS,
   VALID_SAFE_OUTPUTS,
   VALID_TRIGGERS,
   VALID_TRUST_TIERS,
 } from './protocol.ts'
-import { createSafeOutputsPublisher, formatStateMarker, validateProposalPolicy } from './publisher.ts'
+import {
+  createSafeOutputsPublisher,
+  formatStateMarker,
+  isTrustedStateAuthor,
+  MAX_STATE_ISSUE_PAGES,
+  parseGitHubLinkHeader,
+  toSameOriginApiPath,
+  validateProposalPolicy,
+} from './publisher.ts'
 import { truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
@@ -134,6 +143,8 @@ export interface LoadStateIssueOptions {
   stateKey: string
   token?: string
   appAuth?: GitHubAppAuth
+  identity?: PublisherIdentity
+  appId?: number
   githubApiUrl?: string
   fetch?: typeof globalThis.fetch
   signal?: AbortSignal
@@ -187,7 +198,8 @@ export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Re
   const parsedRepo = parseRepositoryName(options.repository)
   if (parsedRepo._tag === 'Err')
     return parsedRepo
-  if (!isValidStateKey(options.stateKey))
+  const stateKey = normalizeStateKey(options.stateKey)
+  if (!isValidStateKey(stateKey))
     return err({ _tag: 'Configuration', message: `Invalid stateKey: "${options.stateKey}".` })
 
   let authToken: string | undefined
@@ -206,8 +218,13 @@ export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Re
   const fetchFn = options.fetch ?? globalThis.fetch
   const apiBase = (options.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
+  const trustAppId = options.appAuth?.appId ?? options.identity?.appId ?? options.appId
+  const trustOptions: TrustedStateAuthorOptions = {
+    ...(options.identity?.actorLogin ? { actorLogin: options.identity.actorLogin } : {}),
+    ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
+  }
 
-  const githubGet = async (path: string): Promise<Result<unknown, TaskFailure>> => {
+  const githubGet = async (path: string): Promise<Result<{ data: unknown, linkHeader: string | null }, TaskFailure>> => {
     const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${path}`, {
       method: 'GET',
       headers: {
@@ -229,26 +246,102 @@ export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Re
       })
       return err(failure)
     }
-    return readGitHubJson(response.value, undefined, options.signal)
+    const linkHeader = response.value.headers.get('link')
+    const json = await readGitHubJson(response.value, undefined, options.signal)
+    if (json._tag === 'Err')
+      return json
+    return ok({ data: json.value, linkHeader })
   }
 
-  const stateMarker = formatStateMarker(options.stateKey)
-  const listed = await githubGet(`${repoPath}/issues?state=open&per_page=100`)
-  if (listed._tag === 'Err')
-    return listed
+  const stateMarker = formatStateMarker(stateKey)
+  let existing: Record<string, unknown> | undefined
+  let nextPath: string | null = `${repoPath}/issues?state=open&per_page=100`
+  for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
+    const listed = await githubGet(nextPath)
+    if (listed._tag === 'Err')
+      return listed
 
-  const existing = Array.isArray(listed.value)
-    ? listed.value
+    if (Array.isArray(listed.value.data)) {
+      existing = listed.value.data
         .map(githubObject)
-        .find(item => item !== null && !('pull_request' in item) && githubId(item.number) && typeof item.body === 'string' && item.body.includes(stateMarker))
-    : undefined
+        .find(item =>
+          item !== null
+          && !('pull_request' in item)
+          && githubId(item.number)
+          && typeof item.body === 'string'
+          && item.body.includes(stateMarker)
+          && isTrustedStateAuthor(item, trustOptions),
+        ) ?? undefined
+    }
+    if (existing)
+      break
+
+    const links = parseGitHubLinkHeader(listed.value.linkHeader)
+    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+  }
 
   if (!existing || !githubId(existing.number))
     return ok(null)
 
-  const commentsRes = await githubGet(`${repoPath}/issues/${existing.number}/comments?per_page=100`)
-  if (commentsRes._tag === 'Err')
-    return commentsRes
+  const extractTrustedComments = (rawData: unknown): StateIssueComment[] => {
+    if (!Array.isArray(rawData))
+      return []
+    const parsed: StateIssueComment[] = []
+    for (const rawComment of rawData) {
+      const commentObj = githubObject(rawComment)
+      if (!commentObj || !githubId(commentObj.id) || !isTrustedStateAuthor(commentObj, trustOptions))
+        continue
+      const userObj = githubObject(commentObj.user)
+      parsed.push({
+        id: commentObj.id,
+        author: typeof userObj?.login === 'string' ? userObj.login : 'unknown',
+        authorAssociation: typeof commentObj.author_association === 'string' ? commentObj.author_association : 'NONE',
+        createdAt: typeof commentObj.created_at === 'string' ? commentObj.created_at : '',
+        body: typeof commentObj.body === 'string' ? truncateOutput(commentObj.body, MAX_STATE_COMMENT_BODY_CHARS) : '',
+      })
+    }
+    return parsed
+  }
+
+  const commentsPage1 = await githubGet(`${repoPath}/issues/${existing.number}/comments?per_page=100`)
+  if (commentsPage1._tag === 'Err')
+    return commentsPage1
+
+  let comments: StateIssueComment[]
+  const commentLinks = parseGitHubLinkHeader(commentsPage1.value.linkHeader)
+  const lastLinkPath = commentLinks.last ? toSameOriginApiPath(commentLinks.last, apiBase) : null
+  const lastPageNumber = commentLinks.last
+    ? (() => {
+        try {
+          return Number(new URL(commentLinks.last, apiBase).searchParams.get('page'))
+        }
+        catch {
+          return Number.NaN
+        }
+      })()
+    : Number.NaN
+
+  if (lastLinkPath && Number.isSafeInteger(lastPageNumber) && lastPageNumber > 1) {
+    const lastPageRes = await githubGet(lastLinkPath)
+    if (lastPageRes._tag === 'Err')
+      return lastPageRes
+    const lastTrusted = extractTrustedComments(lastPageRes.value.data)
+    if (lastTrusted.length >= MAX_STATE_COMMENTS) {
+      comments = lastTrusted.slice(-MAX_STATE_COMMENTS)
+    }
+    else if (lastPageNumber === 2) {
+      comments = [...extractTrustedComments(commentsPage1.value.data), ...lastTrusted].slice(-MAX_STATE_COMMENTS)
+    }
+    else {
+      const prevPageRes = await githubGet(`${repoPath}/issues/${existing.number}/comments?per_page=100&page=${lastPageNumber - 1}`)
+      if (prevPageRes._tag === 'Err')
+        return prevPageRes
+      comments = [...extractTrustedComments(prevPageRes.value.data), ...lastTrusted].slice(-MAX_STATE_COMMENTS)
+    }
+  }
+  else {
+    comments = extractTrustedComments(commentsPage1.value.data).slice(-MAX_STATE_COMMENTS)
+  }
 
   const labels: string[] = []
   if (Array.isArray(existing.labels)) {
@@ -264,24 +357,8 @@ export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Re
     }
   }
 
-  const rawComments = Array.isArray(commentsRes.value) ? commentsRes.value.slice(-MAX_STATE_COMMENTS) : []
-  const comments: StateIssueComment[] = []
-  for (const rawComment of rawComments) {
-    const commentObj = githubObject(rawComment)
-    if (!commentObj || !githubId(commentObj.id))
-      continue
-    const userObj = githubObject(commentObj.user)
-    comments.push({
-      id: commentObj.id,
-      author: typeof userObj?.login === 'string' ? userObj.login : 'unknown',
-      authorAssociation: typeof commentObj.author_association === 'string' ? commentObj.author_association : 'NONE',
-      createdAt: typeof commentObj.created_at === 'string' ? commentObj.created_at : '',
-      body: typeof commentObj.body === 'string' ? truncateOutput(commentObj.body, MAX_STATE_COMMENT_BODY_CHARS) : '',
-    })
-  }
-
   return ok({
-    stateKey: options.stateKey,
+    stateKey,
     number: existing.number,
     title: typeof existing.title === 'string' ? existing.title : '',
     state: 'open',
@@ -688,29 +765,31 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (options.priority !== undefined && (!Number.isSafeInteger(options.priority) || options.priority < -1000 || options.priority > 1000))
     return err({ _tag: 'Configuration', message: 'priority must be an integer between -1000 and 1000.' })
 
-  const rawStateKey = options.stateKey?.trim()
-  const stateKey = rawStateKey && rawStateKey.toLowerCase() !== 'none' ? rawStateKey : undefined
+  const rawStateKey = options.stateKey ? normalizeStateKey(options.stateKey) : ''
+  const stateKey = rawStateKey && rawStateKey !== 'none' ? rawStateKey : undefined
   if (stateKey !== undefined && !isValidStateKey(stateKey))
-    return err({ _tag: 'Configuration', message: `Invalid stateKey: "${stateKey}".` })
+    return err({ _tag: 'Configuration', message: `Invalid stateKey: "${options.stateKey ?? ''}".` })
+
+  const derivedAppAuth = options.appAuth ?? (
+    options.identity?.appId && options.identity?.privateKey
+      ? createGitHubAppAuth({
+          appId: options.identity.appId,
+          privateKey: options.identity.privateKey,
+          fetch: fetchFn,
+          ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+        })
+      : undefined
+  )
 
   let effectivePrompt = options.prompt
   let effectiveContextJson: JsonObject | undefined = options.contextJson
   if (stateKey) {
-    const stateAppAuth = options.appAuth ?? (
-      options.identity?.appId && options.identity?.privateKey
-        ? createGitHubAppAuth({
-            appId: options.identity.appId,
-            privateKey: options.identity.privateKey,
-            fetch: fetchFn,
-            ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
-          })
-        : undefined
-    )
     const loadedState = await loadStateIssue({
       repository: options.repository,
       stateKey,
       ...(options.githubToken ? { token: options.githubToken } : {}),
-      ...(stateAppAuth ? { appAuth: stateAppAuth } : {}),
+      ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+      ...(options.identity ? { identity: options.identity } : {}),
       ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
       fetch: fetchFn,
       ...(options.signal ? { signal: options.signal } : {}),
@@ -1170,10 +1249,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       repository: options.repository,
       allowedOutputs,
       ...(options.githubToken ? { token: options.githubToken } : {}),
-      ...(options.appAuth ? { appAuth: options.appAuth } : {}),
+      ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
       ...(options.identity ? { identity: options.identity } : {}),
       ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
       ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
+      ...(stateKey ? { allowedStateKey: stateKey } : {}),
       ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
       ...(options.baseRef ? { baseRef: options.baseRef } : {}),
       ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
@@ -1442,10 +1522,10 @@ export async function runActionFromEnv(
   }
 
   const rawStateKey = overrides.stateKey !== undefined ? overrides.stateKey : env.INPUT_STATE_KEY
-  const trimmedStateKey = rawStateKey?.trim()
-  const stateKey = trimmedStateKey && trimmedStateKey.toLowerCase() !== 'none' ? trimmedStateKey : undefined
+  const normalizedStateKey = rawStateKey ? normalizeStateKey(rawStateKey) : ''
+  const stateKey = normalizedStateKey && normalizedStateKey !== 'none' ? normalizedStateKey : undefined
   if (stateKey !== undefined && !isValidStateKey(stateKey))
-    return err({ _tag: 'Configuration', message: `Invalid state-key: "${stateKey}".` })
+    return err({ _tag: 'Configuration', message: `Invalid state-key: "${rawStateKey ?? ''}".` })
 
   let metadata = overrides.metadata
   const rawMetadataJson = env.INPUT_METADATA_JSON?.trim()

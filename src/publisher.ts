@@ -18,7 +18,7 @@ import {
   readGitHubJson,
 } from './github-auth.ts'
 import { isProtectedPath } from './profile.ts'
-import { isValidStateKey } from './protocol.ts'
+import { isValidStateKey, normalizeStateKey } from './protocol.ts'
 import { scrubProposal } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
@@ -32,6 +32,8 @@ export interface SafePublisherOptions {
   identity?: PublisherIdentity
   protectedPaths?: readonly string[]
   privateDetails?: readonly string[]
+  /** Required when publishing `upsert_issue`: binds the job to one normalized stateKey. */
+  allowedStateKey?: string
   workspaceDir?: string
   baseRef?: string
   idempotencyKey?: string
@@ -204,7 +206,7 @@ function isUnsafeRawDiffPath(filePath: string): boolean {
 
 export function validateProposalPolicy(
   proposal: SafeOutputProposal,
-  options: { allowedOutputs: readonly SafeOutputType[], protectedPaths?: readonly string[] },
+  options: { allowedOutputs: readonly SafeOutputType[], protectedPaths?: readonly string[], allowedStateKey?: string },
 ): Result<void, TaskFailure> {
   if (!options.allowedOutputs.includes(proposal.type)) {
     return err({
@@ -230,11 +232,27 @@ export function validateProposalPolicy(
     }
   }
 
-  if (proposal.type === 'upsert_issue' && !isValidStateKey(proposal.stateKey)) {
-    return err({
-      _tag: 'Configuration',
-      message: `Invalid stateKey for upsert_issue: "${proposal.stateKey}".`,
-    })
+  if (proposal.type === 'upsert_issue') {
+    const normalizedProposalKey = normalizeStateKey(proposal.stateKey)
+    if (!isValidStateKey(normalizedProposalKey)) {
+      return err({
+        _tag: 'Configuration',
+        message: `Invalid stateKey for upsert_issue: "${proposal.stateKey}".`,
+      })
+    }
+    const normalizedAllowedKey = options.allowedStateKey ? normalizeStateKey(options.allowedStateKey) : ''
+    if (!normalizedAllowedKey || !isValidStateKey(normalizedAllowedKey)) {
+      return err({
+        _tag: 'Authorization',
+        message: 'upsert_issue requires allowedStateKey to be configured for this job.',
+      })
+    }
+    if (normalizedProposalKey !== normalizedAllowedKey) {
+      return err({
+        _tag: 'Authorization',
+        message: `upsert_issue stateKey "${normalizedProposalKey}" does not match allowedStateKey "${normalizedAllowedKey}".`,
+      })
+    }
   }
 
   return ok(undefined)
@@ -245,7 +263,74 @@ export function formatIdempotencyMarker(key: string): string {
 }
 
 export function formatStateMarker(stateKey: string): string {
-  return `<!-- pulld:state:${stateKey} -->`
+  return `<!-- pulld:state:${normalizeStateKey(stateKey)} -->`
+}
+
+export const MAX_STATE_ISSUE_PAGES = 10
+
+const TRUSTED_AUTHOR_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
+const BUILTIN_TRUSTED_BOT_LOGINS = new Set(['github-actions[bot]', 'pulld[bot]'])
+
+export interface TrustedStateAuthorOptions {
+  actorLogin?: string
+  appId?: number
+}
+
+export function isTrustedStateAuthor(
+  item: Record<string, unknown>,
+  options: TrustedStateAuthorOptions = {},
+): boolean {
+  if (typeof item.author_association === 'string' && TRUSTED_AUTHOR_ASSOCIATIONS.has(item.author_association.toUpperCase()))
+    return true
+
+  const user = githubObject(item.user)
+  if (typeof user?.login === 'string') {
+    const login = user.login.trim().toLowerCase()
+    if (BUILTIN_TRUSTED_BOT_LOGINS.has(login))
+      return true
+    const configuredLogin = options.actorLogin?.trim().toLowerCase()
+    if (configuredLogin && login === configuredLogin)
+      return true
+  }
+
+  if (options.appId !== undefined && githubId(options.appId)) {
+    const performedVia = githubObject(item.performed_via_github_app)
+    if (performedVia && githubId(performedVia.id) && performedVia.id === options.appId)
+      return true
+  }
+
+  return false
+}
+
+export function parseGitHubLinkHeader(header: string | null): Partial<Record<'next' | 'last' | 'prev' | 'first', string>> {
+  if (!header)
+    return {}
+  const links: Partial<Record<'next' | 'last' | 'prev' | 'first', string>> = {}
+  for (const part of header.split(',')) {
+    const match = /<([^>]+)>[^,]*;\s*rel="(next|last|prev|first)"/i.exec(part.trim())
+    if (match?.[1] && match[2]) {
+      const rel = match[2].toLowerCase() as 'next' | 'last' | 'prev' | 'first'
+      links[rel] = match[1]
+    }
+  }
+  return links
+}
+
+export function toSameOriginApiPath(linkUrl: string, apiBase: string): string | null {
+  try {
+    const base = new URL(apiBase)
+    const target = new URL(linkUrl, base)
+    if (target.origin !== base.origin)
+      return null
+    const basePath = base.pathname.replace(/\/+$/, '')
+    if (basePath && !target.pathname.startsWith(`${basePath}/`) && target.pathname !== basePath)
+      return null
+    const relativePath = basePath ? target.pathname.slice(basePath.length) : target.pathname
+    return `${relativePath}${target.search}`
+  }
+  catch {
+    return null
+  }
 }
 
 function decorateBody(body: string, markers: readonly (string | undefined)[], disclosure?: string): string {
@@ -355,7 +440,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
     access: GitHubAccess,
     path: string,
     init: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE', body?: unknown, signal?: AbortSignal | undefined } = {},
-  ): Promise<Result<{ status: number, data: unknown }, TaskFailure>> => {
+  ): Promise<Result<{ status: number, data: unknown, linkHeader: string | null }, TaskFailure>> => {
     const tokenResult = await resolveToken(access, init.signal)
     if (tokenResult._tag === 'Err')
       return tokenResult
@@ -384,12 +469,13 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       return err(failure)
     }
 
+    const linkHeader = response.value.headers.get('link')
     if (response.value.status === 204)
-      return ok({ status: 204, data: null })
+      return ok({ status: 204, data: null, linkHeader })
     const json = await readGitHubJson(response.value, undefined, init.signal)
     if (json._tag === 'Err')
       return json
-    return ok({ status: response.value.status, data: json.value })
+    return ok({ status: response.value.status, data: json.value, linkHeader })
   }
 
   const publish = async (
@@ -400,10 +486,13 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
     if (parsedRepo._tag === 'Err')
       return parsedRepo
 
-    const rawPolicy = validateProposalPolicy(rawProposal, {
+    const policyOptions = {
       allowedOutputs: options.allowedOutputs,
       ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
-    })
+      ...(options.allowedStateKey ? { allowedStateKey: options.allowedStateKey } : {}),
+    }
+
+    const rawPolicy = validateProposalPolicy(rawProposal, policyOptions)
     if (rawPolicy._tag === 'Err')
       return rawPolicy
 
@@ -412,10 +501,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       options.privateDetails ? { privateDetails: options.privateDetails } : {},
     )
 
-    const scrubbedPolicy = validateProposalPolicy(scrubbed, {
-      allowedOutputs: options.allowedOutputs,
-      ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
-    })
+    const scrubbedPolicy = validateProposalPolicy(scrubbed, policyOptions)
     if (scrubbedPolicy._tag === 'Err')
       return scrubbedPolicy
 
@@ -551,23 +637,46 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       }
 
       case 'upsert_issue': {
-        if (!isValidStateKey(scrubbed.stateKey)) {
+        const stateKey = normalizeStateKey(scrubbed.stateKey)
+        if (!isValidStateKey(stateKey)) {
           return err({
             _tag: 'Configuration',
             message: `Invalid stateKey for upsert_issue: "${scrubbed.stateKey}".`,
           })
         }
-        const stateMarker = formatStateMarker(scrubbed.stateKey)
+        const stateMarker = formatStateMarker(stateKey)
         const body = decorateBody(scrubbed.body, [stateMarker, marker], options.identity?.disclosure)
-        const listed = await githubRequest('comment', `${repoPath}/issues?state=open&per_page=100`, { signal })
-        if (listed._tag === 'Err')
-          return listed
+        const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
+        const trustOptions: TrustedStateAuthorOptions = {
+          ...(options.identity?.actorLogin ? { actorLogin: options.identity.actorLogin } : {}),
+          ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
+        }
 
-        const existing = Array.isArray(listed.value.data)
-          ? listed.value.data
+        let existing: Record<string, unknown> | undefined
+        let nextPath: string | null = `${repoPath}/issues?state=open&per_page=100`
+        for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
+          const listed = await githubRequest('comment', nextPath, { signal })
+          if (listed._tag === 'Err')
+            return listed
+
+          if (Array.isArray(listed.value.data)) {
+            existing = listed.value.data
               .map(githubObject)
-              .find(item => item !== null && !('pull_request' in item) && githubId(item.number) && typeof item.body === 'string' && item.body.includes(stateMarker))
-          : undefined
+              .find(item =>
+                item !== null
+                && !('pull_request' in item)
+                && githubId(item.number)
+                && typeof item.body === 'string'
+                && item.body.includes(stateMarker)
+                && isTrustedStateAuthor(item, trustOptions),
+              ) ?? undefined
+          }
+          if (existing)
+            break
+
+          const links = parseGitHubLinkHeader(listed.value.linkHeader)
+          nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+        }
 
         if (existing && githubId(existing.number)) {
           const updated = await githubRequest('comment', `${repoPath}/issues/${existing.number}`, {
@@ -591,7 +700,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           return ok({
             type: 'upsert_issue',
             number: existing.number,
-            stateKey: scrubbed.stateKey,
+            stateKey,
             ...(url ? { url } : {}),
             action: scrubbed.state === 'closed' ? 'closed' : 'updated',
           })
@@ -601,7 +710,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           return ok({
             type: 'upsert_issue',
             number: 0,
-            stateKey: scrubbed.stateKey,
+            stateKey,
             action: 'noop',
           })
         }
@@ -623,7 +732,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         return ok({
           type: 'upsert_issue',
           number,
-          stateKey: scrubbed.stateKey,
+          stateKey,
           ...(url ? { url } : {}),
           action: 'created',
         })

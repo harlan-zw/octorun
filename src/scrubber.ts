@@ -42,16 +42,23 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
+const STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]*-->/gi
+
+function stripStateMarkers(input: string): string {
+  return input.replace(STATE_MARKER_PATTERN, '')
+}
+
 export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOptions = {}): SafeOutputProposal {
   const clean = (s: string) => redactSecrets(s, options)
+  const cleanBody = (s: string) => stripStateMarkers(clean(s))
   switch (proposal.type) {
     case 'comment':
-      return { ...proposal, body: clean(proposal.body) }
+      return { ...proposal, body: cleanBody(proposal.body) }
     case 'post_review':
       return {
         ...proposal,
-        body: clean(proposal.body),
-        comments: proposal.comments.map(c => ({ ...c, body: clean(c.body) })),
+        body: cleanBody(proposal.body),
+        comments: proposal.comments.map(c => ({ ...c, body: cleanBody(c.body) })),
       }
     case 'set_labels':
       return proposal
@@ -59,20 +66,20 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
       return {
         ...proposal,
         title: clean(proposal.title),
-        body: clean(proposal.body),
+        body: cleanBody(proposal.body),
         diff: clean(proposal.diff),
       }
     case 'create_issue':
       return {
         ...proposal,
         title: clean(proposal.title),
-        body: clean(proposal.body),
+        body: cleanBody(proposal.body),
       }
     case 'upsert_issue':
       return {
         ...proposal,
         title: clean(proposal.title),
-        body: clean(proposal.body),
+        body: cleanBody(proposal.body),
       }
   }
 }

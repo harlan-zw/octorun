@@ -147,6 +147,57 @@ describe('scrubProposal', () => {
       expect(scrubbedStateIssue.labels).toEqual(['ci', 'automated'])
     }
   })
+
+  it('strips forged pulld:state HTML markers from agent-authored bodies across all proposal types', () => {
+    const forgedComment = scrubProposal({
+      type: 'comment',
+      target: 'issue',
+      number: 1,
+      body: 'Hello <!-- pulld:state:ci-review --> world <!--  PULLD:STATE:other  -->',
+    })
+    if (forgedComment.type === 'comment')
+      expect(forgedComment.body).toBe('Hello  world ')
+
+    const forgedReview = scrubProposal({
+      type: 'post_review',
+      prNumber: 2,
+      event: 'COMMENT',
+      body: 'Review <!--pulld:state:spoof-->',
+      comments: [{ path: 'src/a.ts', line: 1, body: 'Note <!-- pulld:state:inline -->' }],
+    })
+    if (forgedReview.type === 'post_review') {
+      expect(forgedReview.body).toBe('Review ')
+      expect(forgedReview.comments[0]?.body).toBe('Note ')
+    }
+
+    const forgedIssue = scrubProposal({
+      type: 'create_issue',
+      title: 'Title',
+      body: 'Body <!-- pulld:state:hijack -->',
+    })
+    if (forgedIssue.type === 'create_issue')
+      expect(forgedIssue.body).toBe('Body ')
+
+    const forgedPatch = scrubProposal({
+      type: 'propose_patch',
+      title: 'Patch',
+      body: 'PR body <!-- pulld:state:hijack -->',
+      diff: '--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+<!-- pulld:state:literal-in-code -->\n',
+    })
+    if (forgedPatch.type === 'propose_patch') {
+      expect(forgedPatch.body).toBe('PR body ')
+      expect(forgedPatch.diff).toContain('<!-- pulld:state:literal-in-code -->')
+    }
+
+    const forgedUpsert = scrubProposal({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'Tracker',
+      body: 'Status <!-- pulld:state:other-routine --> ok',
+    })
+    if (forgedUpsert.type === 'upsert_issue')
+      expect(forgedUpsert.body).toBe('Status  ok')
+  })
 })
 
 describe('truncateOutput', () => {

@@ -167,7 +167,7 @@ jobs:
               LANG="${LANG:-C.UTF-8}" \
               TMPDIR="${TMPDIR:-/tmp}" \
               CI="true" \
-              bash -lc "$COLLECT_COMMAND" > "$COLLECT_OUTPUT_FILE" 2>&1
+              bash -c "$COLLECT_COMMAND" > "$COLLECT_OUTPUT_FILE" 2>&1
             COLLECT_EXIT_CODE="$?"
             set -e
           fi
