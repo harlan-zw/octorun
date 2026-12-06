@@ -145,6 +145,7 @@ export function findingLocation(
   headSha: string | undefined,
   path: string | undefined,
   line?: number | null,
+  side?: 'LEFT' | 'RIGHT',
 ): string {
   if (!path || !validRepository(repository) || !validSha(headSha))
     return ''
@@ -159,8 +160,25 @@ export function findingLocation(
     .join('/')
   const hasLine = line !== undefined && line !== null && Number.isSafeInteger(line) && line > 0
   const basename = segments.at(-1)!.replaceAll('`', '')
+  // LEFT lines belong to the base commit, not headSha, so avoid pointing to a mismatched head line.
+  if (side === 'LEFT')
+    return hasLine ? `\`${basename}:${line}\` (base)` : `\`${basename}\` (base)`
   const label = `${basename}${hasLine ? `:${line}` : ''}`
   return `[\`${label}\`](https://github.com/${repository}/blob/${headSha}/${encodedPath}${hasLine ? `#L${line}` : ''})`
+}
+
+/** Extracts numbered blocking finding summaries from a prior canonical overview comment. */
+export function extractBlockingSummaries(overviewBody: string): string[] {
+  const summaries: string[] = []
+  for (const line of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
+    const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`\d+\/100`/.exec(line)
+    if (match?.[1]) {
+      const cleaned = match[1].trim()
+      if (cleaned.length > 0 && !summaries.includes(cleaned))
+        summaries.push(cleaned)
+    }
+  }
+  return summaries
 }
 
 /** Stable 64-char sha256 fingerprint across line-number shifts. */
@@ -256,7 +274,7 @@ function formatBlockingRow(
 ): string[] {
   const title = cleanFindingSummary(finding.summary)
   const score = ` \`${Math.round(finding.impact)}/100\``
-  const location = findingLocation(repository, headSha, finding.path, finding.line)
+  const location = findingLocation(repository, headSha, finding.path, finding.line, finding.side)
   const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
   const detailText = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
   const detail = location && detailText
@@ -296,7 +314,7 @@ function buildFollowUpSection(
   const fitted: FollowUpEntry[] = []
 
   for (const finding of ordered) {
-    const location = findingLocation(repository, headSha, finding.path, finding.line)
+    const location = findingLocation(repository, headSha, finding.path, finding.line, finding.side)
     const head = `- \`${Math.round(finding.impact)}\` ${cleanFindingSummary(finding.summary)}${location ? ` · ${location}` : ''}`
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)

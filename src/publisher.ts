@@ -20,6 +20,7 @@ import {
 import { isProtectedPath } from './profile.ts'
 import { isValidStateKey, normalizeStateKey } from './protocol.ts'
 import {
+  extractBlockingSummaries,
   extractFindingFingerprints,
   findingFingerprint,
   FOLLOW_UP_FLOOR,
@@ -323,13 +324,10 @@ export function isTrustedMaintainerAuthor(item: Record<string, unknown>): boolea
   return typeof item.author_association === 'string' && TRUSTED_AUTHOR_ASSOCIATIONS.has(item.author_association.toUpperCase())
 }
 
-export function isTrustedStateAuthor(
+export function isTrustedBotAuthor(
   item: Record<string, unknown>,
   options: TrustedStateAuthorOptions = {},
 ): boolean {
-  if (isTrustedMaintainerAuthor(item))
-    return true
-
   const user = githubObject(item.user)
   if (typeof user?.login === 'string') {
     const login = user.login.trim().toLowerCase()
@@ -347,6 +345,15 @@ export function isTrustedStateAuthor(
   }
 
   return false
+}
+
+export function isTrustedStateAuthor(
+  item: Record<string, unknown>,
+  options: TrustedStateAuthorOptions = {},
+): boolean {
+  if (isTrustedMaintainerAuthor(item))
+    return true
+  return isTrustedBotAuthor(item, options)
 }
 
 export function parseGitHubLinkHeader(header: string | null): Partial<Record<'next' | 'last' | 'prev' | 'first', string>> {
@@ -612,31 +619,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const overviewMarker = formatOverviewMarker(scrubbed.prNumber)
         const baseBranch = options.baseRef ? normalizeBaseBranch(options.baseRef) : undefined
 
-        const overviewBody = scrubbed.findings !== undefined
-          ? renderCanonicalReviewComment({
-              repository: options.repository,
-              ...(options.headSha ? { headSha: options.headSha } : {}),
-              ...(baseBranch ? { baseRef: baseBranch } : {}),
-              prNumber: scrubbed.prNumber,
-              findings: scrubbed.findings,
-              ...(scrubbed.body.trim() ? { summaryNote: scrubbed.body.trim() } : {}),
-              ...(options.backend ? { backend: options.backend } : {}),
-              ...(options.model ? { model: options.model } : {}),
-              ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
-            })
-          : renderLegacyReviewComment({
-              repository: options.repository,
-              ...(options.headSha ? { headSha: options.headSha } : {}),
-              prNumber: scrubbed.prNumber,
-              event: scrubbed.event,
-              body: scrubbed.body,
-              comments: scrubbed.comments,
-              ...(options.backend ? { backend: options.backend } : {}),
-              ...(options.model ? { model: options.model } : {}),
-              ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
-            })
-
-        // 1. Upsert the single canonical PR overview comment (trusted authors only).
+        // 1. Find existing bot-owned canonical PR overview comment (never overwrite a human comment).
         let existingOverview: Record<string, unknown> | undefined
         let nextOverviewPath: string | null = `${repoPath}/issues/${scrubbed.prNumber}/comments?per_page=100`
         for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextOverviewPath; page++) {
@@ -650,8 +633,8 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
                 item !== null
                 && githubId(item.id)
                 && typeof item.body === 'string'
-                && item.body.includes(overviewMarker)
-                && isTrustedStateAuthor(item, trustOptions),
+                && item.body.trimStart().startsWith(overviewMarker)
+                && isTrustedBotAuthor(item, trustOptions),
               ) ?? undefined
           }
           if (existingOverview)
@@ -659,6 +642,46 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           const links = parseGitHubLinkHeader(listed.value.linkHeader)
           nextOverviewPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
         }
+
+        let previousFixedSummaries: string[] | undefined
+        if (scrubbed.findings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
+          const previousBlocking = extractBlockingSummaries(existingOverview.body)
+          if (previousBlocking.length > 0) {
+            const currentBlocking = new Set(
+              scrubbed.findings
+                .filter(f => f.blocking)
+                .map(f => f.summary.trim().replace(/\.+$/, '').toLowerCase()),
+            )
+            const fixed = previousBlocking.filter(summary => !currentBlocking.has(summary.toLowerCase()))
+            if (fixed.length > 0)
+              previousFixedSummaries = fixed
+          }
+        }
+
+        const overviewBody = scrubbed.findings !== undefined
+          ? renderCanonicalReviewComment({
+              repository: options.repository,
+              ...(options.headSha ? { headSha: options.headSha } : {}),
+              ...(baseBranch ? { baseRef: baseBranch } : {}),
+              prNumber: scrubbed.prNumber,
+              findings: scrubbed.findings,
+              ...(scrubbed.body.trim() ? { summaryNote: scrubbed.body.trim() } : {}),
+              ...(options.backend ? { backend: options.backend } : {}),
+              ...(options.model ? { model: options.model } : {}),
+              ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+              ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
+            })
+          : renderLegacyReviewComment({
+              repository: options.repository,
+              ...(options.headSha ? { headSha: options.headSha } : {}),
+              prNumber: scrubbed.prNumber,
+              event: scrubbed.event,
+              body: scrubbed.body,
+              comments: scrubbed.comments,
+              ...(options.backend ? { backend: options.backend } : {}),
+              ...(options.model ? { model: options.model } : {}),
+              ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+            })
 
         let overviewId = 0
         let overviewUrl: string | undefined

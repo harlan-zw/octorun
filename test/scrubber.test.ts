@@ -201,11 +201,13 @@ describe('scrubProposal', () => {
     const nestedBypass = scrubProposal({
       type: 'create_issue',
       title: 'Nested bypass attempt',
-      body: 'Before <!-- <!-- pulld:state:inner -->pulld:state:victim --> After',
+      body: 'Before <!-- <!-- pulld:state:inner -->pulld:state:victim --> <!-- pulld:overview:pr-48 --> <!-- pulld:finding:abc --> After',
     })
     if (nestedBypass.type === 'create_issue') {
       expect(nestedBypass.body).not.toContain('pulld:state:')
-      expect(nestedBypass.body).toBe('Before  After')
+      expect(nestedBypass.body).not.toContain('pulld:overview:')
+      expect(nestedBypass.body).not.toContain('pulld:finding:')
+      expect(nestedBypass.body).toBe('Before    After')
     }
 
     const findingReview = scrubProposal({

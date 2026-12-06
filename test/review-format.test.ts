@@ -2,6 +2,7 @@ import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
 import {
   commitLink,
+  extractBlockingSummaries,
   extractFindingFingerprints,
   findingFingerprint,
   findingLocation,
@@ -215,6 +216,11 @@ describe('renderCanonicalReviewComment', () => {
     expect(rendered).toContain('- ~~Reject forged state markers~~ fixed')
     expect(rendered).toContain('Two security gaps need fixes before merge.')
     expect(rendered).not.toContain('No blocking issues found')
+    expect(extractBlockingSummaries(rendered)).toEqual([
+      'Untrusted bot comments can steer scheduled runs',
+      'Missing bounds check on pagination',
+    ])
+    expect(findingLocation(REPO, SHA, 'src/old.ts', 12, 'LEFT')).toBe('`old.ts:12` (base)')
     assertNoForbiddenDashes(rendered)
   })
 

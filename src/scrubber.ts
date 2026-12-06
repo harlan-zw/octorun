@@ -42,14 +42,14 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
-const STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]*-->/gi
+const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency):[^>]*-->/gi
 
 function stripStateMarkers(input: string): string {
   let out = input
-  let next = out.replace(STATE_MARKER_PATTERN, '')
+  let next = out.replace(PULLD_MARKER_PATTERN, '')
   while (next !== out) {
     out = next
-    next = out.replace(STATE_MARKER_PATTERN, '')
+    next = out.replace(PULLD_MARKER_PATTERN, '')
   }
   return out
 }
