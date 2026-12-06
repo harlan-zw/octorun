@@ -138,17 +138,46 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [ "$ROUTINE" = "custom" ] && [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ]; then
+            echo "::error::routine=custom requires prompt or prompt-file." >&2
+            exit 1
+          fi
+
           CONTEXT_PATH="/tmp/pulld-schedule-context.json"
           FAILED_RUNS_FILE="/tmp/pulld-failed-runs.json"
+          FAILED_LOGS_DIR="/tmp/pulld-failed-logs"
           OPEN_PRS_FILE="/tmp/pulld-open-prs.json"
           COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"
           : > "$COLLECT_OUTPUT_FILE"
           rm -f "$FAILED_RUNS_FILE" "$OPEN_PRS_FILE"
+          rm -rf "$FAILED_LOGS_DIR"
+          mkdir -p "$FAILED_LOGS_DIR"
 
           if [ "$ROUTINE" = "ci-review" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
             gh run list --repo "$GITHUB_REPOSITORY" --status failure --limit 10 \
               --json databaseId,name,workflowName,headBranch,headSha,event,conclusion,createdAt,url \
               > "$FAILED_RUNS_FILE" 2>/dev/null || echo "[]" > "$FAILED_RUNS_FILE"
+
+            RUN_IDS=$(FAILED_RUNS_FILE="$FAILED_RUNS_FILE" node -e '
+              const fs = require("node:fs")
+              try {
+                const runs = JSON.parse(fs.readFileSync(process.env.FAILED_RUNS_FILE, "utf8"))
+                if (Array.isArray(runs)) {
+                  for (const run of runs.slice(0, 3)) {
+                    if (run && Number.isSafeInteger(run.databaseId) && run.databaseId > 0)
+                      console.log(run.databaseId)
+                  }
+                }
+              }
+              catch {}
+            ')
+
+            for RUN_ID in $RUN_IDS; do
+              if [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+                (gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null || true) \
+                  | tail -c 8000 > "$FAILED_LOGS_DIR/${RUN_ID}.log" || true
+              fi
+            done
           fi
 
           if [ "$ROUTINE" = "stale-prs" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
@@ -174,11 +203,13 @@ jobs:
 
           CONTEXT_PATH="$CONTEXT_PATH" \
           FAILED_RUNS_FILE="$FAILED_RUNS_FILE" \
+          FAILED_LOGS_DIR="$FAILED_LOGS_DIR" \
           OPEN_PRS_FILE="$OPEN_PRS_FILE" \
           COLLECT_OUTPUT_FILE="$COLLECT_OUTPUT_FILE" \
           COLLECT_EXIT_CODE="$COLLECT_EXIT_CODE" \
           node -e '
             const fs = require("node:fs")
+            const path = require("node:path")
             const readJsonArray = (filePath) => {
               if (!fs.existsSync(filePath)) return undefined
               try {
@@ -189,12 +220,40 @@ jobs:
                 return []
               }
             }
+            const redactLog = (text) => text
+              .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]")
+              .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g, "[REDACTED_PRIVATE_KEY]")
+              .replace(/(x-access-token:)[^@\s]+(@)/gi, "$1***$2")
+              .replace(/\b(gh[pousr]_)[A-Za-z0-9]{16,}\b/g, "$1***")
+              .replace(/\b(github_pat_)\w{16,}\b/g, "$1***")
+              .replace(/\b(sk-ant-[\w-]{8,})\b/g, "sk-ant-***")
+              .replace(/\b(sk-proj-[\w-]{8,})\b/g, "sk-proj-***")
+              .replace(/\b(sk-)[\w-]{16,}\b/g, "$1***")
+              .replace(/\b(Bearer\s+)[\w.-]{16,}\b/gi, "$1***")
+              .replace(/\b(eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,})\b/g, "[REDACTED_JWT]")
+              .replace(/("?(?:access_token|refresh_token|oauth_token|api_key|private_key|client_secret)"?\s*[:=]\s*"?)([^"\s,}]{12,})("?)/gi, "$1***$3")
             const ctx = {
               routine: process.env.ROUTINE || "custom",
               collectedAt: new Date().toISOString(),
             }
             const failedRuns = readJsonArray(process.env.FAILED_RUNS_FILE)
-            if (failedRuns !== undefined) ctx.failedRuns = failedRuns
+            if (failedRuns !== undefined) {
+              const logsDir = process.env.FAILED_LOGS_DIR
+              for (const run of failedRuns) {
+                if (!run || !Number.isSafeInteger(run.databaseId) || run.databaseId <= 0 || !logsDir)
+                  continue
+                const logPath = path.join(logsDir, `${run.databaseId}.log`)
+                if (!fs.existsSync(logPath))
+                  continue
+                try {
+                  const rawTail = fs.readFileSync(logPath, "utf8")
+                  if (rawTail.trim().length > 0)
+                    run.logTail = redactLog(rawTail)
+                }
+                catch {}
+              }
+              ctx.failedRuns = failedRuns
+            }
             const openPullRequests = readJsonArray(process.env.OPEN_PRS_FILE)
             if (openPullRequests !== undefined) ctx.openPullRequests = openPullRequests
             if (process.env.COLLECT_COMMAND) {
@@ -210,7 +269,7 @@ jobs:
           if [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ]; then
             case "$ROUTINE" in
               ci-review)
-                DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and recent failed GitHub Actions runs. Triage actionable root causes, propose a minimal verified fix PR when practical, and use upsert_issue to update or close the single tracking issue instead of opening duplicates."
+                DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and recent failed GitHub Actions runs (including failed job log tails). Triage actionable root causes, propose a minimal verified fix PR when practical, and use upsert_issue to update or close the single tracking issue instead of opening duplicates."
                 ;;
               dependency-updates)
                 DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context and maintainer comments, then inspect repository dependency manifests for outdated minor or patch dependencies. Propose a clean verified update PR if safe updates exist, and use upsert_issue to track remaining items or close the tracking issue when dependencies are up to date."

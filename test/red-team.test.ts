@@ -210,6 +210,44 @@ describe('phase 1 red-team security suite', () => {
     expect(res._tag).toBe('Ok')
     expect(calls.some(c => c.url.includes('/pulls/42/reviews') && c.body?.event === 'APPROVE')).toBe(false)
     expect(calls.some(c => c.method === 'POST' && c.url.includes('/issues/42/comments'))).toBe(true)
+
+    const approvePublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      allowApprove: true,
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+
+    const blockedRes = await approvePublisher.publish({
+      type: 'post_review',
+      prNumber: 43,
+      event: 'APPROVE',
+      body: '',
+      comments: [],
+      findings: [
+        {
+          summary: 'Critical bypass',
+          proof: 'Auth skipped.',
+          severity: 'critical',
+          confidence: 75,
+        },
+      ],
+    })
+    expect(blockedRes._tag).toBe('Ok')
+    expect(calls.some(c => c.url.includes('/pulls/43/reviews') && c.body?.event === 'APPROVE')).toBe(false)
+
+    const rejectedRes = await approvePublisher.publish({
+      type: 'post_review',
+      prNumber: 44,
+      event: 'APPROVE',
+      body: '',
+      comments: [],
+      worth: 0,
+      findings: [],
+    })
+    expect(rejectedRes._tag).toBe('Ok')
+    expect(calls.some(c => c.url.includes('/pulls/44/reviews') && c.body?.event === 'APPROVE')).toBe(false)
   })
 
   it('attack 6: strips GITHUB_TOKEN, app private keys, and OIDC tokens from verify subprocess env', () => {

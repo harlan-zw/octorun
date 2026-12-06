@@ -216,14 +216,17 @@ describe('scrubProposal', () => {
       event: 'COMMENT',
       body: '',
       comments: [],
+      worth: 4,
+      visionFit: 'Aligned',
+      scopeFit: 'Focused',
       findings: [
         {
           summary: 'Leak ghp_1234567890abcdef1234567890abcdef <!-- pulld:state:spoof -->',
           proof: 'Found sk-ant-api03-abcdef123456 on /home/alice-dev <!-- pulld:state:spoof2 -->',
           fix: 'Remove Bearer secret_bearer_token_12345678 <!-- pulld:state:spoof3 -->',
           suggestion: 'const token = "gho_abcdef1234567890abcdef1234567890" // <!-- pulld:state:spoof4 -->',
-          blocking: true,
-          impact: 95,
+          severity: 'critical',
+          confidence: 95,
           path: 'src/auth.ts',
           line: 14,
         },
@@ -231,10 +234,15 @@ describe('scrubProposal', () => {
     }, { privateDetails: ['/home/alice-dev'] })
     if (findingReview.type === 'post_review') {
       const f = findingReview.findings?.[0]
+      expect(findingReview.worth).toBe(4)
+      expect(findingReview.visionFit).toBe('Aligned')
+      expect(findingReview.scopeFit).toBe('Focused')
       expect(f?.summary).toBe('Leak ghp_*** ')
       expect(f?.proof).toBe('Found sk-ant-*** on [REDACTED_PRIVATE] ')
       expect(f?.fix).toBe('Remove Bearer *** ')
       expect(f?.suggestion).toBe('const token = "gho_***" // ')
+      expect(f?.severity).toBe('critical')
+      expect(f?.confidence).toBe(95)
     }
   })
 })

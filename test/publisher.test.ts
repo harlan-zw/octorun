@@ -712,13 +712,15 @@ describe('createSafeOutputsPublisher', () => {
       event: 'COMMENT',
       body: '',
       comments: [],
+      worth: 4,
+      visionFit: 'Aligned',
       findings: [
         {
           summary: 'Untrusted bot comments can steer scheduled runs',
           proof: 'State loader reads comments from untrusted bots.',
           fix: 'restrict state comments to maintainers.',
-          blocking: true,
-          impact: 90,
+          severity: 'critical',
+          confidence: 90,
           path: 'src/action.ts',
           line: 292,
           side: 'RIGHT',
@@ -728,19 +730,28 @@ describe('createSafeOutputsPublisher', () => {
           summary: 'Out-of-diff issue still shown in overview',
           proof: 'This line is outside the PR diff hunk.',
           fix: 'handle missing header.',
-          blocking: true,
-          impact: 80,
+          severity: 'high',
+          confidence: 80,
           path: 'src/outside-diff.ts',
           line: 14,
           scope: 'existing',
         },
         {
-          summary: 'Trivial nit below floor',
+          summary: 'Trivial low severity nit',
           proof: 'Tiny style preference.',
-          blocking: false,
-          impact: 25,
+          severity: 'low',
+          confidence: 95,
           path: 'src/action.ts',
           line: 12,
+          scope: 'change',
+        },
+        {
+          summary: 'Low confidence medium note',
+          proof: 'Unverified guess.',
+          severity: 'medium',
+          confidence: 55,
+          path: 'src/action.ts',
+          line: 20,
           scope: 'change',
         },
       ],
@@ -753,11 +764,11 @@ describe('createSafeOutputsPublisher', () => {
       expect(first.value).toMatchObject({ type: 'post_review', id: 9100, updated: false })
 
     expect(requests.some(r => r.method === 'PATCH' && r.path.includes('9001'))).toBe(false)
-    expect(store.trustedOverview?.body).toContain('🟠 **Blocked** · 2 issues to fix before merge')
-    expect(store.trustedOverview?.body).toContain('<sub>1 note below 40/100 not shown.</sub>')
+    expect(store.trustedOverview?.body).toContain('🟠 **Blocked** · 2 issues to fix before merge · V80')
+    expect(store.trustedOverview?.body).toContain('<sub>2 low-priority notes not shown.</sub>')
     expect(store.trustedOverview?.body).toContain('<sub>Automated by harlan-github-agent[bot] · `claude` · a person merges</sub>')
 
-    // Only src/action.ts was threaded (outside-diff skipped on 422, trivial < 40 never threaded).
+    // Only src/action.ts was threaded (outside-diff skipped on 422; low severity & < 60% confidence never threaded).
     expect(postedInlineComments).toHaveLength(1)
     expect(postedInlineComments[0]?.path).toBe('src/action.ts')
     const fpAction = findingFingerprint({ path: 'src/action.ts', summary: 'Untrusted bot comments can steer scheduled runs' })
@@ -767,7 +778,7 @@ describe('createSafeOutputsPublisher', () => {
     const reviewPostsRun1 = requests.filter(r => r.method === 'POST' && r.path.endsWith('/pulls/47/reviews'))
     expect(reviewPostsRun1.every(r => r.body?.body === '' && r.body?.event === 'COMMENT')).toBe(true)
 
-    // Run 2 (re-push with shifted line number on same finding): PATCHes #9100 in place and skips duplicate inline thread!
+    // Run 2 (re-push with shifted line number on same finding): PATCHes #9100 in place, marks fixed blocking item, and skips duplicate inline thread!
     const requestCountBeforeRun2 = requests.length
     const second = await publisher.publish({
       type: 'post_review',
@@ -780,8 +791,8 @@ describe('createSafeOutputsPublisher', () => {
           summary: 'Untrusted bot comments can steer scheduled runs',
           proof: 'Still present after re-push.',
           fix: 'restrict state comments to maintainers.',
-          blocking: true,
-          impact: 90,
+          severity: 'critical',
+          confidence: 90,
           path: 'src/action.ts',
           line: 305,
           side: 'RIGHT',
@@ -792,6 +803,8 @@ describe('createSafeOutputsPublisher', () => {
     expect(second._tag).toBe('Ok')
     if (second._tag === 'Ok')
       expect(second.value).toMatchObject({ type: 'post_review', id: 9100, updated: true })
+
+    expect(store.trustedOverview?.body).toContain('- ~~Out-of-diff issue still shown in overview~~ fixed')
 
     const run2Requests = requests.slice(requestCountBeforeRun2)
     expect(run2Requests.some(r => r.method === 'PATCH' && r.path.endsWith('/issues/comments/9100'))).toBe(true)
