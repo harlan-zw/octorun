@@ -16,7 +16,7 @@ async function runGatedScenario(options: {
   gate: RepoGateConfig
   checks?: RepoCheckConfig[]
   ignorePaths?: string[]
-  onGenerate: (systemPrompt: string) => string
+  onGenerate: (systemPrompt: string, userPrompt: string) => string
 }) {
   const publishedEffects: unknown[] = []
   const prompts: string[] = []
@@ -28,9 +28,10 @@ async function runGatedScenario(options: {
         id: 'mock',
         async generate(request) {
           const system = request.messages[0]!.content
+          const user = request.messages[1]?.content ?? ''
           prompts.push(system)
           return ok({
-            text: options.onGenerate(system),
+            text: options.onGenerate(system, user),
             usage: { inputTokens: 15, outputTokens: 15, costUsd: 0 },
           })
         },
@@ -366,5 +367,55 @@ describe('gatedReviewPreset end-to-end orchestration', () => {
       onGenerate: () => JSON.stringify({ findings: [] }),
     })
     expect(result.report.plan?.checksRun).toEqual(['adversarial', 'd1-queries'])
+  })
+
+  it('excludes ignorePaths files before snapshot budgeting so truncated generated artifacts never mark coverage incomplete', async () => {
+    const userPayloads: string[] = []
+    const result = await runGatedScenario({
+      snapshot: {
+        headSha: HEAD_SHA,
+        baseSha: BASE_SHA,
+        title: 'fix(review): exclude ignored artifacts from coverage',
+        body: '',
+        files: [
+          {
+            path: 'dist/action.mjs',
+            status: 'modified',
+            truncated: true,
+            additions: 15_000,
+            deletions: 12_000,
+            patch: null,
+          },
+          {
+            path: 'dist/bundle.mjs',
+            status: 'modified',
+            truncated: false,
+            additions: 5_000,
+            deletions: 0,
+            patch: `@@ -0,0 +1 @@\n+${'x'.repeat(70_000)}\n`,
+          },
+          {
+            path: 'src/review.ts',
+            status: 'modified',
+            truncated: false,
+            additions: 4,
+            deletions: 1,
+            patch: '@@ -1,2 +1,4 @@\n export const ok = true\n+export const kept = 1\n',
+          },
+        ],
+      },
+      gate: { ...DEFAULT_REPO_GATE_CONFIG, enabled: true, directionMode: 'off' },
+      ignorePaths: ['dist/**'],
+      onGenerate: (_system, user) => {
+        userPayloads.push(user)
+        return JSON.stringify({ findings: [] })
+      },
+    })
+    expect(result.report.coverage).toBe('complete')
+    expect(result.report.omittedFiles).toBe(0)
+    expect(result.report.outcome).toBe('clean')
+    expect(userPayloads.length).toBeGreaterThan(0)
+    expect(userPayloads.some(payload => payload.includes('src/review.ts'))).toBe(true)
+    expect(userPayloads.some(payload => payload.includes('dist/action.mjs'))).toBe(false)
   })
 })

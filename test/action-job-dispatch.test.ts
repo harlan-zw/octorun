@@ -281,6 +281,91 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     }
   })
 
+  it('filters ignorePaths files before bounding the relay job dispatch payload', async () => {
+    const headSha = 'a'.repeat(40)
+    const baseSha = 'b'.repeat(40)
+    const cleanReport: ReviewReport = {
+      headSha,
+      baseSha,
+      scope: { _tag: 'Full', reason: 'initial' },
+      coverage: 'complete',
+      outcome: 'clean',
+      findings: [],
+      fingerprints: [],
+      repeated: 0,
+      rejected: 0,
+      omittedFiles: 0,
+      omittedFindings: 0,
+      previousFingerprints: [],
+    }
+    let receivedSnapshotFiles: string[] = []
+    const mock = createCombinedMockFetch({
+      repository: 'acme/repo',
+      pullRequestNumber: 14,
+      headSha,
+      baseSha,
+      trustedFiles: {
+        '.pulld.yaml': 'version: 1\nreview:\n  ignorePaths:\n    - "dist/**"\n',
+      },
+      onRelayRequest(req) {
+        const snapshot = req.body?.snapshot as { files: Array<{ path: string }>, omittedFiles?: number } | undefined
+        receivedSnapshotFiles = snapshot?.files.map(file => file.path) ?? []
+        return new Response(JSON.stringify({ ok: true, repository: 'acme/repo', pullRequestNumber: 14, report: cleanReport }), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    })
+    const files = [
+      {
+        filename: 'dist/action.mjs',
+        status: 'modified',
+        additions: 10000,
+        deletions: 9000,
+        patch: `@@ -0,0 +1 @@\n+${'a'.repeat(800_000)}\n`,
+      },
+      {
+        filename: 'dist/chunk-1.mjs',
+        status: 'modified',
+        additions: 10000,
+        deletions: 9000,
+        patch: `@@ -0,0 +1 @@\n+${'b'.repeat(800_000)}\n`,
+      },
+      {
+        filename: 'dist/chunk-2.mjs',
+        status: 'modified',
+        additions: 10000,
+        deletions: 9000,
+        patch: `@@ -0,0 +1 @@\n+${'c'.repeat(800_000)}\n`,
+      },
+      {
+        filename: 'src/app.ts',
+        status: 'modified',
+        additions: 2,
+        deletions: 1,
+        patch: '@@ -1 +1,2 @@\n export const ok = true\n+export const next = 1\n',
+      },
+    ]
+    const result = await runGitHubAction({
+      repository: 'acme/repo',
+      pullRequestNumber: 14,
+      token: 'fixture-github',
+      relayUrl: 'https://relay.example.net',
+      relayToken: 'fixture-client',
+      relayMode: 'job',
+      postToGitHub: false,
+      fetch: async (url, init) => {
+        if (new URL(String(url)).pathname.endsWith('/files'))
+          return new Response(JSON.stringify(files))
+        return mock.fetch(url, init)
+      },
+    })
+    expect(result._tag).toBe('Ok')
+    expect(receivedSnapshotFiles).toEqual(['src/app.ts'])
+    if (result._tag === 'Ok') {
+      expect(result.value.report.coverage).toBe('complete')
+      expect(result.value.report.omittedFiles).toBe(0)
+      expect(result.value.report.outcome).toBe('clean')
+    }
+  })
+
   it('dispatches one verified POST /v1/jobs/review with trusted context and publishes exact overview and inline comments', async () => {
     const headSha = 'a'.repeat(40)
     const baseSha = 'b'.repeat(40)

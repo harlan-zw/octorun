@@ -6,6 +6,12 @@ import { isCancelledOverview } from './lifecycle.ts'
 import { err, isJsonValue, ok } from './types.ts'
 import { compileWorkflow, conditionMatches, digest, matchesWorkflow, parseEvent, parseWorkflow, resolveTaskInputs, targetKey, taskLimits } from './workflow.ts'
 
+export interface DrainOptions {
+  timeoutMs?: number
+}
+
+const DEFAULT_DRAIN_TIMEOUT_MS = 15 * 60_000
+
 export interface RunnerOptions {
   store: WorkflowStore
   taskTypes: TaskType[]
@@ -659,8 +665,11 @@ export function createRunner(options: RunnerOptions) {
       })
     },
     tick,
-    async drain(): Promise<void> {
-      const deadline = Date.now() + 300000
+    async drain(drainOptions?: DrainOptions): Promise<void> {
+      const timeoutMs = drainOptions?.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
+        throw new Error('Workflow drain timeoutMs must be a positive finite number.')
+      const deadline = Date.now() + timeoutMs
       while (true) {
         if (stopping)
           return
@@ -668,7 +677,7 @@ export function createRunner(options: RunnerOptions) {
         if (active.size === 0 && result.progressed === 0)
           return
         if (Date.now() > deadline)
-          throw new Error('Workflow drain exceeded five minutes. Inspect active tasks before restarting.')
+          throw new Error(`Workflow drain exceeded ${timeoutMs}ms. Inspect active tasks before restarting.`)
         if (active.size > 0)
           await Promise.race([...active.values()].map(value => value.promise).concat(delay(20)))
       }

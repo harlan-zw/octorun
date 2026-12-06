@@ -16,7 +16,7 @@ import { loadTrustedProjectValues } from './project-values.ts'
 import { createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, resolveProviderModel } from './providers.ts'
 import { loadTrustedRepoContext } from './repo-config.ts'
 import { createReviewProofRunner, REVIEW_PROOF_MAX_SOURCE_BYTES } from './review-proof.ts'
-import { adversarialReviewPreset, conversationPreset, createReviewTaskTypes, gatedReviewPreset, parseReviewReport } from './review.ts'
+import { adversarialReviewPreset, conversationPreset, createReviewTaskTypes, gatedReviewPreset, isIgnoredReviewFile, parseReviewReport } from './review.ts'
 import { createRunner } from './runner.ts'
 import { openStore } from './store.ts'
 import { err, isJsonValue, ok } from './types.ts'
@@ -1005,7 +1005,15 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
       ? projectValues.value
       : { valuesSource: 'none', vision: null, agents: null, glossaryBanned: null, adrTitles: [] }
 
-    const boundedSnapshot = { ...reviewSnapshot.value, files: [] as ReviewFile[], omittedFiles: reviewSnapshot.value.files.length }
+    const ignorePatterns = loadedRepo.value.config.review.ignorePaths
+    const reviewableFiles = ignorePatterns.length > 0
+      ? reviewSnapshot.value.files.filter(file => !isIgnoredReviewFile(file, ignorePatterns))
+      : reviewSnapshot.value.files
+    const boundedSnapshot = {
+      ...reviewSnapshot.value,
+      files: [] as ReviewFile[],
+      omittedFiles: reviewableFiles.length,
+    }
     const proofMode: ProofMode = options.proofMode ?? 'off'
     const runnerProofWorkspace = options.workspacePath && proofMode !== 'off' ? resolve(options.workspacePath) : undefined
     const payload: ReviewJobRequestPayload = {
@@ -1026,7 +1034,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
     let remainingBytes = MAX_JOB_DISPATCH_BODY_BYTES - Buffer.byteLength(JSON.stringify(payload))
     if (remainingBytes < 0)
       return err({ _tag: 'Configuration', message: 'Trusted review context exceeds the relay request size limit.' })
-    for (const file of reviewSnapshot.value.files) {
+    for (const file of reviewableFiles) {
       const bytes = Buffer.byteLength(JSON.stringify(file)) + (boundedSnapshot.files.length > 0 ? 1 : 0)
       if (bytes > remainingBytes)
         continue
@@ -1430,14 +1438,22 @@ async function runConversationAction(options: {
     if (reviewSnapshot._tag === 'Err')
       return reviewSnapshot
 
+    const ignorePatterns = loadedRepo.value.config.review.ignorePaths
+    const candidateFiles = ignorePatterns.length > 0
+      ? reviewSnapshot.value.files.filter(file => !isIgnoredReviewFile(file, ignorePatterns) || file.path === findingPath)
+      : reviewSnapshot.value.files
     const orderedFiles = findingPath
       ? [
-          ...reviewSnapshot.value.files.filter(file => file.path === findingPath),
-          ...reviewSnapshot.value.files.filter(file => file.path !== findingPath),
+          ...candidateFiles.filter(file => file.path === findingPath),
+          ...candidateFiles.filter(file => file.path !== findingPath),
         ]
-      : reviewSnapshot.value.files
+      : candidateFiles
 
-    const boundedSnapshot = { ...reviewSnapshot.value, files: [] as ReviewFile[], omittedFiles: orderedFiles.length }
+    const boundedSnapshot = {
+      ...reviewSnapshot.value,
+      files: [] as ReviewFile[],
+      omittedFiles: orderedFiles.length,
+    }
     const payload: ConversationJobRequestPayload = {
       repository,
       pullRequestNumber,
