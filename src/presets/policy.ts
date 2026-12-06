@@ -327,6 +327,28 @@ export function parsePresetSelectionConfig(raw: unknown): Result<PresetSelection
       }
     }
   }
+  if (raw.mergeRisk !== undefined) {
+    if (!isPlainObject(raw.mergeRisk))
+      return err(configError('mergeRisk must be an object.'))
+    if (raw.mergeRisk.sensitivePaths !== undefined) {
+      const sensitive = parseSensitivePathsField(raw.mergeRisk.sensitivePaths, 'mergeRisk.sensitivePaths')
+      if (sensitive._tag === 'Err')
+        return sensitive
+      collectedSensitivePaths.push(...sensitive.value)
+    }
+    if (raw.mergeRisk.ignorePaths !== undefined) {
+      const ignored = parsePathList(raw.mergeRisk.ignorePaths, 'mergeRisk.ignorePaths')
+      if (ignored._tag === 'Err')
+        return ignored
+      collectedIgnorePaths.push(...ignored.value)
+    }
+    if (raw.mergeRisk.containedPaths !== undefined) {
+      const contained = parsePathList(raw.mergeRisk.containedPaths, 'mergeRisk.containedPaths')
+      if (contained._tag === 'Err')
+        return contained
+      legacyContainedPaths = contained.value
+    }
+  }
   if (raw.ignorePaths !== undefined) {
     const ignored = parsePathList(raw.ignorePaths, 'ignorePaths')
     if (ignored._tag === 'Err')
@@ -340,20 +362,29 @@ export function parsePresetSelectionConfig(raw: unknown): Result<PresetSelection
     collectedSensitivePaths.push(...sensitive.value)
   }
   if (raw.reviewers !== undefined) {
-    if (!isPlainObject(raw.reviewers))
-      return err(configError('reviewers must be an object with set or add arrays.'))
-    config.reviewers = {}
-    if (raw.reviewers.set !== undefined) {
-      const parsed = parseRoles(raw.reviewers.set, 'reviewers.set')
+    if (Array.isArray(raw.reviewers)) {
+      const parsed = parseRoles(raw.reviewers, 'reviewers')
       if (parsed._tag === 'Err')
         return parsed
-      config.reviewers.set = parsed.value
+      config.reviewers = { set: parsed.value }
     }
-    if (raw.reviewers.add !== undefined) {
-      const parsed = parseRoles(raw.reviewers.add, 'reviewers.add')
-      if (parsed._tag === 'Err')
-        return parsed
-      config.reviewers.add = parsed.value
+    else if (isPlainObject(raw.reviewers)) {
+      config.reviewers = {}
+      if (raw.reviewers.set !== undefined) {
+        const parsed = parseRoles(raw.reviewers.set, 'reviewers.set')
+        if (parsed._tag === 'Err')
+          return parsed
+        config.reviewers.set = parsed.value
+      }
+      if (raw.reviewers.add !== undefined) {
+        const parsed = parseRoles(raw.reviewers.add, 'reviewers.add')
+        if (parsed._tag === 'Err')
+          return parsed
+        config.reviewers.add = parsed.value
+      }
+    }
+    else {
+      return err(configError('reviewers must be an array of roles or an object with set or add arrays.'))
     }
   }
   if (legacyReviewRoles !== undefined) {

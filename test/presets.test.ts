@@ -273,6 +273,32 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
     expect(proseWithIgnored.prodLines).toBe(5)
   })
 
+  it('parses documented .pulld.yaml with reviewers array and top-level mergeRisk block', () => {
+    const parsed = parseReviewPolicyYaml([
+      'preset: balanced',
+      'reviewers:',
+      '  - correctness',
+      '  - security',
+      'mergeRisk:',
+      '  ignorePaths:',
+      '    - "**/dist/**"',
+      '    - "**/*.snap"',
+      '  sensitivePaths:',
+      '    - "relay/**"',
+      '    - "src/*auth*"',
+      '  containedPaths:',
+      '    - "src/**"',
+    ].join('\n'))
+    expect(parsed._tag).toBe('Ok')
+    if (parsed._tag === 'Ok') {
+      expect(parsed.value.reviewers).toEqual(['correctness', 'security'])
+      expect(parsed.value.mergeRisk.ignorePaths).toEqual(['**/dist/**', '**/*.snap'])
+      expect(parsed.value.mergeRisk.sensitivePaths).toContain('relay/**')
+      expect(parsed.value.mergeRisk.sensitivePaths).toContain('src/*auth*')
+      expect(parsed.value.mergeRisk.containedPaths).toEqual(['src/**'])
+    }
+  })
+
   it('enforces 20-step Value grid, red-team guardrails, issue routes, drift, and ranking', () => {
     expect(worthToValue(5, 'Reconsider')).toBe(60)
     expect(sanitizeConfidence(Number.NaN)).toBe(0)

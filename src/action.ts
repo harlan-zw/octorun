@@ -3181,7 +3181,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
       })
 
-    // Run gated enable_auto_merge separately so GraphQL rejections never abort review publishing.
+    if (mainProposals.length > 0) {
+      const mainPublisher = buildPublisher({
+        ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
+      })
+      const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
+      if (publishRes._tag === 'Err') {
+        await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
+        return publishRes
+      }
+      published.push(...publishRes.value)
+    }
+
+    // Run gated enable_auto_merge only after main proposals succeed so failed review publishes never auto-merge,
+    // and treat GraphQL rejections as non-fatal so the posted review is preserved.
     let autoMergeEnabled = false
     const autoMergePublished: PublishedOutput[] = []
     if (autoMergeProposals.length > 0) {
@@ -3203,20 +3216,20 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }
       }
     }
-
-    if (mainProposals.length > 0) {
-      const mainPublisher = buildPublisher({
-        ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
-        ...(autoMergeEnabled ? { autoMergeEnabled: true } : {}),
-      })
-      const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
-      if (publishRes._tag === 'Err') {
-        await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
-        return publishRes
-      }
-      published.push(...publishRes.value)
-    }
     published.push(...autoMergePublished)
+
+    if (autoMergeEnabled) {
+      const postReviewProposal = mainProposals.find((item): item is Extract<SafeOutputProposal, { type: 'post_review' }> => item.type === 'post_review')
+      if (postReviewProposal) {
+        const badgePublisher = buildPublisher({
+          ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
+          autoMergeEnabled: true,
+        })
+        const badgeRes = await badgePublisher.publish(postReviewProposal, options.signal)
+        if (badgeRes._tag === 'Err')
+          log(`[pulld] system: Warning: failed to update overview comment with auto-merge badge: ${badgeRes.error.message}`)
+      }
+    }
   }
 
   if (finalStatus === 'succeeded') {
