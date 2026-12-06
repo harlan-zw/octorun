@@ -77,6 +77,14 @@ inputs:
     description: Skip repo snapshot upload (used for zero-checkout fork reviews).
     required: false
     default: 'false'
+  trigger:
+    description: Optional job trigger override (pr_review, issue_comment, issue_opened, ci_failure, schedule, post_release, or manual).
+    required: false
+    default: ''
+  context-file:
+    description: Optional JSON file merged into .pulld-context.json inside the snapshot.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -107,6 +115,8 @@ runs:
         INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
         INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
         INPUT_SKIP_SNAPSHOT: ${{ inputs.skip-snapshot }}
+        INPUT_TRIGGER: ${{ inputs.trigger }}
+        INPUT_CONTEXT_FILE: ${{ inputs.context-file }}
       run: |
         set -euo pipefail
         node "${ACTION_PATH}/dist/action.mjs"

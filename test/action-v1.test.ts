@@ -1,11 +1,16 @@
 import type { ActionWebSocket } from '../src/action.ts'
 import type { ClientToRelayFrame, JobEvent, JobEventPayload, RelayToClientFrame, SafeOutputProposal } from '../src/protocol.ts'
+import { Buffer } from 'node:buffer'
+import { execFile } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mintGitHubOidcToken, runAction, runActionFromEnv } from '../src/action.ts'
 import { ok } from '../src/types.ts'
+
+const execFileAsync = promisify(execFile)
 
 class MockActionSocket implements ActionWebSocket {
   readyState = 0
@@ -387,5 +392,105 @@ describe('pulld action v1', () => {
       INPUT_METADATA_JSON: '[1, 2, 3]',
     })
     expect(nonObject).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+  })
+
+  it('supports INPUT_TRIGGER=post_release, release event inference, and INPUT_CONTEXT_FILE merging into .pulld-context.json', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-postrel-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'index.ts'), 'export const ok = true\n', 'utf8')
+    const smokeContextPath = join(wsDir, 'smoke-context.json')
+    await writeFile(smokeContextPath, JSON.stringify({
+      releaseTag: 'v0.5.0',
+      deployUrl: 'https://pulld.example.dev',
+      smokeExitCode: 1,
+      smokePassed: false,
+      smokeOutput: 'HTTP 500 on /health',
+    }), 'utf8')
+
+    let submittedJob: Record<string, unknown> | null = null
+    let uploadedArchive: Uint8Array | null = null
+    const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/v1/snapshots/') && init?.method === 'PUT') {
+        uploadedArchive = init.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        submittedJob = JSON.parse(String(init.body)) as Record<string, unknown>
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof globalThis.fetch
+
+    const res = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      GITHUB_WORKSPACE: wsDir,
+      INPUT_PROMPT: 'Verify post-release smoke failure',
+      INPUT_TRIGGER: 'post_release',
+      INPUT_CONTEXT_FILE: smokeContextPath,
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(submittedJob).toMatchObject({ trigger: 'post_release' })
+    expect(uploadedArchive).not.toBeNull()
+
+    // Inspect .pulld-context.json packed inside the uploaded snapshot archive
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-action-ctx-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(uploadedArchive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as Record<string, unknown>
+    expect(contextJson).toMatchObject({
+      eventName: 'workflow_dispatch',
+      releaseTag: 'v0.5.0',
+      deployUrl: 'https://pulld.example.dev',
+      smokeExitCode: 1,
+      smokePassed: false,
+      smokeOutput: 'HTTP 500 on /health',
+    })
+
+    // release event infers post_release trigger when INPUT_TRIGGER is omitted
+    submittedJob = null
+    const inferredRes = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_EVENT_NAME: 'release',
+      INPUT_PROMPT: 'Verify release',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(inferredRes._tag).toBe('Ok')
+    expect(submittedJob).toMatchObject({ trigger: 'post_release' })
+
+    // Invalid trigger or unreadable context file returns Configuration error
+    const badTrigger = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      INPUT_PROMPT: 'Verify release',
+      INPUT_TRIGGER: 'not_a_trigger',
+    })
+    expect(badTrigger).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+
+    const missingContext = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      INPUT_PROMPT: 'Verify release',
+      INPUT_CONTEXT_FILE: join(wsDir, 'does-not-exist.json'),
+    })
+    expect(missingContext).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
   })
 })

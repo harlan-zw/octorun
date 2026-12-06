@@ -310,9 +310,20 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       subject: 'repo:harlan-zw/pulld:ref:refs/heads/main',
     }
 
-    // schedule and workflow_dispatch are trusted even without explicit trusted actors
+    // schedule, workflow_dispatch, and release are trusted when no actor allowlist is configured
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'schedule', actor: 'github-actions[bot]' }, policyWithoutTrustedActors)).toBe('trusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'someone' }, policyWithoutTrustedActors)).toBe('trusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'release', actor: 'someone' }, policyWithoutTrustedActors)).toBe('trusted')
+
+    // release respects allowedTrustedActors when configured (trusted for allowed actor, untrusted for unknown/missing actor)
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'release', actor: 'Harlan-ZW' }, policyWithTrustedActors)).toBe('trusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'release', actor: 'stranger' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'release' }, policyWithTrustedActors)).toBe('untrusted')
+
+    // Fork-exposed events pull_request_target and workflow_run are ALWAYS untrusted, even for trusted actors
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request_target', actor: 'harlan-zw', headRef: 'fix/bug' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw' }, policyWithoutTrustedActors)).toBe('untrusted')
 
     // Trusted actor (case-insensitive) gets trusted on repo events
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request', actor: 'Harlan-ZW', headRef: 'fix/bug' }, policyWithTrustedActors)).toBe('trusted')

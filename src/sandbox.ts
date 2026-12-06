@@ -26,6 +26,134 @@ import { err, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
 
+export const MAX_SNAPSHOT_ENTRIES = 10_000
+export const MAX_SNAPSHOT_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+
+export interface TarSafetyLimits {
+  maxEntries?: number
+  maxUncompressedBytes?: number
+}
+
+const DISALLOWED_TAR_ENTRY_TYPES: Readonly<Record<string, string>> = {
+  l: 'symlink',
+  h: 'hardlink',
+  c: 'character device',
+  b: 'block device',
+  p: 'FIFO',
+}
+
+// GNU tar: "-rw-r--r-- user/group      123 2026-01-01 00:00 ./path"
+const GNU_TAR_LINE_PATTERN = /^([a-zA-Z-][rwxstST-]{9}[+@.]?)\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})? (.+)$/
+// BSD tar: "-rw-r--r--  0 user group     123 Jan  1 00:00 ./path"
+const BSD_TAR_LINE_PATTERN = /^([a-zA-Z-][rwxstST-]{9}[+@.]?)\s+\d+\s+\S+\s+\S+\s+(\d+)\s+[A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4}) (.+)$/
+
+function parseTarListingLine(line: string): { typeChar: string, size: number, entryPath: string } | null {
+  const match = GNU_TAR_LINE_PATTERN.exec(line) ?? BSD_TAR_LINE_PATTERN.exec(line)
+  if (!match)
+    return null
+  const mode = match[1]!
+  const size = Number(match[2]!)
+  const entryPath = match[3]!
+  if (!Number.isSafeInteger(size) || size < 0)
+    return null
+  return {
+    typeChar: mode[0]!,
+    size,
+    entryPath,
+  }
+}
+
+export async function inspectTarArchiveSafety(
+  tarPath: string,
+  limits?: TarSafetyLimits,
+): Promise<Result<{ entryCount: number, totalBytes: number }, TaskFailure>> {
+  const maxEntries = limits?.maxEntries ?? MAX_SNAPSHOT_ENTRIES
+  const maxUncompressedBytes = limits?.maxUncompressedBytes ?? MAX_SNAPSHOT_UNCOMPRESSED_BYTES
+
+  const listed = await execFileAsync('tar', ['-tvzf', tarPath], {
+    encoding: 'utf8',
+    maxBuffer: 8 * 1024 * 1024,
+  }).then(
+    result => ok(result.stdout),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error)
+      return err<TaskFailure>({
+        _tag: 'Permanent',
+        message: `Failed to inspect snapshot archive: ${message}`,
+      })
+    },
+  )
+  if (listed._tag === 'Err')
+    return listed
+
+  let entryCount = 0
+  let totalBytes = 0
+
+  for (const rawLine of listed.value.split(/\r?\n/)) {
+    const line = rawLine.trimEnd()
+    if (line.length === 0)
+      continue
+
+    const typeChar = line[0]!
+    const disallowedLabel = DISALLOWED_TAR_ENTRY_TYPES[typeChar]
+    if (disallowedLabel) {
+      return err({
+        _tag: 'Authorization',
+        message: `Snapshot archive contains disallowed ${disallowedLabel} entry: ${line.slice(0, 200)}`,
+      })
+    }
+
+    if (typeChar !== '-' && typeChar !== 'd') {
+      return err({
+        _tag: 'Authorization',
+        message: `Snapshot archive contains unsupported entry type "${typeChar}": ${line.slice(0, 200)}`,
+      })
+    }
+
+    const parsed = parseTarListingLine(line)
+    if (!parsed) {
+      return err({
+        _tag: 'Permanent',
+        message: `Snapshot archive contains unrecognized tar listing entry: ${line.slice(0, 200)}`,
+      })
+    }
+
+    const { entryPath, size } = parsed
+    if (entryPath.includes('\0') || entryPath.startsWith('/') || entryPath.startsWith('\\')) {
+      return err({
+        _tag: 'Authorization',
+        message: `Snapshot archive contains absolute or invalid path entry: ${entryPath}`,
+      })
+    }
+
+    const segments = entryPath.split(/[\\/]/)
+    if (segments.includes('..')) {
+      return err({
+        _tag: 'Authorization',
+        message: `Snapshot archive contains path traversal entry: ${entryPath}`,
+      })
+    }
+
+    entryCount++
+    if (entryCount > maxEntries) {
+      return err({
+        _tag: 'Capacity',
+        message: `Snapshot archive exceeds maximum entry count (${maxEntries}).`,
+      })
+    }
+
+    totalBytes += size
+    if (totalBytes > maxUncompressedBytes) {
+      return err({
+        _tag: 'Capacity',
+        message: `Snapshot archive exceeds maximum uncompressed size (${maxUncompressedBytes} bytes).`,
+      })
+    }
+  }
+
+  return ok({ entryCount, totalBytes })
+}
+
 export const FORBIDDEN_HOST_SUFFIXES: readonly string[] = [
   '.ssh',
   '.gnupg',
@@ -503,6 +631,11 @@ export async function prepareJobSandbox(
       }
       const archivePath = join(rootDir, 'snapshot.tar.gz')
       await writeFile(archivePath, options.snapshotArchive)
+      const safetyCheck = await inspectTarArchiveSafety(archivePath)
+      if (safetyCheck._tag === 'Err') {
+        await rm(archivePath, { force: true })
+        return safetyCheck
+      }
       const extractResult = await execFileAsync('tar', [
         '-xzf',
         archivePath,

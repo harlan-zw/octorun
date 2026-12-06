@@ -9,7 +9,7 @@ export const MAX_VERIFY_OUTPUT_CHARS = 32_000
 
 export type TrustTier = 'untrusted' | 'trusted'
 export type SafeOutputType = 'comment' | 'post_review' | 'set_labels' | 'propose_patch' | 'create_issue'
-export type JobTrigger = 'pr_review' | 'issue_comment' | 'issue_opened' | 'ci_failure' | 'schedule' | 'manual'
+export type JobTrigger = 'pr_review' | 'issue_comment' | 'issue_opened' | 'ci_failure' | 'schedule' | 'post_release' | 'manual'
 export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
 export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
 export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
@@ -17,7 +17,7 @@ export type JobState = 'queued' | 'running' | JobTerminalStatus
 
 export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
 export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'set_labels', 'propose_patch', 'create_issue'])
-export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'issue_opened', 'ci_failure', 'schedule', 'manual'])
+export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'issue_opened', 'ci_failure', 'schedule', 'post_release', 'manual'])
 export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
 export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
 
