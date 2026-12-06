@@ -182,7 +182,65 @@ describe('proposals & prompts', () => {
     expect(prompt).toContain('propose_patch')
     expect(prompt).toContain('git diff')
     expect(prompt).toContain('Prefer small targeted patches.')
+    expect(prompt).toContain('## Review & Comment Style')
     expect(prompt).not.toContain('create_issue:')
+
+    const reviewPrompt = buildDriverSystemPrompt(makeJob({ allowedOutputs: ['post_review'] }))
+    expect(reviewPrompt).toContain('"findings"')
+    expect(reviewPrompt).toContain('Never use em dashes or hyphens as dashes.')
+  })
+
+  it('extracts structured post_review proposals with findings and defaulted body/comments', () => {
+    const text = [
+      '```pulld-proposals',
+      JSON.stringify({
+        proposals: [
+          {
+            type: 'post_review',
+            prNumber: 42,
+            event: 'COMMENT',
+            findings: [
+              {
+                summary: 'Validate redirect host',
+                proof: 'Untrusted redirect URL can leave GitHub API origin.',
+                fix: 'check origin before following links.',
+                blocking: true,
+                impact: 85,
+                path: 'src/publisher.ts',
+                line: 355,
+                side: 'RIGHT',
+                scope: 'change',
+              },
+            ],
+          },
+        ],
+      }),
+      '```',
+    ].join('\n')
+
+    const proposals = extractProposalsFromText(text, ['post_review'])
+    expect(proposals).toEqual([
+      {
+        type: 'post_review',
+        prNumber: 42,
+        event: 'COMMENT',
+        body: '',
+        comments: [],
+        findings: [
+          {
+            summary: 'Validate redirect host',
+            proof: 'Untrusted redirect URL can leave GitHub API origin.',
+            fix: 'check origin before following links.',
+            blocking: true,
+            impact: 85,
+            path: 'src/publisher.ts',
+            line: 355,
+            side: 'RIGHT',
+            scope: 'change',
+          },
+        ],
+      },
+    ])
   })
 
   it('extracts valid proposals from fenced pulld-proposals block and strips disallowed outputs', () => {
