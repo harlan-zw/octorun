@@ -1,0 +1,78 @@
+name: Pulld Fork Review
+
+on:
+  workflow_call:
+    inputs:
+      relay-url:
+        description: URL of the Pulld relay Worker.
+        required: true
+        type: string
+      prompt:
+        description: Review prompt evaluated without checking out or executing fork code.
+        required: false
+        default: Review this pull request diff for correctness, security issues, and regressions.
+        type: string
+      agent:
+        description: Agent backend (auto, claude, codex, agy, or opencode).
+        required: false
+        default: auto
+        type: string
+      model:
+        description: Optional explicit model override.
+        required: false
+        default: ''
+        type: string
+      wait-for-daemon:
+        description: Seconds to wait for an online daemon before exiting neutrally.
+        required: false
+        default: 30
+        type: number
+      app-id:
+        description: Optional GitHub App ID for bot-attributed review publishing.
+        required: false
+        default: ''
+        type: string
+      bot-name:
+        description: Optional bot display name.
+        required: false
+        default: ''
+        type: string
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+    secrets:
+      app-private-key:
+        description: Optional GitHub App PEM private key for bot-attributed review publishing.
+        required: false
+      github-token:
+        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        required: false
+
+jobs:
+  fork-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Run fork-safe Pulld review (zero checkout, OIDC only)
+        uses: harlan-zw/pulld@main
+        with:
+          relay-url: ${{ inputs.relay-url }}
+          prompt: ${{ inputs.prompt }}
+          agent: ${{ inputs.agent }}
+          model: ${{ inputs.model }}
+          allowed-outputs: post_review,comment
+          trust-tier: untrusted
+          skip-snapshot: 'true'
+          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
+          app-id: ${{ inputs.app-id }}
+          app-private-key: ${{ secrets.app-private-key }}
+          bot-name: ${{ inputs.bot-name }}
+          oidc-audience: ${{ inputs.oidc-audience }}
+          github-token: ${{ secrets.github-token || github.token }}

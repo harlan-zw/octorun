@@ -1,339 +1,493 @@
-import type { RelayMode } from './action.ts'
-import type { BridgeProviderKind } from './bridge-protocol.ts'
-import type { InitialProviderConfiguration, InitialRepositoryIdentity, ProofMode } from './config.ts'
-import type { LocalAgentKind } from './local-agents.ts'
-import type { ModelTier } from './model-tier.ts'
-import type { GitHubActionWorkflowMode } from './setup.ts'
-import type { Result } from './types.ts'
-import { parseModelTier } from './model-tier.ts'
+import type { AgentBackend, JobTrigger, SafeOutputType, TrustTier } from './protocol.ts'
+import type { Result, TaskFailure } from './types.ts'
+import { VALID_BACKENDS, VALID_SAFE_OUTPUTS, VALID_TRIGGERS, VALID_TRUST_TIERS } from './protocol.ts'
 import { err, ok } from './types.ts'
 
-interface CommonOptions { configPath?: string, json: boolean }
-export type CliCommand = CommonOptions & (
-  | { _tag: 'Help' | 'Version' | 'Validate' | 'Configuration' | 'Status' | 'Serve' | 'Drain' }
-  | { _tag: 'Doctor', online: boolean }
-  | { _tag: 'Init', output?: string, repository: string, identity: InitialRepositoryIdentity, appId: string, provider: InitialProviderConfiguration }
-  | { _tag: 'InitManifest', appName?: string, org?: string, webhookUrl?: string, enableWrite: boolean, output?: string }
-  | { _tag: 'Poll', backfill: boolean }
-  | { _tag: 'Run' | 'Plan', repository: string, number: number, workflow?: string, requestId?: string }
-  | { _tag: 'Inspect', runId?: string }
-  | { _tag: 'Logs', runId?: string, limit: number }
-  | { _tag: 'Cancel', runId: string }
-  | { _tag: 'Pause' | 'Resume', scope: { _tag: 'Controller' } | { _tag: 'Repository', repository: string, targetKey: string | null, number?: number } }
-  | { _tag: 'Backup', destination: string }
-  | { _tag: 'Restore', source: string }
-  | { _tag: 'Prune', before: string }
-  | { _tag: 'Action', dryRun: boolean, failOnActionable: boolean, proofMode: ProofMode, outputFile?: string, publishFile?: string, relayUrl?: string, relayMode?: RelayMode }
-  | { _tag: 'Bridge', relayUrl: string, provider?: BridgeProviderKind, providers?: BridgeProviderKind[], noChatProxy: boolean, model?: string, modelTier?: ModelTier, command?: string, baseUrl?: string, workerId?: string, concurrency?: number }
-  | { _tag: 'Relay', host?: string, port?: number, waitMs?: number, fallbackUrl?: string, fallbackModel?: string }
-  | { _tag: 'Setup', mode?: GitHubActionWorkflowMode, relayUrl?: string, repository?: string, model?: string, modelTier?: ModelTier, baseUrl?: string, proofMode?: ProofMode, envFile?: string, workflowFile?: string, writeEnv: boolean, writeWorkflow: boolean }
-  | { _tag: 'Auth', agent?: LocalAgentKind }
-  | { _tag: 'Bench', suite: string, provider: 'http' | 'claude' | 'acp', model?: string, modelTier?: ModelTier, command?: string, baseUrl?: string, markdown: boolean }
-  | { _tag: 'Models', query?: string }
-)
+export type CliCommand
+  = | {
+    _tag: 'Init'
+    profilePath?: string
+    workflowPath?: string
+    relayUrl?: string
+    force: boolean
+    json: boolean
+  }
+  | {
+    _tag: 'Start'
+    relayUrl?: string
+    token?: string
+    profilePath?: string
+    concurrency?: number
+    daemonId?: string
+    pool?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Ps'
+    relayUrl?: string
+    token?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Action'
+    relayUrl?: string
+    token?: string
+    prompt?: string
+    promptFile?: string
+    agent?: AgentBackend
+    model?: string
+    allowedOutputs?: SafeOutputType[]
+    verifyCommand?: string
+    maxVerifyRounds?: number
+    trustTier?: TrustTier
+    waitForDaemonSec?: number
+    skipSnapshot: boolean
+    dryRun: boolean
+    json: boolean
+  }
+  | {
+    _tag: 'Submit'
+    repo: string
+    prompt?: string
+    promptFile?: string
+    trigger: JobTrigger
+    trustTier: TrustTier
+    agent: AgentBackend
+    model?: string
+    allowedOutputs: SafeOutputType[]
+    headSha?: string
+    baseRef?: string
+    prNumber?: number
+    issueNumber?: number
+    timeoutSec?: number
+    watch: boolean
+    relayUrl?: string
+    token?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Watch'
+    jobId: string
+    afterSeq: number
+    relayUrl?: string
+    token?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Cancel'
+    jobId: string
+    reason: string
+    relayUrl?: string
+    token?: string
+    json: boolean
+  }
+  | {
+    _tag: 'Auth'
+    json: boolean
+  }
+  | {
+    _tag: 'Version'
+    json: boolean
+  }
+  | {
+    _tag: 'Help'
+  }
 
-const failure = (message: string): Result<never> => err({ _tag: 'Configuration', message })
-const valueOptions = new Set(['config', 'output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'providers', 'model', 'model-tier', 'base-url', 'command', 'pr', 'workflow', 'request-id', 'backfill', 'run', 'limit', 'target', 'before', 'suite', 'query', 'app-name', 'org', 'webhook-url', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay-mode', 'relay', 'worker-id', 'concurrency', 'host', 'port', 'wait-ms', 'fallback-url', 'fallback-model', 'mode', 'env-file', 'workflow-file'])
-const booleanOptions = new Set(['json', 'help', 'version', 'online', 'manifest', 'enable-write', 'dry-run', 'fail-on-actionable', 'markdown', 'no-chat-proxy', 'write-env', 'write-workflow'])
-const number = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null
-const nonNegativeNumber = (value: string | undefined): number | null => value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null
+interface TokenizedFlags {
+  positionals: string[]
+  values: Map<string, string>
+  booleans: Set<string>
+}
 
-export function parseCliArguments(args: string[]): Result<CliCommand> {
-  args = args.map(argument => argument === '-h' ? '--help' : argument === '-v' ? '--version' : argument === '-c' ? '--config' : argument)
-  const values: Record<string, string> = {}
-  const flags = new Set<string>()
+function tokenizeArgs(
+  args: readonly string[],
+  valueFlags: ReadonlySet<string>,
+  booleanFlags: ReadonlySet<string>,
+): Result<TokenizedFlags, TaskFailure> {
   const positionals: string[] = []
-  for (let index = 0; index < args.length; index++) {
-    const argument = args[index]!
-    if (!argument.startsWith('--')) {
-      positionals.push(argument)
+  const values = new Map<string, string>()
+  const booleans = new Set<string>()
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '--') {
+      positionals.push(...args.slice(i + 1))
+      break
+    }
+    if (!arg.startsWith('-')) {
+      positionals.push(arg)
       continue
     }
-    const split = argument.indexOf('=')
-    const key = argument.slice(2, split < 0 ? undefined : split)
-    if (flags.has(key) || values[key] !== undefined)
-      return failure(`Option --${key} was repeated.`)
-    if (booleanOptions.has(key)) {
-      if (split >= 0)
-        return failure(`Option --${key} does not take a value.`)
-      flags.add(key)
+    if (arg === '-h' || arg === '--help') {
+      booleans.add('--help')
       continue
     }
-    if (!valueOptions.has(key))
-      return failure(`Unknown option --${key}. Run pulld help for supported commands.`)
-    const value = split < 0 ? args[++index] : argument.slice(split + 1)
-    if (!value || value.startsWith('--'))
-      return failure(`Option --${key} needs a value.`)
-    values[key] = value
+    const eqIndex = arg.indexOf('=')
+    if (eqIndex !== -1) {
+      const flag = arg.slice(0, eqIndex)
+      const val = arg.slice(eqIndex + 1)
+      if (!valueFlags.has(flag))
+        return err({ _tag: 'Configuration', message: `Unknown option: ${flag}.` })
+      values.set(flag, val)
+      continue
+    }
+    if (booleanFlags.has(arg)) {
+      booleans.add(arg)
+      continue
+    }
+    if (valueFlags.has(arg)) {
+      const next = args[i + 1]
+      if (next === undefined)
+        return err({ _tag: 'Configuration', message: `Option ${arg} requires a value.` })
+      values.set(arg, next)
+      i++
+      continue
+    }
+    return err({ _tag: 'Configuration', message: `Unknown option: ${arg}.` })
   }
-  const common: CommonOptions = { ...(values.config ? { configPath: values.config } : {}), json: flags.has('json') }
-  if (flags.has('help') || positionals[0] === 'help' || args.length === 0)
-    return ok({ ...common, _tag: 'Help' })
-  if (flags.has('version') || positionals[0] === 'version')
-    return ok({ ...common, _tag: 'Version' })
-  let command = positionals.shift()
-  if (command === 'config' && positionals[0] === 'validate') {
-    command = 'validate'
-    positionals.shift()
+
+  return ok({ positionals, values, booleans })
+}
+
+function parseIntFlag(raw: string | undefined, name: string, min: number, max: number): Result<number | undefined, TaskFailure> {
+  if (raw === undefined)
+    return ok(undefined)
+  const parsed = Number(raw)
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max)
+    return err({ _tag: 'Configuration', message: `${name} must be an integer between ${min} and ${max}.` })
+  return ok(parsed)
+}
+
+function parseOutputsCsv(raw: string): Result<SafeOutputType[], TaskFailure> {
+  const outputs: SafeOutputType[] = []
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim()
+    if (!trimmed)
+      continue
+    if (!VALID_SAFE_OUTPUTS.has(trimmed as SafeOutputType))
+      return err({ _tag: 'Configuration', message: `Unsupported output type: "${trimmed}".` })
+    if (!outputs.includes(trimmed as SafeOutputType))
+      outputs.push(trimmed as SafeOutputType)
   }
-  const allowed: Record<string, string[]> = {
-    init: ['output', 'repository', 'repository-id', 'installation-id', 'app-id', 'provider', 'model', 'base-url', 'command', 'manifest', 'app-name', 'org', 'webhook-url', 'enable-write'],
-    validate: [],
-    config: [],
-    doctor: ['online'],
-    serve: [],
-    status: [],
-    poll: ['backfill'],
-    run: ['repository', 'pr', 'workflow', 'request-id'],
-    plan: ['repository', 'pr', 'workflow', 'request-id'],
-    inspect: ['run'],
-    logs: ['run', 'limit'],
-    cancel: ['run'],
-    pause: ['repository', 'target', 'pr'],
-    resume: ['repository', 'target', 'pr'],
-    backup: [],
-    restore: [],
-    drain: [],
-    prune: ['before'],
-    action: ['dry-run', 'fail-on-actionable', 'proof-mode', 'output-file', 'publish-file', 'relay-url', 'relay-mode'],
-    bridge: ['relay', 'provider', 'providers', 'no-chat-proxy', 'model', 'model-tier', 'command', 'base-url', 'worker-id', 'concurrency'],
-    relay: ['host', 'port', 'wait-ms', 'fallback-url', 'fallback-model'],
-    setup: ['mode', 'relay', 'repository', 'model', 'model-tier', 'base-url', 'proof-mode', 'env-file', 'workflow-file', 'write-env', 'write-workflow'],
-    auth: [],
-    bench: ['suite', 'provider', 'model', 'model-tier', 'command', 'base-url', 'markdown'],
-    models: ['query'],
+  if (outputs.length === 0)
+    return err({ _tag: 'Configuration', message: '--outputs requires at least one output type.' })
+  return ok(outputs)
+}
+
+export function parseCliArguments(argv: readonly string[]): Result<CliCommand, TaskFailure> {
+  const first = argv[0]
+  if (!first || first === 'help' || first === '--help' || first === '-h')
+    return ok({ _tag: 'Help' })
+  if (first === '--version' || first === '-v' || first === 'version') {
+    return ok({ _tag: 'Version', json: argv.includes('--json') })
   }
-  if (!command || !allowed[command])
-    return failure('Unknown command. Run pulld help for supported commands.')
-  const unexpected = [...Object.keys(values), ...flags].find(key => !['config', 'json'].includes(key) && !allowed[command]!.includes(key))
-  if (unexpected)
-    return failure(`Option --${unexpected} does not apply to ${command}.`)
-  const positional = positionals.shift()
-  if (positionals.length > 0 || (positional && !['inspect', 'logs', 'cancel', 'backup', 'restore', 'models', 'auth'].includes(command)))
-    return failure(`Unexpected argument for ${command}. Run pulld help for its syntax.`)
-  if (command === 'init') {
-    if (flags.has('manifest')) {
+
+  const rest = argv.slice(1)
+
+  switch (first) {
+    case 'init': {
+      const tokens = tokenizeArgs(
+        rest,
+        new Set(['--profile', '--workflow', '--relay']),
+        new Set(['--force', '--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      const profilePath = tokens.value.values.get('--profile')
+      const workflowPath = tokens.value.values.get('--workflow')
+      const relayUrl = tokens.value.values.get('--relay')
       return ok({
-        ...common,
-        _tag: 'InitManifest',
-        enableWrite: flags.has('enable-write'),
-        ...(values['app-name'] ? { appName: values['app-name'] } : {}),
-        ...(values.org ? { org: values.org } : {}),
-        ...(values['webhook-url'] ? { webhookUrl: values['webhook-url'] } : {}),
-        ...(values.output ? { output: values.output } : {}),
+        _tag: 'Init',
+        ...(profilePath ? { profilePath } : {}),
+        ...(workflowPath ? { workflowPath } : {}),
+        ...(relayUrl ? { relayUrl } : {}),
+        force: tokens.value.booleans.has('--force'),
+        json: tokens.value.booleans.has('--json'),
       })
     }
-    const repositoryId = number(values['repository-id'])
-    const installationId = number(values['installation-id'])
-    if (!values.repository || !values['app-id'])
-      return failure('init needs --repository owner/repository and --app-id (or pass --manifest for 1-click GitHub App setup).')
-    if ((values['repository-id'] !== undefined || values['installation-id'] !== undefined) && (!repositoryId || !installationId))
-      return failure('For offline setup, provide valid --repository-id and --installation-id values together.')
-    const identity: InitialRepositoryIdentity = repositoryId && installationId ? { _tag: 'Explicit', repositoryId, installationId } : { _tag: 'Discover' }
-    const selected = values.provider ?? 'http'
-    if (!['http', 'claude', 'acp'].includes(selected))
-      return failure('Use --provider http, --provider claude, or --provider acp.')
-    if (selected === 'claude' && values['base-url'])
-      return failure('Claude does not use --base-url. Remove that option.')
-    if (selected === 'http' && !values.model)
-      return failure('The HTTP provider needs --model.')
-    if (selected === 'acp' && !values.command)
-      return failure('The ACP provider needs --command (for example claude-agent-acp or codex-acp).')
-    const provider: InitialProviderConfiguration = selected === 'claude'
-      ? { _tag: 'Claude', model: values.model ?? 'claude-opus-5-5' }
-      : selected === 'acp'
-        ? { _tag: 'Acp', command: values.command!, ...(values.model ? { model: values.model } : {}) }
-        : { _tag: 'OpenAICompatible', model: values.model!, ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}) }
-    return ok({ ...common, _tag: 'Init', repository: values.repository, identity, appId: values['app-id'], provider, ...(values.output ? { output: values.output } : {}) })
-  }
-  if (command === 'action') {
-    const mode = values['proof-mode'] ?? 'off'
-    if (!['off', 'node-permission', 'bwrap'].includes(mode))
-      return failure('action --proof-mode must be off, node-permission, or bwrap.')
-    if (values['output-file'] && values['publish-file'])
-      return failure('Use either action --output-file or --publish-file, not both.')
-    const relayMode = values['relay-mode']
-    if (relayMode !== undefined && relayMode !== 'job' && relayMode !== 'chat')
-      return failure('action --relay-mode must be job or chat.')
-    return ok({
-      ...common,
-      _tag: 'Action',
-      dryRun: flags.has('dry-run'),
-      failOnActionable: flags.has('fail-on-actionable'),
-      proofMode: mode as ProofMode,
-      ...(values['output-file'] ? { outputFile: values['output-file'] } : {}),
-      ...(values['publish-file'] ? { publishFile: values['publish-file'] } : {}),
-      ...(values['relay-url'] ? { relayUrl: values['relay-url'] } : {}),
-      ...(relayMode ? { relayMode } : {}),
-    })
-  }
-  if (command === 'bridge') {
-    if (!values.relay)
-      return failure('bridge needs --relay URL pointing to a pulld bridge relay.')
-    const allowedProviders: readonly BridgeProviderKind[] = ['http', 'claude', 'codex', 'agy', 'ollama', 'acp']
-    let providersList: BridgeProviderKind[] | undefined
-    if (values.providers) {
-      const items = values.providers.split(',').map(item => item.trim().toLowerCase()).filter(Boolean)
-      if (items.length === 0 || items.some(item => !allowedProviders.includes(item as BridgeProviderKind)))
-        return failure('bridge --providers must be a comma-separated list of claude, agy, codex, ollama, acp, or http.')
-      providersList = items as BridgeProviderKind[]
+
+    case 'start': {
+      const tokens = tokenizeArgs(
+        rest,
+        new Set(['--relay', '--token', '--profile', '--concurrency', '--daemon-id', '--pool']),
+        new Set(['--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      const concurrency = parseIntFlag(tokens.value.values.get('--concurrency'), '--concurrency', 1, 32)
+      if (concurrency._tag === 'Err')
+        return concurrency
+      const relayUrl = tokens.value.values.get('--relay')
+      const token = tokens.value.values.get('--token')
+      const profilePath = tokens.value.values.get('--profile')
+      const daemonId = tokens.value.values.get('--daemon-id')
+      const pool = tokens.value.values.get('--pool')
+      return ok({
+        _tag: 'Start',
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(token ? { token } : {}),
+        ...(profilePath ? { profilePath } : {}),
+        ...(concurrency.value !== undefined ? { concurrency: concurrency.value } : {}),
+        ...(daemonId ? { daemonId } : {}),
+        ...(pool ? { pool } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
     }
-    const explicitProvider = values.provider?.toLowerCase()
-    if (explicitProvider !== undefined && !allowedProviders.includes(explicitProvider as BridgeProviderKind))
-      return failure('bridge --provider must be claude, agy, codex, ollama, acp, or http.')
-    const selected = explicitProvider ?? providersList?.[0] ?? 'claude'
-    if ((selected === 'acp' || providersList?.includes('acp')) && !values.command)
-      return failure('bridge --provider acp needs --command.')
-    const concurrency = values.concurrency !== undefined ? number(values.concurrency) : undefined
-    if (values.concurrency !== undefined && (!concurrency || concurrency > 64))
-      return failure('bridge --concurrency must be an integer between 1 and 64.')
-    const parsedTier = values['model-tier'] !== undefined ? parseModelTier(values['model-tier']) : undefined
-    if (parsedTier && parsedTier._tag === 'Err')
-      return parsedTier
-    return ok({
-      ...common,
-      _tag: 'Bridge',
-      relayUrl: values.relay,
-      ...(explicitProvider ? { provider: explicitProvider as BridgeProviderKind } : {}),
-      ...(providersList ? { providers: providersList } : {}),
-      noChatProxy: flags.has('no-chat-proxy'),
-      ...(values.model ? { model: values.model } : {}),
-      ...(parsedTier && parsedTier._tag === 'Ok' ? { modelTier: parsedTier.value } : {}),
-      ...(values.command ? { command: values.command } : {}),
-      ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
-      ...(values['worker-id'] ? { workerId: values['worker-id'] } : {}),
-      ...(concurrency !== undefined && concurrency !== null ? { concurrency } : {}),
-    })
-  }
-  if (command === 'setup') {
-    const mode = values.mode
-    if (mode !== undefined && !['bridge', 'action-claude', 'action-api'].includes(mode))
-      return failure('setup --mode must be bridge, action-claude, or action-api.')
-    const proofMode = values['proof-mode']
-    if (proofMode !== undefined && !['off', 'node-permission', 'bwrap'].includes(proofMode))
-      return failure('setup --proof-mode must be off, node-permission, or bwrap.')
-    const parsedTier = values['model-tier'] !== undefined ? parseModelTier(values['model-tier']) : undefined
-    if (parsedTier && parsedTier._tag === 'Err')
-      return parsedTier
-    return ok({
-      ...common,
-      _tag: 'Setup',
-      ...(mode ? { mode: mode as GitHubActionWorkflowMode } : {}),
-      ...(values.relay ? { relayUrl: values.relay } : {}),
-      ...(values.repository ? { repository: values.repository } : {}),
-      ...(values.model ? { model: values.model } : {}),
-      ...(parsedTier && parsedTier._tag === 'Ok' ? { modelTier: parsedTier.value } : {}),
-      ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
-      ...(proofMode ? { proofMode: proofMode as ProofMode } : {}),
-      ...(values['env-file'] ? { envFile: values['env-file'] } : {}),
-      ...(values['workflow-file'] ? { workflowFile: values['workflow-file'] } : {}),
-      writeEnv: flags.has('write-env'),
-      writeWorkflow: flags.has('write-workflow'),
-    })
-  }
-  if (command === 'auth') {
-    if (positional && !['claude', 'codex', 'agy', 'ollama'].includes(positional))
-      return failure('auth accepts claude, codex, agy, or ollama.')
-    return ok({
-      ...common,
-      _tag: 'Auth',
-      ...(positional ? { agent: positional as LocalAgentKind } : {}),
-    })
-  }
-  if (command === 'relay') {
-    const port = values.port !== undefined ? nonNegativeNumber(values.port) : undefined
-    if (port !== undefined && (port === null || port > 65535))
-      return failure('relay --port must be an integer between 0 and 65535.')
-    const waitMs = values['wait-ms'] !== undefined ? nonNegativeNumber(values['wait-ms']) : undefined
-    if (waitMs !== undefined && (waitMs === null || waitMs > 300_000))
-      return failure('relay --wait-ms must be an integer between 0 and 300000.')
-    return ok({
-      ...common,
-      _tag: 'Relay',
-      ...(values.host ? { host: values.host } : {}),
-      ...(port !== undefined ? { port } : {}),
-      ...(waitMs !== undefined ? { waitMs } : {}),
-      ...(values['fallback-url'] ? { fallbackUrl: values['fallback-url'] } : {}),
-      ...(values['fallback-model'] ? { fallbackModel: values['fallback-model'] } : {}),
-    })
-  }
-  if (command === 'bench') {
-    if (!values.suite)
-      return failure('bench needs --suite DIRECTORY containing benchmark case JSON files.')
-    const selected = values.provider ?? 'http'
-    if (!['http', 'claude', 'acp'].includes(selected))
-      return failure('bench --provider must be http, claude, or acp.')
-    const parsedTier = values['model-tier'] !== undefined ? parseModelTier(values['model-tier']) : undefined
-    if (parsedTier && parsedTier._tag === 'Err')
-      return parsedTier
-    return ok({
-      ...common,
-      _tag: 'Bench',
-      suite: values.suite,
-      provider: selected as 'http' | 'claude' | 'acp',
-      markdown: flags.has('markdown'),
-      ...(values.model ? { model: values.model } : {}),
-      ...(parsedTier && parsedTier._tag === 'Ok' ? { modelTier: parsedTier.value } : {}),
-      ...(values.command ? { command: values.command } : {}),
-      ...(values['base-url'] ? { baseUrl: values['base-url'] } : {}),
-    })
-  }
-  if (command === 'models') {
-    const query = values.query ?? positional
-    return ok({ ...common, _tag: 'Models', ...(query ? { query } : {}) })
-  }
-  if (command === 'doctor')
-    return ok({ ...common, _tag: 'Doctor', online: flags.has('online') })
-  if (command === 'poll') {
-    if (values.backfill && values.backfill !== 'existing')
-      return failure('Use --backfill existing to select existing pull requests explicitly.')
-    return ok({ ...common, _tag: 'Poll', backfill: values.backfill === 'existing' })
-  }
-  if (command === 'run' || command === 'plan') {
-    const pr = number(values.pr)
-    if (!values.repository || !pr)
-      return failure(`${command} needs --repository owner/repository and --pr number.`)
-    return ok({ ...common, _tag: command === 'run' ? 'Run' : 'Plan', repository: values.repository, number: pr, ...(values.workflow ? { workflow: values.workflow } : {}), ...(values['request-id'] ? { requestId: values['request-id'] } : {}) })
-  }
-  if (command === 'inspect' || command === 'logs') {
-    const runId = positional ?? values.run
-    if (positional && values.run)
-      return failure('Provide the run ID once.')
-    if (command === 'inspect')
-      return ok({ ...common, _tag: 'Inspect', ...(runId ? { runId } : {}) })
-    const limit = values.limit ? number(values.limit) : 100
-    if (!limit || limit > 1000)
-      return failure('logs --limit must be between 1 and 1000.')
-    return ok({ ...common, _tag: 'Logs', ...(runId ? { runId } : {}), limit })
-  }
-  if (command === 'cancel') {
-    const runId = positional ?? values.run
-    if (!runId || (positional && values.run))
-      return failure('cancel needs one run ID.')
-    return ok({ ...common, _tag: 'Cancel', runId })
-  }
-  if (command === 'pause' || command === 'resume') {
-    if (!values.repository) {
-      if (values.pr || values.target)
-        return failure('Target controls need --repository owner/repository.')
-      return ok({ ...common, _tag: command === 'pause' ? 'Pause' : 'Resume', scope: { _tag: 'Controller' } })
+
+    case 'ps': {
+      const tokens = tokenizeArgs(rest, new Set(['--relay', '--token']), new Set(['--json']))
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      const relayUrl = tokens.value.values.get('--relay')
+      const token = tokens.value.values.get('--token')
+      return ok({
+        _tag: 'Ps',
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(token ? { token } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
     }
-    const pr = values.pr ? number(values.pr) : null
-    if ((values.pr && !pr) || (values.pr && values.target))
-      return failure('Use one valid --pr number or --target key for the pause scope.')
-    return ok({ ...common, _tag: command === 'pause' ? 'Pause' : 'Resume', scope: { _tag: 'Repository', repository: values.repository, targetKey: values.target ?? null, ...(pr ? { number: pr } : {}) } })
+
+    case 'action': {
+      const tokens = tokenizeArgs(
+        rest,
+        new Set([
+          '--relay',
+          '--token',
+          '--prompt',
+          '--prompt-file',
+          '--agent',
+          '--model',
+          '--outputs',
+          '--verify',
+          '--max-verify-rounds',
+          '--trust-tier',
+          '--wait-for-daemon',
+        ]),
+        new Set(['--skip-snapshot', '--dry-run', '--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+
+      const rawAgent = tokens.value.values.get('--agent')
+      if (rawAgent !== undefined && !VALID_BACKENDS.has(rawAgent as AgentBackend))
+        return err({ _tag: 'Configuration', message: `Unsupported agent: "${rawAgent}".` })
+
+      const rawTier = tokens.value.values.get('--trust-tier')
+      if (rawTier !== undefined && !VALID_TRUST_TIERS.has(rawTier as TrustTier))
+        return err({ _tag: 'Configuration', message: `Unsupported trust-tier: "${rawTier}".` })
+
+      const rawOutputs = tokens.value.values.get('--outputs')
+      let allowedOutputs: SafeOutputType[] | undefined
+      if (rawOutputs !== undefined) {
+        const parsed = parseOutputsCsv(rawOutputs)
+        if (parsed._tag === 'Err')
+          return parsed
+        allowedOutputs = parsed.value
+      }
+
+      const maxVerifyRounds = parseIntFlag(tokens.value.values.get('--max-verify-rounds'), '--max-verify-rounds', 0, 5)
+      if (maxVerifyRounds._tag === 'Err')
+        return maxVerifyRounds
+
+      const waitForDaemonSec = parseIntFlag(tokens.value.values.get('--wait-for-daemon'), '--wait-for-daemon', 1, 600)
+      if (waitForDaemonSec._tag === 'Err')
+        return waitForDaemonSec
+
+      const relayUrl = tokens.value.values.get('--relay')
+      const token = tokens.value.values.get('--token')
+      const prompt = tokens.value.values.get('--prompt')
+      const promptFile = tokens.value.values.get('--prompt-file')
+      const model = tokens.value.values.get('--model')
+      const verifyCommand = tokens.value.values.get('--verify')
+
+      return ok({
+        _tag: 'Action',
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(token ? { token } : {}),
+        ...(prompt ? { prompt } : {}),
+        ...(promptFile ? { promptFile } : {}),
+        ...(rawAgent ? { agent: rawAgent as AgentBackend } : {}),
+        ...(model ? { model } : {}),
+        ...(allowedOutputs ? { allowedOutputs } : {}),
+        ...(verifyCommand ? { verifyCommand } : {}),
+        ...(maxVerifyRounds.value !== undefined ? { maxVerifyRounds: maxVerifyRounds.value } : {}),
+        ...(rawTier ? { trustTier: rawTier as TrustTier } : {}),
+        ...(waitForDaemonSec.value !== undefined ? { waitForDaemonSec: waitForDaemonSec.value } : {}),
+        skipSnapshot: tokens.value.booleans.has('--skip-snapshot'),
+        dryRun: tokens.value.booleans.has('--dry-run'),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'submit': {
+      const tokens = tokenizeArgs(
+        rest,
+        new Set([
+          '--repo',
+          '--prompt',
+          '--prompt-file',
+          '--trigger',
+          '--trust-tier',
+          '--agent',
+          '--model',
+          '--outputs',
+          '--head-sha',
+          '--base-ref',
+          '--pr',
+          '--issue',
+          '--timeout-sec',
+          '--relay',
+          '--token',
+        ]),
+        new Set(['--watch', '--json']),
+      )
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+
+      const repo = tokens.value.values.get('--repo')?.trim()
+      if (!repo)
+        return err({ _tag: 'Configuration', message: 'submit requires --repo owner/name.' })
+
+      const prompt = tokens.value.values.get('--prompt')
+      const promptFile = tokens.value.values.get('--prompt-file')
+      if (!prompt && !promptFile)
+        return err({ _tag: 'Configuration', message: 'submit requires --prompt or --prompt-file.' })
+
+      const trigger = (tokens.value.values.get('--trigger') ?? 'manual') as JobTrigger
+      if (!VALID_TRIGGERS.has(trigger))
+        return err({ _tag: 'Configuration', message: `Unsupported trigger: "${trigger}".` })
+
+      const trustTier = (tokens.value.values.get('--trust-tier') ?? 'trusted') as TrustTier
+      if (!VALID_TRUST_TIERS.has(trustTier))
+        return err({ _tag: 'Configuration', message: `Unsupported trust-tier: "${trustTier}".` })
+
+      const agent = (tokens.value.values.get('--agent') ?? 'auto') as AgentBackend
+      if (!VALID_BACKENDS.has(agent))
+        return err({ _tag: 'Configuration', message: `Unsupported agent: "${agent}".` })
+
+      const rawOutputs = tokens.value.values.get('--outputs') ?? 'comment'
+      const parsedOutputs = parseOutputsCsv(rawOutputs)
+      if (parsedOutputs._tag === 'Err')
+        return parsedOutputs
+
+      const prNumber = parseIntFlag(tokens.value.values.get('--pr'), '--pr', 1, 1_000_000_000)
+      if (prNumber._tag === 'Err')
+        return prNumber
+      const issueNumber = parseIntFlag(tokens.value.values.get('--issue'), '--issue', 1, 1_000_000_000)
+      if (issueNumber._tag === 'Err')
+        return issueNumber
+      const timeoutSec = parseIntFlag(tokens.value.values.get('--timeout-sec'), '--timeout-sec', 1, 7200)
+      if (timeoutSec._tag === 'Err')
+        return timeoutSec
+
+      const model = tokens.value.values.get('--model')
+      const headSha = tokens.value.values.get('--head-sha')
+      const baseRef = tokens.value.values.get('--base-ref')
+      const relayUrl = tokens.value.values.get('--relay')
+      const token = tokens.value.values.get('--token')
+
+      return ok({
+        _tag: 'Submit',
+        repo,
+        ...(prompt ? { prompt } : {}),
+        ...(promptFile ? { promptFile } : {}),
+        trigger,
+        trustTier,
+        agent,
+        ...(model ? { model } : {}),
+        allowedOutputs: parsedOutputs.value,
+        ...(headSha ? { headSha } : {}),
+        ...(baseRef ? { baseRef } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        ...(issueNumber.value !== undefined ? { issueNumber: issueNumber.value } : {}),
+        ...(timeoutSec.value !== undefined ? { timeoutSec: timeoutSec.value } : {}),
+        watch: tokens.value.booleans.has('--watch'),
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(token ? { token } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'watch': {
+      const tokens = tokenizeArgs(rest, new Set(['--after-seq', '--relay', '--token']), new Set(['--json']))
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      const jobId = tokens.value.positionals[0]?.trim()
+      if (!jobId)
+        return err({ _tag: 'Configuration', message: 'watch requires a <job-id> argument.' })
+      const afterSeq = parseIntFlag(tokens.value.values.get('--after-seq'), '--after-seq', 0, 1_000_000_000)
+      if (afterSeq._tag === 'Err')
+        return afterSeq
+      const relayUrl = tokens.value.values.get('--relay')
+      const token = tokens.value.values.get('--token')
+      return ok({
+        _tag: 'Watch',
+        jobId,
+        afterSeq: afterSeq.value ?? 0,
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(token ? { token } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'cancel': {
+      const tokens = tokenizeArgs(rest, new Set(['--reason', '--relay', '--token']), new Set(['--json']))
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      const jobId = tokens.value.positionals[0]?.trim()
+      if (!jobId)
+        return err({ _tag: 'Configuration', message: 'cancel requires a <job-id> argument.' })
+      const relayUrl = tokens.value.values.get('--relay')
+      const token = tokens.value.values.get('--token')
+      return ok({
+        _tag: 'Cancel',
+        jobId,
+        reason: tokens.value.values.get('--reason')?.trim() || 'Cancelled by operator.',
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(token ? { token } : {}),
+        json: tokens.value.booleans.has('--json'),
+      })
+    }
+
+    case 'auth': {
+      const tokens = tokenizeArgs(rest, new Set(), new Set(['--json']))
+      if (tokens._tag === 'Err')
+        return tokens
+      if (tokens.value.booleans.has('--help'))
+        return ok({ _tag: 'Help' })
+      return ok({ _tag: 'Auth', json: tokens.value.booleans.has('--json') })
+    }
+
+    default:
+      return err({ _tag: 'Configuration', message: `Unknown command: ${first}. Run "pulld help" for usage.` })
   }
-  if (command === 'backup' || command === 'restore') {
-    if (!positional)
-      return failure(`${command} needs a backup file path.`)
-    return ok(command === 'backup' ? { ...common, _tag: 'Backup', destination: positional } : { ...common, _tag: 'Restore', source: positional })
-  }
-  if (command === 'prune') {
-    const before = values.before
-    if (!before || !Number.isFinite(Date.parse(before)))
-      return failure('prune needs --before with an ISO date or timestamp.')
-    return ok({ ...common, _tag: 'Prune', before: new Date(before).toISOString() })
-  }
-  const tags = { validate: 'Validate', config: 'Configuration', serve: 'Serve', status: 'Status', drain: 'Drain' } as const
-  return ok({ ...common, _tag: tags[command as keyof typeof tags] })
 }
+
+export const CLI_HELP_TEXT = `pulld — Headless AI Daemon for GitHub Actions
+
+Usage:
+  pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--force]
+  pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--concurrency N] [--daemon-id ID]
+  pulld ps [--relay URL] [--token TOKEN] [--json]
+  pulld action [--relay URL] [--prompt TEXT] [--agent auto] [--outputs LIST] [--verify CMD]
+  pulld submit --repo owner/name --prompt TEXT [--trigger manual] [--trust-tier trusted] [--agent auto] [--outputs LIST] [--watch]
+  pulld watch <job-id> [--after-seq N] [--relay URL] [--token TOKEN]
+  pulld cancel <job-id> [--reason TEXT] [--relay URL] [--token TOKEN]
+  pulld auth [--json]
+  pulld version [--json]
+`

@@ -1,0 +1,122 @@
+name: Pulld Run
+
+on:
+  workflow_call:
+    inputs:
+      relay-url:
+        description: URL of the Pulld relay Worker.
+        required: true
+        type: string
+      prompt:
+        description: Inline task prompt for the agent.
+        required: false
+        default: ''
+        type: string
+      prompt-file:
+        description: Repository-relative path to a Markdown prompt file.
+        required: false
+        default: ''
+        type: string
+      agent:
+        description: Agent backend (auto, claude, codex, agy, or opencode).
+        required: false
+        default: auto
+        type: string
+      model:
+        description: Optional explicit model override.
+        required: false
+        default: ''
+        type: string
+      allowed-outputs:
+        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue).
+        required: false
+        default: comment,post_review
+        type: string
+      verify:
+        description: Optional shell command run in-runner to verify agent patches before publishing.
+        required: false
+        default: ''
+        type: string
+      max-verify-rounds:
+        description: Maximum warm verify rounds for proposed patches.
+        required: false
+        default: 2
+        type: number
+      trust-tier:
+        description: Trust tier (trusted or untrusted).
+        required: false
+        default: trusted
+        type: string
+      wait-for-daemon:
+        description: Seconds to wait for an online daemon before exiting neutrally.
+        required: false
+        default: 30
+        type: number
+      app-id:
+        description: Optional GitHub App ID for bot-attributed publishing (e.g. harlan-github-agent).
+        required: false
+        default: ''
+        type: string
+      bot-name:
+        description: Optional git commit author and bot display name.
+        required: false
+        default: ''
+        type: string
+      bot-email:
+        description: Optional git commit author email.
+        required: false
+        default: ''
+        type: string
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+      metadata-json:
+        description: Optional JSON object passed as JobSpec.metadata for downstream plugins.
+        required: false
+        default: ''
+        type: string
+    secrets:
+      app-private-key:
+        description: Optional GitHub App PEM private key for bot-attributed publishing.
+        required: false
+      github-token:
+        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        required: false
+
+jobs:
+  pulld:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run Pulld Action
+        uses: harlan-zw/pulld@main
+        with:
+          relay-url: ${{ inputs.relay-url }}
+          prompt: ${{ inputs.prompt }}
+          prompt-file: ${{ inputs.prompt-file }}
+          agent: ${{ inputs.agent }}
+          model: ${{ inputs.model }}
+          allowed-outputs: ${{ inputs.allowed-outputs }}
+          verify: ${{ inputs.verify }}
+          max-verify-rounds: ${{ inputs.max-verify-rounds }}
+          trust-tier: ${{ inputs.trust-tier }}
+          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
+          app-id: ${{ inputs.app-id }}
+          app-private-key: ${{ secrets.app-private-key }}
+          bot-name: ${{ inputs.bot-name }}
+          bot-email: ${{ inputs.bot-email }}
+          oidc-audience: ${{ inputs.oidc-audience }}
+          metadata-json: ${{ inputs.metadata-json }}
+          github-token: ${{ secrets.github-token || github.token }}

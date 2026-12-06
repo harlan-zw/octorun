@@ -1,0 +1,69 @@
+# Hardened systemd user service for `pulld start` using Linux Bubblewrap (`bwrap`).
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp examples/sandbox/pulld-daemon-bwrap.service ~/.config/systemd/user/pulld-daemon.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now pulld-daemon.service
+#
+# Prerequisites:
+#   1. Install bubblewrap (`sudo apt-get install -y bubblewrap`).
+#   2. Authenticate local CLIs (`claude auth login`, `codex login`, `agy`, or `opencode`).
+#   3. Run `pulld init --relay <relay-url>` to create ~/.config/pulld/profile.yaml.
+#   4. Create ~/.config/pulld/daemon.env with PULLD_RELAY_URL and PULLD_DAEMON_TOKEN.
+#
+# Path adjustments:
+#   - Replace `%h/.local/share/pnpm` and `%h/.local/bin` below if Node.js, pulld,
+#     or agent CLIs live in another directory (for example `%h/.nvm` or `/opt/node`).
+#   - Do NOT add `NoNewPrivileges=yes` on Ubuntu 24.04+ with AppArmor userns restrictions;
+#     it blocks the bwrap AppArmor transition. Bubblewrap drops privileges itself.
+
+[Unit]
+Description=Pulld Self-Hosted Agent Daemon (Bubblewrap sandbox)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5s
+
+# Loaded by systemd before bwrap starts; daemon.env itself is NOT mounted inside the sandbox.
+EnvironmentFile=%h/.config/pulld/daemon.env
+Environment=HOME=%h
+Environment=XDG_CONFIG_HOME=%h/.config
+Environment=XDG_STATE_HOME=%h/.local/state
+Environment=PATH=%h/.local/share/pnpm:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+ExecStart=/usr/bin/bwrap \
+  --unshare-pid \
+  --unshare-ipc \
+  --unshare-uts \
+  --die-with-parent \
+  --new-session \
+  --ro-bind /usr /usr \
+  --ro-bind-try /bin /bin \
+  --ro-bind-try /lib /lib \
+  --ro-bind-try /lib64 /lib64 \
+  --ro-bind-try /sbin /sbin \
+  --ro-bind /etc /etc \
+  --ro-bind-try /run/systemd/resolve /run/systemd/resolve \
+  --proc /proc \
+  --dev /dev \
+  --tmpfs /tmp \
+  --tmpfs %h \
+  --ro-bind-try %h/.local/bin %h/.local/bin \
+  --ro-bind-try %h/.local/share/pnpm %h/.local/share/pnpm \
+  --ro-bind-try %h/.local/share/claude %h/.local/share/claude \
+  --ro-bind-try %h/.config/pulld/profile.yaml %h/.config/pulld/profile.yaml \
+  --bind-try %h/.claude %h/.claude \
+  --bind-try %h/.claude.json %h/.claude.json \
+  --bind-try %h/.codex %h/.codex \
+  --chdir %h \
+  -- \
+  pulld start \
+  --relay $PULLD_RELAY_URL \
+  --profile %h/.config/pulld/profile.yaml
+
+[Install]
+WantedBy=default.target

@@ -20,7 +20,7 @@
   },
   "include": [
     "src/**/*.ts",
-    "../src/bridge-protocol.ts",
+    "../src/protocol.ts",
     "../src/types.ts"
   ]
 }

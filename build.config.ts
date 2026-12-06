@@ -6,7 +6,16 @@ export default defineBuildConfig({
   entries: [
     {
       type: 'bundle',
-      input: ['./src/index.ts', './src/cli.ts', './src/config.ts', './src/server.ts', './src/github.ts', './src/review.ts', './src/providers.ts'],
+      input: [
+        './src/index.ts',
+        './src/cli.ts',
+        './src/protocol.ts',
+        './src/profile.ts',
+        './src/daemon.ts',
+        './src/drivers/index.ts',
+        './src/publisher.ts',
+        './src/github.ts',
+      ],
       dts: false,
     },
     {

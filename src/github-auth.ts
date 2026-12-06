@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer'
 import { createSign } from 'node:crypto'
 import { err, ok } from './types.ts'
 
-export type GitHubAccess = 'read' | 'comment' | 'review' | 'check'
+export type GitHubAccess = 'read' | 'comment' | 'review' | 'check' | 'contents_write'
 export interface GitHubCredential { token: string, expiresAt: string, installationId: number }
 export interface GitHubAppIdentity { id: number, slug: string }
 export interface GitHubAppAuth {
@@ -103,7 +103,15 @@ export function createGitHubAppAuth(options: { appId: number, privateKey: string
     const installationId = githubObject(installation.value)?.id
     if (!githubId(installationId))
       return err({ _tag: 'Permanent', message: 'GitHub returned an invalid installation identity.' })
-    const permissions: Record<string, 'read' | 'write'> = access === 'check' ? { metadata: 'read', checks: 'write' } : access === 'comment' ? { metadata: 'read', issues: 'write', pull_requests: 'write' } : access === 'review' ? { metadata: 'read', pull_requests: 'write' } : { metadata: 'read', contents: 'read', issues: 'read', pull_requests: 'read', checks: 'read' }
+    const permissions: Record<string, 'read' | 'write'> = access === 'check'
+      ? { metadata: 'read', checks: 'write' }
+      : access === 'comment'
+        ? { metadata: 'read', issues: 'write', pull_requests: 'write' }
+        : access === 'review'
+          ? { metadata: 'read', pull_requests: 'write' }
+          : access === 'contents_write'
+            ? { metadata: 'read', contents: 'write', pull_requests: 'write', issues: 'write' }
+            : { metadata: 'read', contents: 'read', issues: 'read', pull_requests: 'read', checks: 'read' }
     const minted = await appRequest(`/app/installations/${installationId}/access_tokens`, { repositories: [parsed.value.name], permissions }, signal)
     if (minted._tag === 'Err')
       return minted

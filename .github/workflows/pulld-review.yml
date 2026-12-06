@@ -31,5 +31,7 @@ jobs:
         uses: ./
         with:
           relay-url: ${{ vars.PULLD_RELAY_URL }}
-          proof-mode: node-permission
+          prompt: Review this pull request diff for correctness, security issues, and regressions.
+          allowed-outputs: post_review,comment
+          trust-tier: trusted
           github-token: ${{ secrets.GITHUB_TOKEN }}

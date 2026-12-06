@@ -36,8 +36,7 @@ jobs:
         uses: ./
         with:
           relay-url: ${{ vars.PULLD_RELAY_URL }}
-          relay-mode: job
-          handle: pulld
-          trigger-label: pulld:review
-          proof-mode: off
+          prompt: Respond to the maintainer command or review request on this pull request.
+          allowed-outputs: post_review,comment
+          trust-tier: untrusted
           github-token: ${{ secrets.GITHUB_TOKEN }}

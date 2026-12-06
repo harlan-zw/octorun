@@ -1,4 +1,6 @@
+import type { TrustTier } from '../../src/protocol.ts'
 import type { Result } from '../../src/types.ts'
+import { err, ok } from '../../src/types.ts'
 
 export const DEFAULT_GITHUB_OIDC_ISSUER = 'https://token.actions.githubusercontent.com'
 export const DEFAULT_GITHUB_OIDC_JWKS_URL = 'https://token.actions.githubusercontent.com/.well-known/jwks'
@@ -16,6 +18,7 @@ export interface OidcPolicy {
   allowedOwners: ReadonlySet<string>
   allowedRepos: ReadonlySet<string>
   allowedWorkflowRefs?: ReadonlySet<string>
+  allowedTrustedActors: readonly string[]
   audience: string
   issuer: string
   jwksUrl: string
@@ -27,6 +30,12 @@ export interface VerifiedOidcIdentity {
   owner: string
   subject: string
   workflowRef?: string
+  eventName?: string
+  actor?: string
+  ref?: string
+  headRef?: string
+  baseRef?: string
+  runId?: string
 }
 
 export type OidcVerifyError
@@ -54,14 +63,6 @@ export interface VerifyOidcJwtOptions {
 
 const defaultJwksCache = new Map<string, JwksCacheEntry>()
 
-function ok<T>(value: T): Result<T, never> {
-  return { _tag: 'Ok', value }
-}
-
-function err<E>(error: E): Result<never, E> {
-  return { _tag: 'Err', error }
-}
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return false
@@ -81,10 +82,18 @@ function parseCsvSet(raw: string | undefined): Set<string> {
   return result
 }
 
+function optionalNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string')
+    return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 export function buildOidcPolicy(options: {
   allowedOwners?: string
   allowedRepos?: string
   allowedWorkflowRefs?: string
+  allowedTrustedActors?: string
   audience?: string
   requestOrigin: string
   issuer?: string
@@ -95,6 +104,7 @@ export function buildOidcPolicy(options: {
   if (allowedOwners.size === 0 && allowedRepos.size === 0)
     return null
   const allowedWorkflowRefs = parseCsvSet(options.allowedWorkflowRefs)
+  const allowedTrustedActors = [...parseCsvSet(options.allowedTrustedActors)]
   const audience = options.audience?.trim() || options.requestOrigin
   const issuer = options.issuer?.trim() || DEFAULT_GITHUB_OIDC_ISSUER
   const jwksUrl = options.jwksUrl?.trim() || DEFAULT_GITHUB_OIDC_JWKS_URL
@@ -102,10 +112,46 @@ export function buildOidcPolicy(options: {
     allowedOwners,
     allowedRepos,
     ...(allowedWorkflowRefs.size > 0 ? { allowedWorkflowRefs } : {}),
+    allowedTrustedActors,
     audience,
     issuer,
     jwksUrl,
   }
+}
+
+export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcPolicy): TrustTier {
+  const eventName = identity.eventName?.trim().toLowerCase()
+  if (eventName === 'schedule')
+    return 'trusted'
+
+  // Fork-exposed events must never escalate to trusted via OIDC claims alone.
+  if (eventName === 'pull_request_target' || eventName === 'workflow_run')
+    return 'untrusted'
+
+  const actor = identity.actor?.trim().toLowerCase()
+  if (eventName === 'workflow_dispatch') {
+    if (policy.allowedTrustedActors.length === 0)
+      return 'trusted'
+    return actor !== undefined && policy.allowedTrustedActors.some(allowed => allowed.toLowerCase() === actor)
+      ? 'trusted'
+      : 'untrusted'
+  }
+
+  if (!actor || policy.allowedTrustedActors.length === 0)
+    return 'untrusted'
+
+  const isTrustedActor = policy.allowedTrustedActors.some(allowed => allowed.toLowerCase() === actor)
+  if (!isTrustedActor)
+    return 'untrusted'
+
+  // Guard against cross-repo fork head refs (for example "stranger:branch") when owner differs.
+  if (identity.headRef && identity.headRef.includes(':')) {
+    const headOwner = identity.headRef.split(':')[0]?.trim().toLowerCase()
+    if (headOwner && headOwner !== identity.owner.toLowerCase())
+      return 'untrusted'
+  }
+
+  return 'trusted'
 }
 
 function workflowRefMatches(workflowRef: string, allowedRefs: ReadonlySet<string>): boolean {
@@ -348,20 +394,33 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
   if (!allowed)
     return err({ _tag: 'Forbidden', message: `Repository ${repository} is not authorized to use this relay.` })
 
-  const workflowRef = typeof payload.job_workflow_ref === 'string' && payload.job_workflow_ref.trim()
-    ? payload.job_workflow_ref.trim()
-    : undefined
+  const workflowRef = optionalNonEmptyString(payload.job_workflow_ref)
 
   if (options.policy.allowedWorkflowRefs && options.policy.allowedWorkflowRefs.size > 0) {
     if (!workflowRef || !workflowRefMatches(workflowRef, options.policy.allowedWorkflowRefs))
       return err({ _tag: 'Forbidden', message: 'OIDC job_workflow_ref is not authorized to use this relay.' })
   }
 
+  const eventName = optionalNonEmptyString(payload.event_name)
+  const actor = optionalNonEmptyString(payload.actor)
+  const ref = optionalNonEmptyString(payload.ref)
+  const headRef = optionalNonEmptyString(payload.head_ref)
+  const baseRef = optionalNonEmptyString(payload.base_ref)
+  const runId = typeof payload.run_id === 'number' && Number.isSafeInteger(payload.run_id)
+    ? String(payload.run_id)
+    : optionalNonEmptyString(payload.run_id)
+
   return ok({
     _tag: 'Oidc',
     repository,
     owner: claimedOwner,
     subject,
-    ...(workflowRef ? { workflowRef } : {}),
+    ...(workflowRef !== undefined ? { workflowRef } : {}),
+    ...(eventName !== undefined ? { eventName } : {}),
+    ...(actor !== undefined ? { actor } : {}),
+    ...(ref !== undefined ? { ref } : {}),
+    ...(headRef !== undefined ? { headRef } : {}),
+    ...(baseRef !== undefined ? { baseRef } : {}),
+    ...(runId !== undefined ? { runId } : {}),
   })
 }

@@ -1,4 +1,4 @@
-import type { BridgeProviderKind } from './bridge-protocol.ts'
+import type { ConcreteAgentBackend } from './protocol.ts'
 import type { Result } from './types.ts'
 import { err, ok } from './types.ts'
 
@@ -14,16 +14,14 @@ export const MODEL_TIERS: readonly ModelTier[] = ['flagship', 'standard', 'fast'
 
 export const DEFAULT_MODEL_TIER: ModelTier = 'flagship'
 
-export const PROVIDER_MODEL_ENV_KEYS: Record<BridgeProviderKind, string> = {
+export const PROVIDER_MODEL_ENV_KEYS: Record<ConcreteAgentBackend, string> = {
   claude: 'PULLD_CLAUDE_MODEL',
   codex: 'PULLD_CODEX_MODEL',
   agy: 'PULLD_AGY_MODEL',
-  http: 'PULLD_HTTP_MODEL',
-  ollama: 'PULLD_OLLAMA_MODEL',
-  acp: 'PULLD_ACP_MODEL',
+  opencode: 'PULLD_OPENCODE_MODEL',
 }
 
-export const PROVIDER_TIER_MODELS: Record<BridgeProviderKind, Record<ModelTier, string | undefined>> = {
+export const PROVIDER_TIER_MODELS: Record<ConcreteAgentBackend, Record<ModelTier, string | undefined>> = {
   claude: {
     flagship: 'claude-opus-5-5',
     standard: 'claude-sonnet-4-6',
@@ -39,17 +37,7 @@ export const PROVIDER_TIER_MODELS: Record<BridgeProviderKind, Record<ModelTier, 
     standard: undefined,
     fast: undefined,
   },
-  http: {
-    flagship: 'gpt-5',
-    standard: 'gpt-5-mini',
-    fast: 'gpt-5-nano',
-  },
-  ollama: {
-    flagship: 'qwen2.5-coder:32b',
-    standard: 'qwen2.5-coder:14b',
-    fast: 'qwen2.5-coder:7b',
-  },
-  acp: {
+  opencode: {
     flagship: undefined,
     standard: undefined,
     fast: undefined,
@@ -85,7 +73,7 @@ export function parseModelTier(value: string | undefined): Result<ModelTier> {
  * `PULLD_MODEL`, or the configured capacity tier (`PULLD_MODEL_TIER`, default `flagship`).
  */
 export function resolveProviderModel(
-  kind: BridgeProviderKind,
+  kind: ConcreteAgentBackend,
   options: ResolveProviderModelOptions = {},
 ): Result<string | undefined> {
   const env = options.env ?? {}

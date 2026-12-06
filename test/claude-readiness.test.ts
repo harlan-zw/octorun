@@ -1,7 +1,7 @@
-import type { ClaudeAuthenticationOptions } from '../src/providers.ts'
+import type { ClaudeAuthenticationOptions } from '../src/drivers/index.ts'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { checkClaudeAuthentication, withClaudeReadiness } from '../src/providers.ts'
+import { checkClaudeAuthentication, withClaudeReadiness } from '../src/drivers/index.ts'
 
 function fixture(scenario: string): ClaudeAuthenticationOptions {
   return {
