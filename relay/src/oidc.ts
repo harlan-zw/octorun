@@ -15,6 +15,7 @@ const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
 export interface OidcPolicy {
   allowedOwners: ReadonlySet<string>
   allowedRepos: ReadonlySet<string>
+  allowedWorkflowRefs?: ReadonlySet<string>
   audience: string
   issuer: string
   jwksUrl: string
@@ -83,6 +84,7 @@ function parseCsvSet(raw: string | undefined): Set<string> {
 export function buildOidcPolicy(options: {
   allowedOwners?: string
   allowedRepos?: string
+  allowedWorkflowRefs?: string
   audience?: string
   requestOrigin: string
   issuer?: string
@@ -92,16 +94,27 @@ export function buildOidcPolicy(options: {
   const allowedRepos = parseCsvSet(options.allowedRepos)
   if (allowedOwners.size === 0 && allowedRepos.size === 0)
     return null
+  const allowedWorkflowRefs = parseCsvSet(options.allowedWorkflowRefs)
   const audience = options.audience?.trim() || options.requestOrigin
   const issuer = options.issuer?.trim() || DEFAULT_GITHUB_OIDC_ISSUER
   const jwksUrl = options.jwksUrl?.trim() || DEFAULT_GITHUB_OIDC_JWKS_URL
   return {
     allowedOwners,
     allowedRepos,
+    ...(allowedWorkflowRefs.size > 0 ? { allowedWorkflowRefs } : {}),
     audience,
     issuer,
     jwksUrl,
   }
+}
+
+function workflowRefMatches(workflowRef: string, allowedRefs: ReadonlySet<string>): boolean {
+  const normalized = workflowRef.toLowerCase()
+  for (const allowed of allowedRefs) {
+    if (allowed.endsWith('@') ? normalized.startsWith(allowed) : normalized === allowed)
+      return true
+  }
+  return false
 }
 
 export function looksLikeJwt(token: string): boolean {
@@ -336,8 +349,13 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
     return err({ _tag: 'Forbidden', message: `Repository ${repository} is not authorized to use this relay.` })
 
   const workflowRef = typeof payload.job_workflow_ref === 'string' && payload.job_workflow_ref.trim()
-    ? payload.job_workflow_ref
+    ? payload.job_workflow_ref.trim()
     : undefined
+
+  if (options.policy.allowedWorkflowRefs && options.policy.allowedWorkflowRefs.size > 0) {
+    if (!workflowRef || !workflowRefMatches(workflowRef, options.policy.allowedWorkflowRefs))
+      return err({ _tag: 'Forbidden', message: 'OIDC job_workflow_ref is not authorized to use this relay.' })
+  }
 
   return ok({
     _tag: 'Oidc',
