@@ -2,6 +2,7 @@
 # Runs with zero checkout (trust-tier: untrusted, outputs clamped to post_review,comment).
 # Comment commands and review thread replies are handled by pulld.yml with zero overlap.
 # Reads PULLD_RELAY_URL from organization or repository variables automatically.
+# Passes only Pulld bot identity secrets explicitly (no blanket secret inheritance on pull_request_target).
 
 name: Pulld Commands
 
@@ -23,3 +24,6 @@ jobs:
   command:
     if: github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User'
     uses: harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0
+    secrets:
+      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}

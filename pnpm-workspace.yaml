@@ -2,5 +2,12 @@ minimumReleaseAgeExcludePrune: true
 trustPolicy: no-downgrade
 shellEmulator: true
 
+overrides:
+  brace-expansion: '>=5.0.12'
+  cross-spawn: '>=7.1.1'
+  katex: '>=0.18.2'
+  minimatch: '>=11.0.10'
+  terser: '>=5.51.3'
+
 allowBuilds:
   esbuild: false

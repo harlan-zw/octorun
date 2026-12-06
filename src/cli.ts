@@ -2,13 +2,14 @@
 import type { ActionWebSocket } from './action.ts'
 import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
 import type { EaseTier, PullRequestFile } from './presets/merge-risk.ts'
+import type { PresetBucket } from './presets/policy.ts'
 import type { WorthTier } from './presets/scoring.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, RelayToClientFrame } from './protocol.ts'
 import type { TrustedStateAuthorOptions } from './publisher.ts'
 import type { NeedsYouPullRequestInput } from './repo-policy.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -29,6 +30,7 @@ import {
   readGitHubJson,
 } from './github-auth.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
+import { isPresetBucket } from './presets/policy.ts'
 import { assessPullRequest } from './presets/scoring.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { clampAllowedOutputsForTrustTier } from './protocol.ts'
@@ -55,6 +57,8 @@ export interface CliDeps {
   stderr?: (chunk: string) => void
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => ActionWebSocket
+  exec?: OnboardExecFn
+  readFile?: OnboardReadFileFn
 }
 
 const DEFAULT_PROFILE_RELATIVE = join('.config', 'pulld', 'profile.yaml')
@@ -178,6 +182,86 @@ jobs:
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
     secrets: inherit
 `
+}
+
+function buildCommandsWorkflowTemplate(): string {
+  return `# Opt-in label-triggered fork-safe pull request review (pulld:review).
+# Runs with zero checkout (trust-tier: untrusted, outputs clamped to post_review,comment).
+# Passes only Pulld bot identity secrets explicitly (no blanket secret inheritance on pull_request_target).
+
+name: Pulld Commands
+
+on:
+  pull_request_target:
+    types: [labeled]
+
+concurrency:
+  group: pulld-commands-\${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  command:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User'
+    uses: harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0
+    secrets:
+      PULLD_APP_PRIVATE_KEY: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: \${{ secrets.PULLD_GITHUB_TOKEN }}
+`
+}
+
+function buildAutomationsWorkflowTemplate(): string {
+  return `# Automated maintenance workflow for a single repository.
+# Reads PULLD_RELAY_URL from organization or repository variables automatically.
+
+name: Pulld Automations
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      routine:
+        description: Automation routine to run
+        required: false
+        default: ci-review
+        type: choice
+        options:
+          - ci-review
+          - dependency-updates
+          - stale-prs
+
+concurrency:
+  group: pulld-automations-\${{ inputs.routine || 'ci-review' }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: read
+
+jobs:
+  automation:
+    uses: harlan-zw/pulld/.github/workflows/automations.yml@v0
+    secrets: inherit
+    with:
+      routine: \${{ inputs.routine || 'ci-review' }}
+      verify: pnpm test
+`
+}
+
+function buildMinimalPulldConfigTemplate(options: { preset: PresetBucket, prConformance: boolean }): string {
+  const lines = [`preset: ${options.preset}`]
+  if (options.prConformance)
+    lines.push('prConformance: true')
+  return `${lines.join('\n')}\n`
 }
 
 function decodeWsData(data: unknown): string | null {
@@ -962,6 +1046,509 @@ export async function runFleetDigest(options: FleetDigestOptions): Promise<Resul
   })
 }
 
+const ONBOARD_HELP_TEXT = `pulld onboard — Configure GitHub Actions variables, secrets, and zero-touch workflows for a repository
+
+Usage:
+  pulld onboard <owner/repo> --relay-url <url> [options]
+
+Options:
+  --relay-url <url>               HTTPS URL of the Pulld relay (required, or PULLD_RELAY_URL)
+  --app-id <id>                   Optional GitHub App ID (sets PULLD_APP_ID variable)
+  --app-private-key-file <path>   Optional PEM key file piped via stdin to PULLD_APP_PRIVATE_KEY
+  --github-token-file <path>      Optional token file piped via stdin to PULLD_GITHUB_TOKEN
+  --ai-policy-url <url>           Optional HTTPS URL (sets PULLD_AI_POLICY_URL variable)
+  --preset <name>                 Starter preset for .pulld.yaml (strict|balanced|frugal|rapid)
+  --pr-conformance                Enable prConformance: true in .pulld.yaml
+  --vars-only                     Only configure GitHub variables/secrets (skip workflow files)
+  --dir <path>                    Local workspace directory to write workflows and .pulld.yaml
+  --force                         Overwrite existing files when --dir is provided
+  --dry-run                       Validate inputs and print the ready-to-apply plan without mutating
+  --json                          Emit machine-readable JSON output
+`
+
+const MAX_ONBOARD_URL_CHARS = 2048
+const MAX_EXEC_CAPTURE_CHARS = 64 * 1024
+const ONBOARD_EXEC_TIMEOUT_MS = 30_000
+
+export interface OnboardExecOptions {
+  input?: string
+  cwd?: string
+}
+
+export interface OnboardExecResult {
+  exitCode: number
+  stdout: string
+  stderr: string
+}
+
+export type OnboardExecFn = (
+  command: string,
+  args: readonly string[],
+  options?: OnboardExecOptions,
+) => Promise<OnboardExecResult>
+
+export type OnboardReadFileFn = (filePath: string) => Promise<string>
+
+export interface OnboardPlannedVariable {
+  name: string
+  value: string
+}
+
+export interface OnboardPlannedSecret {
+  name: string
+  sourceFile: string
+}
+
+export interface OnboardPlannedFile {
+  relativePath: string
+  content: string
+}
+
+export interface OnboardRepoOptions {
+  repo: string
+  relayUrl: string
+  appId?: string | number
+  appPrivateKeyFile?: string
+  githubTokenFile?: string
+  aiPolicyUrl?: string
+  preset?: PresetBucket | string
+  prConformance?: boolean
+  varsOnly?: boolean
+  dir?: string
+  force?: boolean
+  dryRun?: boolean
+  cwd?: string
+  exec?: OnboardExecFn
+  readFile?: OnboardReadFileFn
+}
+
+export interface OnboardRepoResult {
+  repo: string
+  action: 'applied' | 'dry_run'
+  variables: OnboardPlannedVariable[]
+  secrets: OnboardPlannedSecret[]
+  plannedFiles: OnboardPlannedFile[]
+  writtenFiles: string[]
+  skippedFiles: string[]
+}
+
+interface ParsedOnboardArgs {
+  repo?: string
+  relayUrl?: string
+  appId?: string
+  appPrivateKeyFile?: string
+  githubTokenFile?: string
+  aiPolicyUrl?: string
+  preset?: string
+  prConformance: boolean
+  varsOnly: boolean
+  dir?: string
+  force: boolean
+  dryRun: boolean
+  json: boolean
+  help: boolean
+}
+
+function parseOnboardCliArgs(args: readonly string[]): Result<ParsedOnboardArgs, TaskFailure> {
+  const valueFlags = new Set([
+    '--relay-url',
+    '--app-id',
+    '--app-private-key-file',
+    '--github-token-file',
+    '--ai-policy-url',
+    '--preset',
+    '--dir',
+  ])
+  const booleanFlags = new Set(['--pr-conformance', '--vars-only', '--force', '--dry-run', '--json'])
+  const positionals: string[] = []
+  const values = new Map<string, string>()
+  const booleans = new Set<string>()
+  let help = false
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '-h' || arg === '--help') {
+      help = true
+      continue
+    }
+    if (!arg.startsWith('-')) {
+      positionals.push(arg)
+      continue
+    }
+    const eqIndex = arg.indexOf('=')
+    if (eqIndex !== -1) {
+      const flag = arg.slice(0, eqIndex)
+      const val = arg.slice(eqIndex + 1)
+      if (!valueFlags.has(flag))
+        return err({ _tag: 'Configuration', message: `Unknown option: ${flag}.` })
+      values.set(flag, val)
+      continue
+    }
+    if (booleanFlags.has(arg)) {
+      booleans.add(arg)
+      continue
+    }
+    if (valueFlags.has(arg)) {
+      const next = args[i + 1]
+      if (next === undefined)
+        return err({ _tag: 'Configuration', message: `Option ${arg} requires a value.` })
+      values.set(arg, next)
+      i++
+      continue
+    }
+    return err({ _tag: 'Configuration', message: `Unknown option: ${arg}.` })
+  }
+
+  if (positionals.length > 1)
+    return err({ _tag: 'Configuration', message: `Unexpected argument for onboard: ${positionals[1]}.` })
+
+  const repo = positionals[0]
+  const relayUrl = values.get('--relay-url')
+  const appId = values.get('--app-id')
+  const appPrivateKeyFile = values.get('--app-private-key-file')
+  const githubTokenFile = values.get('--github-token-file')
+  const aiPolicyUrl = values.get('--ai-policy-url')
+  const preset = values.get('--preset')
+  const dir = values.get('--dir')
+
+  return ok({
+    ...(repo !== undefined ? { repo } : {}),
+    ...(relayUrl !== undefined ? { relayUrl } : {}),
+    ...(appId !== undefined ? { appId } : {}),
+    ...(appPrivateKeyFile !== undefined ? { appPrivateKeyFile } : {}),
+    ...(githubTokenFile !== undefined ? { githubTokenFile } : {}),
+    ...(aiPolicyUrl !== undefined ? { aiPolicyUrl } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+    prConformance: booleans.has('--pr-conformance'),
+    varsOnly: booleans.has('--vars-only'),
+    ...(dir !== undefined ? { dir } : {}),
+    force: booleans.has('--force'),
+    dryRun: booleans.has('--dry-run'),
+    json: booleans.has('--json'),
+    help,
+  })
+}
+
+function validateHttpsUrl(raw: string, flagName: string, stripTrailingSlash = false): Result<string, TaskFailure> {
+  const trimmed = raw.trim()
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed.startsWith('https://') || trimmed.length > MAX_ONBOARD_URL_CHARS || /[\u0000-\u001F\u007F\s()[\]<>]/.test(trimmed))
+    return err({ _tag: 'Configuration', message: `${flagName} must be a valid https:// URL without whitespace, brackets, parentheses, or credentials.` })
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  }
+  catch {
+    return err({ _tag: 'Configuration', message: `${flagName} must be a valid https:// URL without whitespace, brackets, parentheses, or credentials.` })
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.length === 0 || parsed.username.length > 0 || parsed.password.length > 0)
+    return err({ _tag: 'Configuration', message: `${flagName} must be a valid https:// URL without whitespace, brackets, parentheses, or credentials.` })
+  return ok(stripTrailingSlash ? trimmed.replace(/\/+$/, '') : trimmed)
+}
+
+function scrubSecretValue(text: string, secret: string): string {
+  if (!text || !secret)
+    return text
+  let scrubbed = text.replaceAll(secret, '[REDACTED]')
+  for (const line of secret.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.length >= 8 && !trimmed.startsWith('-----'))
+      scrubbed = scrubbed.replaceAll(trimmed, '[REDACTED]')
+  }
+  return scrubbed
+}
+
+async function defaultOnboardExec(
+  command: string,
+  args: readonly string[],
+  options: OnboardExecOptions = {},
+): Promise<OnboardExecResult> {
+  return new Promise((resolveExec, rejectExec) => {
+    const child = spawn(command, [...args], {
+      ...(options.cwd ? { cwd: options.cwd } : {}),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+
+    const timer = setTimeout(() => {
+      if (settled)
+        return
+      settled = true
+      child.kill('SIGTERM')
+      rejectExec(new Error(`Command "${command}" timed out after ${ONBOARD_EXEC_TIMEOUT_MS}ms.`))
+    }, ONBOARD_EXEC_TIMEOUT_MS)
+
+    const finishResolve = (result: OnboardExecResult) => {
+      if (settled)
+        return
+      settled = true
+      clearTimeout(timer)
+      resolveExec(result)
+    }
+
+    const finishReject = (error: unknown) => {
+      if (settled)
+        return
+      settled = true
+      clearTimeout(timer)
+      rejectExec(error)
+    }
+
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      if (stdout.length < MAX_EXEC_CAPTURE_CHARS)
+        stdout += chunk.slice(0, MAX_EXEC_CAPTURE_CHARS - stdout.length)
+    })
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      if (stderr.length < MAX_EXEC_CAPTURE_CHARS)
+        stderr += chunk.slice(0, MAX_EXEC_CAPTURE_CHARS - stderr.length)
+    })
+    child.stdin.on('error', () => {
+      // Ignore EPIPE when the child exits before consuming stdin.
+    })
+    child.on('error', finishReject)
+    child.on('close', (code) => {
+      finishResolve({
+        exitCode: code ?? 1,
+        stdout,
+        stderr,
+      })
+    })
+    if (options.input !== undefined)
+      child.stdin.write(options.input)
+    child.stdin.end()
+  })
+}
+
+/**
+ * Configures a GitHub repository for Pulld by setting repository variables and stdin-piped
+ * secrets via `gh`, and optionally generating zero-touch workflows plus `.pulld.yaml`.
+ */
+export async function runOnboardRepo(options: OnboardRepoOptions): Promise<Result<OnboardRepoResult, TaskFailure>> {
+  const parsedRepo = parseRepositoryName(options.repo)
+  if (parsedRepo._tag === 'Err')
+    return err({ _tag: 'Configuration', message: `Invalid repository "${options.repo}": ${parsedRepo.error.message}` })
+  const canonicalRepo = `${parsedRepo.value.owner}/${parsedRepo.value.name}`
+
+  const relayRes = validateHttpsUrl(options.relayUrl, '--relay-url', true)
+  if (relayRes._tag === 'Err')
+    return relayRes
+
+  let normalizedAiPolicyUrl: string | undefined
+  if (options.aiPolicyUrl !== undefined) {
+    const policyRes = validateHttpsUrl(options.aiPolicyUrl, '--ai-policy-url', false)
+    if (policyRes._tag === 'Err')
+      return policyRes
+    normalizedAiPolicyUrl = policyRes.value
+  }
+
+  let normalizedAppId: string | undefined
+  if (options.appId !== undefined) {
+    const rawAppId = String(options.appId).trim()
+    if (!/^\d+$/.test(rawAppId) || !githubId(Number(rawAppId)))
+      return err({ _tag: 'Configuration', message: '--app-id must be a positive integer.' })
+    normalizedAppId = rawAppId
+  }
+
+  let preset: PresetBucket = 'balanced'
+  if (options.preset !== undefined) {
+    const trimmedPreset = options.preset.trim()
+    if (!isPresetBucket(trimmedPreset))
+      return err({ _tag: 'Configuration', message: `Unsupported preset "${options.preset}". Expected one of: strict, balanced, frugal, rapid.` })
+    preset = trimmedPreset
+  }
+
+  const cwd = options.cwd ?? process.cwd()
+  const validatePathArg = (rawPath: string | undefined, flagName: string): Result<string | undefined, TaskFailure> => {
+    if (rawPath === undefined)
+      return ok(undefined)
+    const trimmed = rawPath.trim()
+    if (trimmed.length === 0 || trimmed.includes('\0'))
+      return err({ _tag: 'Configuration', message: `${flagName} must be a non-empty file path.` })
+    return ok(resolve(cwd, trimmed))
+  }
+
+  const appPrivateKeyPath = validatePathArg(options.appPrivateKeyFile, '--app-private-key-file')
+  if (appPrivateKeyPath._tag === 'Err')
+    return appPrivateKeyPath
+  const githubTokenPath = validatePathArg(options.githubTokenFile, '--github-token-file')
+  if (githubTokenPath._tag === 'Err')
+    return githubTokenPath
+  const targetDir = validatePathArg(options.dir, '--dir')
+  if (targetDir._tag === 'Err')
+    return targetDir
+
+  const variables: OnboardPlannedVariable[] = [
+    { name: 'PULLD_RELAY_URL', value: relayRes.value },
+  ]
+  if (normalizedAppId !== undefined)
+    variables.push({ name: 'PULLD_APP_ID', value: normalizedAppId })
+  if (normalizedAiPolicyUrl !== undefined)
+    variables.push({ name: 'PULLD_AI_POLICY_URL', value: normalizedAiPolicyUrl })
+
+  const secrets: OnboardPlannedSecret[] = []
+  if (appPrivateKeyPath.value !== undefined)
+    secrets.push({ name: 'PULLD_APP_PRIVATE_KEY', sourceFile: appPrivateKeyPath.value })
+  if (githubTokenPath.value !== undefined)
+    secrets.push({ name: 'PULLD_GITHUB_TOKEN', sourceFile: githubTokenPath.value })
+
+  const varsOnly = options.varsOnly === true
+  const prConformance = options.prConformance === true
+  const plannedFiles: OnboardPlannedFile[] = varsOnly
+    ? []
+    : [
+        { relativePath: join('.github', 'workflows', 'pulld.yml'), content: buildWorkflowTemplate() },
+        { relativePath: join('.github', 'workflows', 'pulld-commands.yml'), content: buildCommandsWorkflowTemplate() },
+        { relativePath: join('.github', 'workflows', 'pulld-automations.yml'), content: buildAutomationsWorkflowTemplate() },
+        { relativePath: '.pulld.yaml', content: buildMinimalPulldConfigTemplate({ preset, prConformance }) },
+      ]
+
+  if (options.dryRun === true) {
+    return ok({
+      repo: canonicalRepo,
+      action: 'dry_run',
+      variables,
+      secrets,
+      plannedFiles,
+      writtenFiles: [],
+      skippedFiles: [],
+    })
+  }
+
+  const readFileFn: OnboardReadFileFn = options.readFile ?? (filePath => readFile(filePath, 'utf8'))
+  const secretPayloads = new Map<string, string>()
+  for (const secret of secrets) {
+    const contentRes = await Promise.resolve().then(() => readFileFn(secret.sourceFile)).then(
+      ok,
+      () => err<TaskFailure>({ _tag: 'Configuration', message: `Cannot read secret file for ${secret.name}: ${secret.sourceFile}.` }),
+    )
+    if (contentRes._tag === 'Err')
+      return contentRes
+    const trimmed = contentRes.value.trim()
+    if (trimmed.length === 0)
+      return err({ _tag: 'Configuration', message: `Secret file for ${secret.name} is empty: ${secret.sourceFile}.` })
+    secretPayloads.set(secret.name, trimmed)
+  }
+
+  const execFn: OnboardExecFn = options.exec ?? defaultOnboardExec
+
+  for (const variable of variables) {
+    const execRes = await Promise.resolve().then(() => execFn(
+      'gh',
+      ['variable', 'set', variable.name, '--body', variable.value, '-R', canonicalRepo],
+      { cwd },
+    )).then(ok, (error: unknown) => err<TaskFailure>({
+      _tag: 'Transient',
+      message: `Failed to execute gh for variable ${variable.name}: ${error instanceof Error ? error.message : String(error)}`,
+    }))
+    if (execRes._tag === 'Err')
+      return execRes
+    if (execRes.value.exitCode !== 0) {
+      const detail = (execRes.value.stderr || execRes.value.stdout).trim() || `exit code ${execRes.value.exitCode}`
+      return err({ _tag: 'Permanent', message: `Failed to set variable ${variable.name} on ${canonicalRepo}: ${detail}` })
+    }
+  }
+
+  for (const secret of secrets) {
+    const secretValue = secretPayloads.get(secret.name)!
+    const execRes = await Promise.resolve().then(() => execFn(
+      'gh',
+      ['secret', 'set', secret.name, '-R', canonicalRepo],
+      { cwd, input: secretValue },
+    )).then(ok, (error: unknown) => err<TaskFailure>({
+      _tag: 'Transient',
+      message: `Failed to execute gh for secret ${secret.name}: ${scrubSecretValue(error instanceof Error ? error.message : String(error), secretValue)}`,
+    }))
+    if (execRes._tag === 'Err')
+      return execRes
+    if (execRes.value.exitCode !== 0) {
+      const rawDetail = (execRes.value.stderr || execRes.value.stdout).trim() || `exit code ${execRes.value.exitCode}`
+      const detail = scrubSecretValue(rawDetail, secretValue)
+      return err({ _tag: 'Permanent', message: `Failed to set secret ${secret.name} on ${canonicalRepo}: ${detail}` })
+    }
+  }
+
+  const writtenFiles: string[] = []
+  const skippedFiles: string[] = []
+  if (!varsOnly && targetDir.value !== undefined) {
+    const force = options.force === true
+    for (const file of plannedFiles) {
+      const destination = join(targetDir.value, file.relativePath)
+      if (!force && existsSync(destination)) {
+        skippedFiles.push(destination)
+        continue
+      }
+      await mkdir(dirname(destination), { recursive: true })
+      await writeFile(destination, file.content, 'utf8')
+      writtenFiles.push(destination)
+    }
+  }
+
+  return ok({
+    repo: canonicalRepo,
+    action: 'applied',
+    variables,
+    secrets,
+    plannedFiles,
+    writtenFiles,
+    skippedFiles,
+  })
+}
+
+function formatOnboardTextOutput(result: OnboardRepoResult, options: { varsOnly: boolean, dir?: string }): string {
+  const lines: string[] = []
+  lines.push(result.action === 'dry_run'
+    ? `Dry run for ${result.repo} (no changes applied)`
+    : `Onboarded ${result.repo}`)
+
+  lines.push('')
+  lines.push('GitHub Actions variables:')
+  for (const variable of result.variables) {
+    lines.push(result.action === 'dry_run'
+      ? `  gh variable set ${variable.name} --body ${variable.value} -R ${result.repo}`
+      : `  set ${variable.name}=${variable.value}`)
+  }
+
+  if (result.secrets.length > 0) {
+    lines.push('')
+    lines.push('GitHub Actions secrets (piped via stdin):')
+    for (const secret of result.secrets) {
+      lines.push(result.action === 'dry_run'
+        ? `  gh secret set ${secret.name} -R ${result.repo} < ${secret.sourceFile}`
+        : `  set ${secret.name} (from ${secret.sourceFile})`)
+    }
+  }
+
+  lines.push('')
+  if (options.varsOnly) {
+    lines.push('Workspace files: skipped (--vars-only)')
+  }
+  else if (result.action === 'dry_run') {
+    lines.push(options.dir
+      ? `Workspace files (target: ${options.dir}):`
+      : 'Workspace files (pass --dir <path> to write locally):')
+    for (const file of result.plannedFiles)
+      lines.push(`  - ${file.relativePath}`)
+  }
+  else if (options.dir) {
+    lines.push(`Workspace files (${options.dir}):`)
+    for (const path of result.writtenFiles)
+      lines.push(`  created ${path}`)
+    for (const path of result.skippedFiles)
+      lines.push(`  exists (use --force to overwrite): ${path}`)
+  }
+  else {
+    lines.push('Workspace files ready (pass --dir <path> to write locally):')
+    for (const file of result.plannedFiles)
+      lines.push(`  - ${file.relativePath}`)
+  }
+
+  return `${lines.join('\n')}\n`
+}
+
 export async function runCli(args: readonly string[], deps: CliDeps = {}): Promise<number> {
   const env = deps.env ?? process.env
   const cwd = deps.cwd ?? process.cwd()
@@ -976,6 +1563,54 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const emitError = (failure: TaskFailure, json: boolean): number => {
     stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
     return 1
+  }
+
+  if (args[0] === 'onboard') {
+    const parsedOnboard = parseOnboardCliArgs(args.slice(1))
+    if (parsedOnboard._tag === 'Err')
+      return emitError(parsedOnboard.error, args.includes('--json'))
+    if (parsedOnboard.value.help) {
+      stdout(ONBOARD_HELP_TEXT)
+      return 0
+    }
+    const repo = parsedOnboard.value.repo?.trim()
+    if (!repo)
+      return emitError({ _tag: 'Configuration', message: 'onboard requires a <owner/repo> argument.' }, parsedOnboard.value.json)
+
+    const relayUrl = parsedOnboard.value.relayUrl ?? env.PULLD_RELAY_URL
+    if (!relayUrl)
+      return emitError({ _tag: 'Configuration', message: '--relay-url is required (or set PULLD_RELAY_URL).' }, parsedOnboard.value.json)
+
+    const outcome = await runOnboardRepo({
+      repo,
+      relayUrl,
+      ...(parsedOnboard.value.appId !== undefined ? { appId: parsedOnboard.value.appId } : {}),
+      ...(parsedOnboard.value.appPrivateKeyFile !== undefined ? { appPrivateKeyFile: parsedOnboard.value.appPrivateKeyFile } : {}),
+      ...(parsedOnboard.value.githubTokenFile !== undefined ? { githubTokenFile: parsedOnboard.value.githubTokenFile } : {}),
+      ...(parsedOnboard.value.aiPolicyUrl !== undefined ? { aiPolicyUrl: parsedOnboard.value.aiPolicyUrl } : {}),
+      ...(parsedOnboard.value.preset !== undefined ? { preset: parsedOnboard.value.preset } : {}),
+      prConformance: parsedOnboard.value.prConformance,
+      varsOnly: parsedOnboard.value.varsOnly,
+      ...(parsedOnboard.value.dir !== undefined ? { dir: parsedOnboard.value.dir } : {}),
+      force: parsedOnboard.value.force,
+      dryRun: parsedOnboard.value.dryRun,
+      cwd,
+      ...(deps.exec ? { exec: deps.exec } : {}),
+      ...(deps.readFile ? { readFile: deps.readFile } : {}),
+    })
+    if (outcome._tag === 'Err')
+      return emitError(outcome.error, parsedOnboard.value.json)
+
+    if (parsedOnboard.value.json) {
+      stdout(`${JSON.stringify(outcome.value)}\n`)
+    }
+    else {
+      stdout(formatOnboardTextOutput(outcome.value, {
+        varsOnly: parsedOnboard.value.varsOnly,
+        ...(parsedOnboard.value.dir !== undefined ? { dir: resolve(cwd, parsedOnboard.value.dir) } : {}),
+      }))
+    }
+    return 0
   }
 
   if (args[0] === 'digest') {

@@ -482,6 +482,8 @@ export const CLI_HELP_TEXT = `pulld — Headless AI Daemon for GitHub Actions
 
 Usage:
   pulld init [--profile PATH] [--workflow PATH] [--relay URL] [--force]
+  pulld onboard <owner/repo> --relay-url URL [--app-id ID] [--app-private-key-file PATH] [--github-token-file PATH] [--ai-policy-url URL] [--preset NAME] [--pr-conformance] [--vars-only] [--dir PATH] [--dry-run] [--json]
+  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
   pulld start [--relay URL] [--token TOKEN] [--profile PATH] [--concurrency N] [--daemon-id ID]
   pulld ps [--relay URL] [--token TOKEN] [--json]
   pulld action [--relay URL] [--prompt TEXT] [--agent auto] [--outputs LIST] [--verify CMD]
