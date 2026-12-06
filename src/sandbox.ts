@@ -79,7 +79,12 @@ const STRIPPED_WORKSPACE_ENTRIES = new Set<string>([
   '.claude',
   '.codex',
   '.opencode',
+  '.gemini',
   '.mcp.json',
+  'opencode.json',
+  'opencode.jsonc',
+  '.gitmodules',
+  '.env',
 ])
 
 function normalizePosix(value: string): string {

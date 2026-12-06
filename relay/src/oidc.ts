@@ -121,10 +121,22 @@ export function buildOidcPolicy(options: {
 
 export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcPolicy): TrustTier {
   const eventName = identity.eventName?.trim().toLowerCase()
-  if (eventName === 'schedule' || eventName === 'workflow_dispatch')
+  if (eventName === 'schedule')
     return 'trusted'
 
+  // Fork-exposed events must never escalate to trusted via OIDC claims alone.
+  if (eventName === 'pull_request_target' || eventName === 'workflow_run')
+    return 'untrusted'
+
   const actor = identity.actor?.trim().toLowerCase()
+  if (eventName === 'workflow_dispatch') {
+    if (policy.allowedTrustedActors.length === 0)
+      return 'trusted'
+    return actor !== undefined && policy.allowedTrustedActors.some(allowed => allowed.toLowerCase() === actor)
+      ? 'trusted'
+      : 'untrusted'
+  }
+
   if (!actor || policy.allowedTrustedActors.length === 0)
     return 'untrusted'
 

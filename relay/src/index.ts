@@ -809,6 +809,30 @@ export class BridgeRelay extends DurableObject<Env> {
     const expiresAt = now + SNAPSHOT_TTL_MS
     const ownerRepo = auth.value._tag === 'Oidc' ? auth.value.identity.repository.toLowerCase() : null
 
+    if (ownerRepo !== null) {
+      let existingRepo: string | null = null
+      let existingExpiresAt = 0
+      if (this.env.SNAPSHOTS) {
+        const existingHead = await this.env.SNAPSHOTS.head(snapshotId)
+        if (existingHead) {
+          existingRepo = existingHead.customMetadata?.repo?.toLowerCase() ?? null
+          existingExpiresAt = Number(existingHead.customMetadata?.expiresAt ?? '0')
+        }
+      }
+      else {
+        const existingRow = this.ctx.storage.sql
+          .exec<{ repo: string | null, expires_at: number }>('SELECT repo, expires_at FROM snapshots WHERE id = ? LIMIT 1', snapshotId)
+          .toArray()[0]
+        if (existingRow) {
+          existingRepo = existingRow.repo?.toLowerCase() ?? null
+          existingExpiresAt = existingRow.expires_at
+        }
+      }
+      if (existingExpiresAt > now && existingRepo !== null && existingRepo !== ownerRepo) {
+        return errorResponse(403, 'authorization_error', 'Snapshot id already belongs to another repository.')
+      }
+    }
+
     if (this.env.SNAPSHOTS) {
       await this.env.SNAPSHOTS.put(snapshotId, bytes, {
         httpMetadata: { contentType },
