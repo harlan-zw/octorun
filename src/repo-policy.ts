@@ -18,6 +18,8 @@ export const PULLD_CONFIG_FILENAME = '.pulld.yaml'
 export const FLEET_NEEDS_YOU_STATE_KEY = 'fleet-needs-you'
 export const FLEET_NEEDS_YOU_MARKER = '<!-- pulld:state:fleet-needs-you -->'
 export const IMPLEMENT_TRIGGER_LABEL = 'pulld:implement'
+export const REPAIR_TRIGGER_LABEL = 'pulld:repair'
+export const REVIEW_TRIGGER_LABEL = 'pulld:review'
 
 const MAX_CONFIG_FILE_BYTES = 1 * 1024 * 1024
 const MAX_VERIFY_CHARS = 1024
@@ -367,6 +369,18 @@ export function resolveZeroTouchDefaults(input: ZeroTouchEventInput): ResolvedEv
   switch (eventName) {
     case 'pull_request':
     case 'pull_request_target':
+      if (eventAction === 'labeled') {
+        if (labelName === REPAIR_TRIGGER_LABEL) {
+          return {
+            trigger: 'repair',
+            priority: 15,
+            allowedOutputs: ['propose_patch', 'comment'],
+            prompt: defaultRepairPrompt(input.config),
+          }
+        }
+        if (labelName && labelName !== REVIEW_TRIGGER_LABEL)
+          return null
+      }
       return {
         trigger: 'pr_review',
         priority: 10,
