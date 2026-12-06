@@ -180,7 +180,9 @@ jobs:
   pulld:
     if: \${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
-    secrets: inherit
+    secrets:
+      PULLD_APP_PRIVATE_KEY: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: \${{ secrets.PULLD_GITHUB_TOKEN }}
 `
 }
 
@@ -250,7 +252,9 @@ permissions:
 jobs:
   automation:
     uses: harlan-zw/pulld/.github/workflows/automations.yml@v0
-    secrets: inherit
+    secrets:
+      PULLD_APP_PRIVATE_KEY: \${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: \${{ secrets.PULLD_GITHUB_TOKEN }}
     with:
       routine: \${{ inputs.routine || 'ci-review' }}
       verify: pnpm test

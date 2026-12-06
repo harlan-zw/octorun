@@ -13,7 +13,7 @@ Pulld requires Node.js 24 or newer.
 Set `PULLD_RELAY_URL` once as an organization or repository variable.
 No static relay secret is required.
 
-For custom bot attribution, add `secrets: inherit` and configure one optional credential pair:
+For custom bot attribution, pass only Pulld's optional secrets explicitly and configure one credential pair:
 
 - **GitHub App bot:** Set `PULLD_APP_ID` as a variable and `PULLD_APP_PRIVATE_KEY` as a secret.
 - **User bot:** Set `PULLD_GITHUB_TOKEN` as a secret.
@@ -44,7 +44,9 @@ jobs:
   pulld:
     if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
-    secrets: inherit
+    secrets:
+      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
 ```
 
 You never need to edit this GitHub Actions workflow again.
@@ -109,7 +111,7 @@ For Linux hosts, install [examples/sandbox/pulld-daemon-bwrap.service](examples/
 ## Key Capabilities
 
 - **Zero-touch event routing:** Handles pull request reviews (`pull_request`), `@pulld` commands and checkboxes (`issue_comment`), in-thread replies (`pull_request_review_comment`), and issue triage or implementation (`issues`) from one workflow.
-- **Live review status and agent trace:** Posts a `Reviewing` placeholder while a pull request review runs (`post-working-comment: true` by default), links `[logs]` in the review footer, and writes a collapsible agent trace to the Check Run and step summary.
+- **Live review status and agent trace:** Posts a `Reviewing` placeholder while a pull request review runs (`post-working-comment: true` by default), links `[run logs]` and optional `[AI policy]` (`PULLD_AI_POLICY_URL` or `aiPolicyUrl`) in the footer, includes a collapsible `Score breakdown`, and writes a collapsible agent trace to the Check Run and step summary.
 - **Owner-only PR conformance:** Set `prConformance: true` in `.pulld.yaml` to auto-fix non-conforming pull request titles and descriptions for the repository owner or an explicit `authors` allowlist.
 - **Merge-safe follow-ups:** Keeps non-blocking follow-ups out of inline code threads by default (`inline-follow-ups: false`) so required thread resolution never blocks merges.
 - **In-thread replies and auto-merge:** Supports `reply_review_comment` for direct review thread replies and opt-in `enable_auto_merge` for verified pull requests.
@@ -126,7 +128,7 @@ For Linux hosts, install [examples/sandbox/pulld-daemon-bwrap.service](examples/
 
 Call any reusable GitHub Actions workflow pinned to `@v0`.
 Every reusable workflow treats `relay-url` as optional and falls back to `vars.PULLD_RELAY_URL`.
-Pass `secrets: inherit` to also inherit optional bot identity (`PULLD_APP_ID` + `PULLD_APP_PRIVATE_KEY`, or `PULLD_GITHUB_TOKEN`).
+Pass `PULLD_APP_PRIVATE_KEY` and `PULLD_GITHUB_TOKEN` explicitly under `secrets:` to forward optional bot identity (`PULLD_APP_ID` + `PULLD_APP_PRIVATE_KEY`, or `PULLD_GITHUB_TOKEN`) without inheriting unrelated repository secrets.
 
 | Reusable workflow | Purpose | Example |
 | --- | --- | --- |
@@ -143,7 +145,7 @@ Copy these zero-LLM helper workflows into a central control repository or any in
 | Example workflow | Purpose |
 | --- | --- |
 | [pulld-fleet-automations.yml](examples/workflows/pulld-fleet-automations.yml) | Central clock that dispatches `workflow_dispatch` across repositories so GitHub never pauses automation runs after 60 days of inactivity. |
-| [pulld-fleet-digest.yml](examples/workflows/pulld-fleet-digest.yml) | Daily cross-repo "Needs you" digest written to one pinned GitHub state issue (`<!-- pulld:state:fleet-digest -->`). |
+| [pulld-fleet-digest.yml](examples/workflows/pulld-fleet-digest.yml) | Daily cross-repo "Needs you" digest written to one pinned GitHub state issue (`<!-- pulld:state:fleet-needs-you -->`). |
 | [pulld-stack-retarget.yml](examples/workflows/pulld-stack-retarget.yml) | Retargets open stacked pull requests back to the parent base branch when their parent pull request merges. |
 | [pulld-repair.yml](examples/workflows/pulld-repair.yml) | Opt-in pull request branch repair workflow using `allow-push-to-pr-branch: true` and in-runner `verify`. |
 
