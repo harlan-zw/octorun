@@ -25,6 +25,7 @@ const MAX_CONFIG_FILE_BYTES = 1 * 1024 * 1024
 const MAX_VERIFY_CHARS = 1024
 const MAX_REVIEW_PROMPT_CHARS = 32_768
 const MAX_MODEL_CHARS = 128
+const MAX_POLICY_URL_CHARS = 2048
 const MAX_PROTECTED_PATHS = 200
 const MAX_PR_CONFORMANCE_AUTHORS = 100
 const MAX_AUTHOR_CHARS = 128
@@ -42,6 +43,7 @@ export interface RepoPulldConfig {
   agent?: AgentBackend
   model?: string
   protectedPaths?: string[]
+  aiPolicyUrl?: string
 }
 
 export type ZeroTouchTrigger = JobTrigger | 'repair' | 'review_comment'
@@ -212,6 +214,26 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     protectedPaths = cleaned
   }
 
+  let aiPolicyUrl: string | undefined
+  if (raw.aiPolicyUrl !== undefined) {
+    if (typeof raw.aiPolicyUrl !== 'string')
+      return err(configError('aiPolicyUrl must be a valid https:// URL.'))
+    const trimmed = raw.aiPolicyUrl.trim()
+    // eslint-disable-next-line no-control-regex
+    if (!trimmed.startsWith('https://') || trimmed.length > MAX_POLICY_URL_CHARS || /[\u0000-\u001F\u007F\s()[\]<>]/.test(trimmed))
+      return err(configError('aiPolicyUrl must be a valid https:// URL without whitespace, brackets, parentheses, or credentials.'))
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(trimmed)
+    }
+    catch {
+      return err(configError('aiPolicyUrl must be a valid https:// URL without whitespace, brackets, parentheses, or credentials.'))
+    }
+    if (parsedUrl.protocol !== 'https:' || parsedUrl.hostname.length === 0 || parsedUrl.username.length > 0 || parsedUrl.password.length > 0)
+      return err(configError('aiPolicyUrl must be a valid https:// URL without whitespace, brackets, parentheses, or credentials.'))
+    aiPolicyUrl = trimmed
+  }
+
   return ok({
     policy: policyResult.value,
     ...(verify !== undefined ? { verify } : {}),
@@ -223,6 +245,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(agent !== undefined ? { agent } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(protectedPaths !== undefined ? { protectedPaths } : {}),
+    ...(aiPolicyUrl !== undefined ? { aiPolicyUrl } : {}),
   })
 }
 

@@ -3627,8 +3627,8 @@ describe('pulld action v1', () => {
     expect(completedOutput?.text).not.toContain('/home/secret-host')
     expect(completedOutput?.text).not.toContain('ghp_1234567890abcdefghij')
 
-    // Review overview comment footer links [logs](runUrl)
-    expect(postedReviewBodies.at(-1)).toContain(`[logs](${runUrl})`)
+    // Review overview comment footer links [run logs](runUrl)
+    expect(postedReviewBodies.at(-1)).toContain(`[run logs](${runUrl})`)
 
     // $GITHUB_STEP_SUMMARY includes collapsible Agent trace
     const summaryMd = await readFile(summaryPath, 'utf8')
@@ -3747,5 +3747,132 @@ describe('pulld action v1', () => {
     expect(finalOverview).toContain('- **Risk floor:** `Sensitive` · ease 2/5 (`.github/workflows/pulld.yml` is a protected path)')
     expect(finalOverview).toContain('- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)')
     expect(finalOverview).toContain(`- **Logs:** [View CI run](${runUrl})`)
+  })
+
+  it('includes [run logs] and [AI policy] footers across review, command reply, and checkbox ack comments', async () => {
+    const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/97001122'
+    const policyUrl = 'https://harlanzw.com/blog/ai-in-open-source'
+    const postedComments: string[] = []
+    const fp = 'a'.repeat(64)
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (method === 'GET' && url.includes('/issues/97/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/97/comments')) {
+        postedComments.push(String(body.body ?? ''))
+        return new Response(JSON.stringify({ id: 9701 + postedComments.length, html_url: 'https://github.com/harlan-zw/pulld/pull/97#issuecomment-9701' }), { status: 201 })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/')) {
+        postedComments.push(String(body.body ?? ''))
+        return new Response(JSON.stringify({ id: 9702, html_url: 'https://github.com/harlan-zw/pulld/pull/97#issuecomment-9702' }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/97/files'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/97/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.endsWith('/graphql'))
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-policy') }), { status: 201 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. Deterministic @pulld help reply via runActionFromEnv (INPUT_AI_POLICY_URL)
+    const helpRes = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_EVENT_NAME: 'issue_comment',
+      GITHUB_SERVER_URL: 'https://github.com',
+      GITHUB_RUN_ID: '97001122',
+      INPUT_AI_POLICY_URL: policyUrl,
+      GITHUB_TOKEN: 'ghs_test_token',
+    }, {
+      eventPayload: {
+        action: 'created',
+        issue: { number: 97, pull_request: {} },
+        comment: { body: '@pulld help', author_association: 'OWNER' },
+        sender: { login: 'harlan-zw' },
+      },
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(helpRes._tag).toBe('Ok')
+    expect(postedComments[0]).toContain(`[run logs](${runUrl})`)
+    expect(postedComments[0]).toContain(`[AI policy](${policyUrl})`)
+
+    // 2. Checkbox dismiss ack
+    const dismissRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'edited',
+        issue: { number: 97, pull_request: {} },
+        changes: { body: { from: `- [ ] Dismiss <!-- pulld:action:dismiss:${fp} -->` } },
+        comment: {
+          body: `- [x] Dismiss <!-- pulld:action:dismiss:${fp} -->`,
+          user: { login: 'github-actions[bot]' },
+        },
+        sender: { login: 'harlan-zw', author_association: 'OWNER' },
+      },
+      runUrl,
+      aiPolicyUrl: policyUrl,
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(dismissRes._tag).toBe('Ok')
+    expect(postedComments[1]).toContain(`[run logs](${runUrl})`)
+    expect(postedComments[1]).toContain(`[AI policy](${policyUrl})`)
+
+    // 3. PR review working comment + final canonical overview comment
+    const reviewRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'pull_request',
+      eventPayload: {
+        action: 'opened',
+        pull_request: { number: 97, title: 'feat: footer links', body: 'Adds footer links.' },
+      },
+      runUrl,
+      aiPolicyUrl: policyUrl,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-policy'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude', model: 'claude-sonnet-4-6' } })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 97, event: 'COMMENT', body: '', comments: [], findings: [] },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(reviewRes._tag).toBe('Ok')
+    // Working comment
+    expect(postedComments[2]).toContain(`[AI policy](${policyUrl})`)
+    // Final review overview
+    expect(postedComments.at(-1)).toContain(`[run logs](${runUrl}) · [AI policy](${policyUrl})`)
   })
 })

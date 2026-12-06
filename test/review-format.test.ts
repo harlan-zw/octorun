@@ -102,11 +102,19 @@ describe('review-format helpers', () => {
       backend: 'claude',
       model: 'claude-sonnet-4-6',
       runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456789',
+      policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
       commands: ['@pulld review'],
     })).toBe(
-      '<sub>pulld automated review · `claude` · `claude-sonnet-4-6` · [logs](https://github.com/harlan-zw/pulld/actions/runs/123456789) · `@pulld review` · a person merges</sub>',
+      '<sub>pulld automated review · `claude` · `claude-sonnet-4-6` · [run logs](https://github.com/harlan-zw/pulld/actions/runs/123456789) · [AI policy](https://harlanzw.com/blog/ai-in-open-source) · `@pulld review` · a person merges</sub>',
     )
-    for (const badRunUrl of [
+    expect(formatReviewFooter({
+      backend: 'claude',
+      policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
+      includeMergeNote: false,
+    })).toBe(
+      '<sub>pulld automated review · `claude` · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>',
+    )
+    for (const badUrl of [
       'http://github.com/harlan-zw/pulld/actions/runs/1',
       'javascript:alert(1)',
       'https://github.com/harlan-zw/pulld/actions/runs/1 (evil)',
@@ -114,7 +122,7 @@ describe('review-format helpers', () => {
       'https://github.com/harlan-zw/pulld/actions/runs/1\nnewline',
       'https://user:pass@github.com/harlan-zw/pulld/actions/runs/1',
     ]) {
-      expect(formatReviewFooter({ backend: 'claude', runUrl: badRunUrl }), badRunUrl).toBe(
+      expect(formatReviewFooter({ backend: 'claude', runUrl: badUrl, policyUrl: badUrl }), badUrl).toBe(
         '<sub>pulld automated review · `claude` · a person merges</sub>',
       )
     }
@@ -185,9 +193,10 @@ describe('renderCanonicalReviewComment', () => {
       backend: 'claude',
       model: 'claude-opus-5-5',
       runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/987654',
+      policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
     })
     expect(withRunUrl).toContain(
-      '<sub>pulld automated review · `claude` · `claude-opus-5-5` · [logs](https://github.com/harlan-zw/pulld/actions/runs/987654) · a person merges</sub>',
+      '<sub>pulld automated review · `claude` · `claude-opus-5-5` · [run logs](https://github.com/harlan-zw/pulld/actions/runs/987654) · [AI policy](https://harlanzw.com/blog/ai-in-open-source) · a person merges</sub>',
     )
     assertNoForbiddenDashes(withRunUrl)
   })
@@ -730,8 +739,13 @@ describe('renderIssueTriageComment', () => {
     const duplicate = renderIssueTriageComment({
       outcome: 'duplicate',
       duplicateOf: 42,
+      runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/555',
+      policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
     })
     expect(duplicate).toContain('⚪ **Duplicate of #42**')
+    expect(duplicate.endsWith(
+      '<sub>pulld automated review · [run logs](https://github.com/harlan-zw/pulld/actions/runs/555) · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>',
+    )).toBe(true)
     assertNoForbiddenDashes(duplicate)
   })
 })

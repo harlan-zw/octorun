@@ -2742,14 +2742,16 @@ describe('createSafeOutputsPublisher', () => {
     }) as unknown as typeof globalThis.fetch
 
     const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/123456789'
+    const policyUrl = 'https://harlanzw.com/blog/ai-in-open-source'
     const pub = createSafeOutputsPublisher({
       repository: 'harlan-zw/pulld',
-      allowedOutputs: ['post_review'],
+      allowedOutputs: ['post_review', 'triage_issue'],
       token: 'ghs_test_token_1234567890123456',
       headSha: 'abcdef1234567890abcdef1234567890abcdef12',
       backend: 'claude',
       model: 'claude-sonnet-4-6',
       runUrl,
+      policyUrl,
       commands: ['@pulld review', '@pulld repair'],
       fetch: mockFetch,
     })
@@ -2762,7 +2764,8 @@ describe('createSafeOutputsPublisher', () => {
       comments: [],
       findings: [],
     })
-    expect(postedBodies[0]).toContain(`[logs](${runUrl})`)
+    expect(postedBodies[0]).toContain(`[run logs](${runUrl})`)
+    expect(postedBodies[0]).toContain(`[AI policy](${policyUrl})`)
     expect(postedBodies[0]).toContain('`@pulld review`')
 
     await pub.publish({
@@ -2772,8 +2775,18 @@ describe('createSafeOutputsPublisher', () => {
       body: 'Legacy review note.',
       comments: [],
     })
-    expect(postedBodies[1]).toContain(`[logs](${runUrl})`)
+    expect(postedBodies[1]).toContain(`[run logs](${runUrl})`)
+    expect(postedBodies[1]).toContain(`[AI policy](${policyUrl})`)
     expect(postedBodies[1]).toContain('`@pulld review`')
+
+    await pub.publish({
+      type: 'triage_issue',
+      issueNumber: 78,
+      outcome: 'ready',
+      summary: 'Ready to build.',
+    })
+    expect(postedBodies[2]).toContain(`[run logs](${runUrl})`)
+    expect(postedBodies[2]).toContain(`[AI policy](${policyUrl})`)
   })
 
   it('forwards scoreBreakdown into canonical post_review comments while preserving footer commands', async () => {
@@ -2837,6 +2850,6 @@ describe('createSafeOutputsPublisher', () => {
     expect(body).toContain('- **Risk floor:** `Sensitive` · ease 2/5 (`.github/workflows/pulld.yml` is a protected path)')
     expect(body).toContain('- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)')
     expect(body).toContain(`- **Logs:** [View CI run](${runUrl})`)
-    expect(body).toContain(`<sub>pulld automated review · \`claude\` · \`claude-opus-5-5\` · [logs](${runUrl}) · \`@pulld review\` · \`@pulld repair\` · a person merges</sub>`)
+    expect(body).toContain(`<sub>pulld automated review · \`claude\` · \`claude-opus-5-5\` · [run logs](${runUrl}) · \`@pulld review\` · \`@pulld repair\` · a person merges</sub>`)
   })
 })

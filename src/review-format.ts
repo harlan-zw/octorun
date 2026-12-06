@@ -70,6 +70,7 @@ export interface ReviewFooterOptions {
   backend?: string
   model?: string
   runUrl?: string
+  policyUrl?: string
   disclosure?: string
   commitLinkText?: string
   includeMergeNote?: boolean
@@ -87,6 +88,8 @@ export interface IssueTriageCommentInput {
   questions?: readonly string[]
   plan?: string
   showImplementCheckbox?: boolean
+  runUrl?: string
+  policyUrl?: string
   disclosure?: string
 }
 
@@ -126,6 +129,7 @@ export interface CanonicalReviewInput {
   backend?: string
   model?: string
   runUrl?: string
+  policyUrl?: string
   disclosure?: string
   previousFixedSummaries?: readonly string[]
   showControls?: boolean
@@ -142,6 +146,7 @@ export interface LegacyReviewInput {
   backend?: string
   model?: string
   runUrl?: string
+  policyUrl?: string
   disclosure?: string
 }
 
@@ -462,7 +467,7 @@ function cleanDisclosureText(disclosure: string | undefined): string {
   return cleanLine(text)
 }
 
-function sanitizeRunUrl(rawUrl: string | undefined): string | null {
+function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
   if (!rawUrl)
     return null
   const trimmed = rawUrl.trim()
@@ -491,9 +496,12 @@ export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
     parts.push(`\`${backend}\``)
   if (model)
     parts.push(`\`${model}\``)
-  const safeRunUrl = sanitizeRunUrl(options.runUrl)
+  const safeRunUrl = sanitizeHttpsUrl(options.runUrl)
   if (safeRunUrl)
-    parts.push(`[logs](${safeRunUrl})`)
+    parts.push(`[run logs](${safeRunUrl})`)
+  const safePolicyUrl = sanitizeHttpsUrl(options.policyUrl)
+  if (safePolicyUrl)
+    parts.push(`[AI policy](${safePolicyUrl})`)
   if (options.commitLinkText && options.commitLinkText.trim().length > 0)
     parts.push(options.commitLinkText.trim())
   if (options.commands && options.commands.length > 0) {
@@ -767,7 +775,7 @@ function buildScoreBreakdownSection(breakdown: ReviewScoreBreakdown | undefined)
   if (configParts.length > 0)
     bullets.push(`- **Config:** ${configParts.join(' · ')}`)
 
-  const safeRunUrl = sanitizeRunUrl(breakdown.runUrl)
+  const safeRunUrl = sanitizeHttpsUrl(breakdown.runUrl)
   if (safeRunUrl)
     bullets.push(`- **Logs:** [View CI run](${safeRunUrl})`)
 
@@ -856,6 +864,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     ...(input.backend ? { backend: input.backend } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.runUrl ? { runUrl: input.runUrl } : {}),
+    ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
     ...(input.disclosure ? { disclosure: input.disclosure } : {}),
   })
 
@@ -941,6 +950,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
     ...(input.backend ? { backend: input.backend } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.runUrl ? { runUrl: input.runUrl } : {}),
+    ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
     ...(input.disclosure ? { disclosure: input.disclosure } : {}),
   })
 
@@ -1142,6 +1152,8 @@ export function renderIssueTriageComment(input: IssueTriageCommentInput): string
   lines.push(
     '',
     formatReviewFooter({
+      ...(input.runUrl ? { runUrl: input.runUrl } : {}),
+      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
       ...(input.disclosure ? { disclosure: input.disclosure } : {}),
       includeMergeNote: false,
     }),

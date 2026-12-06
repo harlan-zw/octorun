@@ -195,5 +195,15 @@ describe('renderWorkingReviewComment', () => {
     expect(unsafeUrl).not.toContain('Previous:')
     expect(unsafeUrl).toContain('<sub>Custom reviewer</sub>')
     assertNoForbiddenDashes(unsafeUrl)
+
+    const withPolicy = renderWorkingReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 12,
+      runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456',
+      policyUrl: 'https://harlanzw.com/blog/ai-in-open-source',
+    })
+    expect(withPolicy).toContain('<sub>pulld automated review · [AI policy](https://harlanzw.com/blog/ai-in-open-source)</sub>')
+    assertNoForbiddenDashes(withPolicy)
   })
 })
