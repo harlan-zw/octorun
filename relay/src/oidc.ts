@@ -29,6 +29,9 @@ export interface VerifiedOidcIdentity {
   repository: string
   owner: string
   subject: string
+  repositoryId?: string
+  headRepositoryId?: string
+  headRepository?: string
   workflowRef?: string
   eventName?: string
   actor?: string
@@ -119,37 +122,70 @@ export function buildOidcPolicy(options: {
   }
 }
 
+function isAllowedTrustedActor(actor: string, policy: OidcPolicy): boolean {
+  return policy.allowedTrustedActors.some(allowed => allowed.toLowerCase() === actor)
+}
+
+function isForkIdentity(identity: VerifiedOidcIdentity): boolean {
+  // Guard against cross-repo fork head refs (for example "stranger:branch") when owner differs.
+  if (identity.headRef && identity.headRef.includes(':')) {
+    const headOwner = identity.headRef.split(':')[0]?.trim().toLowerCase()
+    if (headOwner && headOwner !== identity.owner.toLowerCase())
+      return true
+  }
+  if (identity.headRepository !== undefined && identity.headRepository.trim().toLowerCase() !== identity.repository.toLowerCase())
+    return true
+  if (identity.headRepositoryId !== undefined && (!identity.repositoryId || identity.headRepositoryId !== identity.repositoryId))
+    return true
+  return false
+}
+
 export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcPolicy): TrustTier {
   const eventName = identity.eventName?.trim().toLowerCase()
   if (eventName === 'schedule')
     return 'trusted'
 
-  // Fork-exposed events must never escalate to trusted via OIDC claims alone.
-  if (eventName === 'pull_request_target' || eventName === 'workflow_run')
+  // Fork-exposed pull_request_target must never escalate to trusted via OIDC claims alone.
+  if (eventName === 'pull_request_target')
     return 'untrusted'
 
   const actor = identity.actor?.trim().toLowerCase()
   if (eventName === 'workflow_dispatch' || eventName === 'release') {
     if (policy.allowedTrustedActors.length === 0)
       return 'trusted'
-    return actor !== undefined && policy.allowedTrustedActors.some(allowed => allowed.toLowerCase() === actor)
+    return actor !== undefined && isAllowedTrustedActor(actor, policy)
       ? 'trusted'
       : 'untrusted'
   }
 
-  if (!actor || policy.allowedTrustedActors.length === 0)
-    return 'untrusted'
-
-  const isTrustedActor = policy.allowedTrustedActors.some(allowed => allowed.toLowerCase() === actor)
-  if (!isTrustedActor)
-    return 'untrusted'
-
-  // Guard against cross-repo fork head refs (for example "stranger:branch") when owner differs.
-  if (identity.headRef && identity.headRef.includes(':')) {
-    const headOwner = identity.headRef.split(':')[0]?.trim().toLowerCase()
-    if (headOwner && headOwner !== identity.owner.toLowerCase())
+  if (eventName === 'workflow_run') {
+    if (!actor || policy.allowedTrustedActors.length === 0 || !isAllowedTrustedActor(actor, policy))
       return 'untrusted'
+    if (!identity.ref || !identity.ref.startsWith('refs/heads/'))
+      return 'untrusted'
+    if (identity.subject.toLowerCase().includes(':pull_request'))
+      return 'untrusted'
+    if (isForkIdentity(identity))
+      return 'untrusted'
+    return 'trusted'
   }
+
+  if (eventName === 'issues' || eventName === 'issue_comment' || eventName === 'pull_request_review_comment') {
+    if (!actor || isForkIdentity(identity))
+      return 'untrusted'
+    if (policy.allowedTrustedActors.length > 0)
+      return isAllowedTrustedActor(actor, policy) ? 'trusted' : 'untrusted'
+    return actor === identity.owner.toLowerCase() ? 'trusted' : 'untrusted'
+  }
+
+  if (!eventName || !actor || policy.allowedTrustedActors.length === 0)
+    return 'untrusted'
+
+  if (!isAllowedTrustedActor(actor, policy))
+    return 'untrusted'
+
+  if (isForkIdentity(identity))
+    return 'untrusted'
 
   return 'trusted'
 }
@@ -401,6 +437,13 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
       return err({ _tag: 'Forbidden', message: 'OIDC job_workflow_ref is not authorized to use this relay.' })
   }
 
+  const repositoryId = typeof payload.repository_id === 'number' && Number.isSafeInteger(payload.repository_id)
+    ? String(payload.repository_id)
+    : optionalNonEmptyString(payload.repository_id)
+  const headRepositoryId = typeof payload.head_repository_id === 'number' && Number.isSafeInteger(payload.head_repository_id)
+    ? String(payload.head_repository_id)
+    : optionalNonEmptyString(payload.head_repository_id)
+  const headRepository = optionalNonEmptyString(payload.head_repository)
   const eventName = optionalNonEmptyString(payload.event_name)
   const actor = optionalNonEmptyString(payload.actor)
   const ref = optionalNonEmptyString(payload.ref)
@@ -415,6 +458,9 @@ export async function verifyGitHubOidcJwt(options: VerifyOidcJwtOptions): Promis
     repository,
     owner: claimedOwner,
     subject,
+    ...(repositoryId !== undefined ? { repositoryId } : {}),
+    ...(headRepositoryId !== undefined ? { headRepositoryId } : {}),
+    ...(headRepository !== undefined ? { headRepository } : {}),
     ...(workflowRef !== undefined ? { workflowRef } : {}),
     ...(eventName !== undefined ? { eventName } : {}),
     ...(actor !== undefined ? { actor } : {}),

@@ -1,5 +1,6 @@
 # Same-repo pull request review workflow using Pulld reusable workflow.
-# Requires repository variable PULLD_RELAY_URL (OIDC authentication, no static relay token).
+# Reads PULLD_RELAY_URL from organization or repository variables automatically.
+# Customize prompts, review roles, and gates in .pulld.yaml.
 
 name: Pulld Review
 
@@ -22,9 +23,4 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     uses: harlan-zw/pulld/.github/workflows/run.yml@v0
     with:
-      relay-url: ${{ vars.PULLD_RELAY_URL }}
-      prompt: Review this pull request diff for correctness, security issues, and regressions. Emit structured post_review findings with severity and confidence (and optional worth 0 to 5).
-      agent: auto
-      allowed-outputs: post_review,comment
-      trust-tier: trusted
       priority: 10

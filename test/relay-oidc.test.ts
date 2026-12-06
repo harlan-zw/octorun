@@ -158,6 +158,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       nbf: nowSec - 10,
       iat: nowSec - 10,
       repository: 'harlan-zw/pulld',
+      repository_id: '123456',
       repository_owner: 'harlan-zw',
       job_workflow_ref: 'harlan-zw/pulld/.github/workflows/reusable-review.yml@refs/tags/v0.3.0',
       event_name: 'pull_request',
@@ -205,6 +206,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     expect(okResult._tag).toBe('Ok')
     if (okResult._tag === 'Ok') {
       expect(okResult.value.repository).toBe('harlan-zw/pulld')
+      expect(okResult.value.repositoryId).toBe('123456')
       expect(okResult.value.owner).toBe('harlan-zw')
       expect(okResult.value.eventName).toBe('pull_request')
       expect(okResult.value.actor).toBe('harlan-zw')
@@ -320,14 +322,42 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'release', actor: 'stranger' }, policyWithTrustedActors)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'release' }, policyWithTrustedActors)).toBe('untrusted')
 
-    // Fork-exposed events pull_request_target and workflow_run are ALWAYS untrusted, even for trusted actors
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request_target', actor: 'harlan-zw', headRef: 'fix/bug' }, policyWithTrustedActors)).toBe('untrusted')
+    // Fork-exposed pull_request_target is ALWAYS untrusted, even for trusted actors
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request_target', actor: 'harlan-zw', headRef: 'fix/bug', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('untrusted')
+
+    // workflow_run is trusted ONLY for same-repo branch refs (refs/heads/*) with a trusted actor and no fork markers
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main', repositoryId: '123', headRepositoryId: '123' }, policyWithTrustedActors)).toBe('trusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/feat/ci' }, policyWithTrustedActors)).toBe('trusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/pull/12/merge' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main', subject: 'repo:harlan-zw/pulld:pull_request' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main', repositoryId: '123', headRepositoryId: '999' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main', headRepository: 'stranger/pulld' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main', headRef: 'stranger:patch-1' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'stranger', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main' }, policyWithoutTrustedActors)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw' }, policyWithoutTrustedActors)).toBe('untrusted')
 
-    // Trusted actor (case-insensitive) gets trusted on repo events
+    // issues, issue_comment, and pull_request_review_comment trust allowed actors, or repo owner when allowlist is empty
+    const policyWithOnlyBot = buildOidcPolicy({
+      allowedRepos: 'harlan-zw/pulld',
+      allowedTrustedActors: 'pulld-bot',
+      requestOrigin: RELAY_ORIGIN,
+    })!
+    for (const interactiveEvent of ['issues', 'issue_comment', 'pull_request_review_comment'] as const) {
+      expect(deriveMaxTrustTier({ ...baseIdentity, eventName: interactiveEvent, actor: 'pulld-bot' }, policyWithTrustedActors)).toBe('trusted')
+      expect(deriveMaxTrustTier({ ...baseIdentity, eventName: interactiveEvent, actor: 'Harlan-ZW' }, policyWithoutTrustedActors)).toBe('trusted')
+      expect(deriveMaxTrustTier({ ...baseIdentity, eventName: interactiveEvent, actor: 'stranger' }, policyWithTrustedActors)).toBe('untrusted')
+      expect(deriveMaxTrustTier({ ...baseIdentity, eventName: interactiveEvent, actor: 'stranger' }, policyWithoutTrustedActors)).toBe('untrusted')
+      expect(deriveMaxTrustTier({ ...baseIdentity, eventName: interactiveEvent }, policyWithoutTrustedActors)).toBe('untrusted')
+      // Explicit allowlist takes precedence over owner fallback
+      expect(deriveMaxTrustTier({ ...baseIdentity, eventName: interactiveEvent, actor: 'harlan-zw' }, policyWithOnlyBot)).toBe('untrusted')
+      // Fork headRef clamps to untrusted even for trusted actor
+      expect(deriveMaxTrustTier({ ...baseIdentity, eventName: interactiveEvent, actor: 'harlan-zw', headRef: 'stranger:patch-1' }, policyWithTrustedActors)).toBe('untrusted')
+    }
+
+    // Trusted actor (case-insensitive) gets trusted on pull_request
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request', actor: 'Harlan-ZW', headRef: 'fix/bug' }, policyWithTrustedActors)).toBe('trusted')
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'issue_comment', actor: 'pulld-bot' }, policyWithTrustedActors)).toBe('trusted')
 
     // Untrusted/stranger actor or empty allowlist always clamps to untrusted
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request', actor: 'stranger', headRef: 'patch-1' }, policyWithTrustedActors)).toBe('untrusted')

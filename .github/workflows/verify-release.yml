@@ -4,8 +4,9 @@ on:
   workflow_call:
     inputs:
       relay-url:
-        description: URL of the Pulld relay Worker.
-        required: true
+        description: Optional URL of the Pulld relay Worker (defaults to repository or organization variable PULLD_RELAY_URL).
+        required: false
+        default: ''
         type: string
       release-tag:
         description: Release tag being verified (defaults to the release tag or ref name).
@@ -205,7 +206,7 @@ jobs:
         if: ${{ steps.smoke.outputs.should_run_agent == 'true' }}
         uses: harlan-zw/pulld@main
         with:
-          relay-url: ${{ inputs.relay-url }}
+          relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           trigger: post_release
           trust-tier: trusted
           prompt: ${{ inputs.prompt }}

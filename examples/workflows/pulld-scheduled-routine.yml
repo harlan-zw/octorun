@@ -1,9 +1,9 @@
 # Scheduled maintenance workflow for a single repository.
 # Copy to .github/workflows/pulld-scheduled.yml to pair with pulld-fleet-schedule.yml.
-# Priority -10 keeps interactive pull request reviews ahead in the daemon queue.
-# Defaults to allowed-outputs: propose_patch,upsert_issue,comment and state-key: <routine> for GitHub Issue state.
+# Reads PULLD_RELAY_URL from organization or repository variables automatically.
+# Defaults to priority -10, allowed-outputs: propose_patch,upsert_issue,comment, and state-key: <routine>.
 
-name: Pulld Scheduled Routine
+name: Pulld Scheduled Maintenance
 
 on:
   schedule:
@@ -35,7 +35,5 @@ jobs:
   scheduled:
     uses: harlan-zw/pulld/.github/workflows/schedule.yml@v0
     with:
-      relay-url: ${{ vars.PULLD_RELAY_URL }}
       routine: ${{ inputs.routine || 'ci-review' }}
       verify: pnpm test
-      priority: -10

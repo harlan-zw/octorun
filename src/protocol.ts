@@ -14,23 +14,23 @@ export const MAX_PROMPT_CHARS = 200_000
 export const MAX_VERIFY_OUTPUT_CHARS = 32_000
 
 export type TrustTier = 'untrusted' | 'trusted'
-export type SafeOutputType = 'comment' | 'post_review' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue'
-export type JobTrigger = 'pr_review' | 'issue_comment' | 'issue_opened' | 'ci_failure' | 'schedule' | 'post_release' | 'manual'
+export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge'
+export type JobTrigger = 'pr_review' | 'issue_comment' | 'review_comment' | 'issue_opened' | 'ci_failure' | 'repair' | 'schedule' | 'post_release' | 'manual'
 export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
 export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
 export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
 export type JobState = 'queued' | 'running' | JobTerminalStatus
 
 export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
-export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue'])
-export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'issue_opened', 'ci_failure', 'schedule', 'post_release', 'manual'])
+export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge'])
+export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'review_comment', 'issue_opened', 'ci_failure', 'repair', 'schedule', 'post_release', 'manual'])
 export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
 export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
 export const VALID_FINDING_SEVERITIES = new Set<ReviewFindingSeverity>(['critical', 'high', 'medium', 'low'])
 export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconsider', 'Misaligned'])
 export const VALID_SCOPE_FITS = new Set<ReviewScopeFit>(['Focused', 'BatchedFollowUp', 'ScopeCreep', 'WrongPremise'])
 
-export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review']
+export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review', 'reply_review_comment']
 export const STATE_KEY_PATTERN = /^[a-z0-9][\w.:-]{0,63}$/i
 
 export function normalizeStateKey(value: string): string {
@@ -139,6 +139,17 @@ export type SafeOutputProposal
     body: string
     state?: 'open' | 'closed'
     labels?: string[]
+  }
+  | {
+    type: 'reply_review_comment'
+    prNumber: number
+    commentId: number
+    body: string
+  }
+  | {
+    type: 'enable_auto_merge'
+    prNumber: number
+    mergeMethod?: 'SQUASH' | 'MERGE' | 'REBASE'
   }
 
 export type JobEventPayload
@@ -565,6 +576,31 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         body: raw.body,
         ...(raw.state !== undefined ? { state: raw.state } : {}),
         ...(labels !== undefined ? { labels } : {}),
+      })
+    }
+    case 'reply_review_comment': {
+      if (!isPositiveInt(raw.prNumber))
+        return err({ _tag: 'Configuration', message: 'reply_review_comment requires a positive prNumber.' })
+      if (!isPositiveInt(raw.commentId, Number.MAX_SAFE_INTEGER))
+        return err({ _tag: 'Configuration', message: 'reply_review_comment requires a positive commentId.' })
+      if (!isNonEmptyString(raw.body, 65_536))
+        return err({ _tag: 'Configuration', message: 'reply_review_comment requires a non-empty body up to 65536 chars.' })
+      return ok({
+        type: 'reply_review_comment',
+        prNumber: raw.prNumber,
+        commentId: raw.commentId,
+        body: raw.body,
+      })
+    }
+    case 'enable_auto_merge': {
+      if (!isPositiveInt(raw.prNumber))
+        return err({ _tag: 'Configuration', message: 'enable_auto_merge requires a positive prNumber.' })
+      if (raw.mergeMethod !== undefined && raw.mergeMethod !== 'SQUASH' && raw.mergeMethod !== 'MERGE' && raw.mergeMethod !== 'REBASE')
+        return err({ _tag: 'Configuration', message: 'enable_auto_merge mergeMethod must be SQUASH, MERGE, or REBASE.' })
+      return ok({
+        type: 'enable_auto_merge',
+        prNumber: raw.prNumber,
+        ...(raw.mergeMethod !== undefined ? { mergeMethod: raw.mergeMethod } : {}),
       })
     }
     default:

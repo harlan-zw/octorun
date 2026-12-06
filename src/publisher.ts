@@ -8,6 +8,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { classifyFindingScope, parseAddedDiffLines } from './finding-scope.ts'
 import {
   createGitHubAppAuth,
   githubHttpFailure,
@@ -27,10 +28,12 @@ import {
   findingFingerprint,
   formatFindingMarker,
   formatOverviewMarker,
+  formatReviewFooter,
   isListedFollowUpFinding,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
   renderLegacyReviewComment,
+  renderResolvedThreadBody,
 } from './review-format.ts'
 import { scrubProposal } from './scrubber.ts'
 import { err, ok } from './types.ts'
@@ -49,7 +52,7 @@ export interface SafePublisherOptions {
   privateDetails?: readonly string[]
   /** Required when publishing `upsert_issue`: binds the job to one normalized stateKey. */
   allowedStateKey?: string
-  /** Optional target PR/issue numbers permitted for comment, post_review, and set_labels proposals. */
+  /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, and enable_auto_merge proposals. */
   allowedTargetNumbers?: readonly number[]
   workspaceDir?: string
   baseRef?: string
@@ -60,18 +63,29 @@ export interface SafePublisherOptions {
   jobId?: string
   /** Whether post_review is allowed to emit event: 'APPROVE' (default false; clamped to COMMENT). */
   allowApprove?: boolean
+  /** Whether post_review posts inline review threads for non-blocking follow-up findings (default false; blocking only). */
+  inlineFollowUps?: boolean
+  /** Whether propose_patch with targetPrNumber may push verified commits directly to a same-repo PR head branch (default false). */
+  allowPushToPrBranch?: boolean
+  /** Optional unified diff text used to deterministically classify finding.scope on post_review. */
+  diffText?: string
+  /** Optional accepted `@pulld` commands rendered in the review comment footer. */
+  commands?: readonly string[]
   fetch?: typeof globalThis.fetch
+  graphql?: (query: string, variables?: Record<string, unknown>, signal?: AbortSignal) => Promise<Result<unknown, TaskFailure>>
   apiUrl?: string
   runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>
 }
 
 export type PublishedOutput
   = | { type: 'comment', id: number, url?: string, updated: boolean }
-    | { type: 'post_review', id: number, url?: string, reviewId?: number, updated?: boolean }
+    | { type: 'post_review', id: number, url?: string, reviewId?: number, updated?: boolean, resolvedThreads?: number }
+    | { type: 'reply_review_comment', id: number, prNumber: number, commentId: number, url?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }
     | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }
-    | { type: 'propose_patch', branch: string, prNumber: number, url?: string, created: boolean, draft: boolean }
+    | { type: 'propose_patch', branch: string, prNumber: number, url?: string, created: boolean, draft: boolean, pushedToPrBranch?: boolean }
+    | { type: 'enable_auto_merge', prNumber: number, mergeMethod: 'SQUASH' | 'MERGE' | 'REBASE', enabled: boolean }
 
 export interface SafeOutputsPublisher {
   publish: (proposal: SafeOutputProposal, signal?: AbortSignal) => Promise<Result<PublishedOutput, TaskFailure>>
@@ -293,10 +307,28 @@ export function validateProposalPolicy(
         message: `post_review target #${proposal.prNumber} is not permitted for this job.`,
       })
     }
+    if (proposal.type === 'reply_review_comment' && !options.allowedTargetNumbers.includes(proposal.prNumber)) {
+      return err({
+        _tag: 'Authorization',
+        message: `reply_review_comment target #${proposal.prNumber} is not permitted for this job.`,
+      })
+    }
     if (proposal.type === 'set_labels' && !options.allowedTargetNumbers.includes(proposal.number)) {
       return err({
         _tag: 'Authorization',
         message: `set_labels target #${proposal.number} is not permitted for this job.`,
+      })
+    }
+    if (proposal.type === 'enable_auto_merge' && !options.allowedTargetNumbers.includes(proposal.prNumber)) {
+      return err({
+        _tag: 'Authorization',
+        message: `enable_auto_merge target #${proposal.prNumber} is not permitted for this job.`,
+      })
+    }
+    if (proposal.type === 'propose_patch' && proposal.targetPrNumber !== undefined && !options.allowedTargetNumbers.includes(proposal.targetPrNumber)) {
+      return err({
+        _tag: 'Authorization',
+        message: `propose_patch target #${proposal.targetPrNumber} is not permitted for this job.`,
       })
     }
   }
@@ -430,6 +462,113 @@ function resolvePatchBranchName(branchName: string | undefined, title: string, j
   return `pulld/patch-${fallback || 'change'}`
 }
 
+function applyFooterCommands(
+  renderedBody: string,
+  options: {
+    backend?: string
+    model?: string
+    disclosure?: string
+    commands?: readonly string[]
+  },
+): string {
+  if (!options.commands || options.commands.length === 0)
+    return renderedBody
+  const baseFooter = formatReviewFooter({
+    ...(options.backend ? { backend: options.backend } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.disclosure ? { disclosure: options.disclosure } : {}),
+  })
+  const footerWithCommands = formatReviewFooter({
+    ...(options.backend ? { backend: options.backend } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.disclosure ? { disclosure: options.disclosure } : {}),
+    commands: options.commands,
+  })
+  if (footerWithCommands === baseFooter || !renderedBody.endsWith(baseFooter))
+    return renderedBody
+  return `${renderedBody.slice(0, renderedBody.length - baseFooter.length)}${footerWithCommands}`
+}
+
+function unwrapGraphqlData(raw: unknown): Result<Record<string, unknown> | null, TaskFailure> {
+  const payload = githubObject(raw)
+  if (!payload)
+    return ok(null)
+  if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+    const messages = payload.errors
+      .map(githubObject)
+      .map(item => (typeof item?.message === 'string' ? item.message.trim() : ''))
+      .filter(message => message.length > 0)
+    const combined = messages.join('; ') || 'unknown GraphQL error'
+    const isAuth = payload.errors.some((entry) => {
+      const errorType = typeof githubObject(entry)?.type === 'string' ? String(githubObject(entry)?.type).toUpperCase() : ''
+      return errorType === 'FORBIDDEN' || errorType === 'UNAUTHORIZED'
+    })
+    return err({
+      _tag: isAuth ? 'Authorization' : 'Permanent',
+      message: `GitHub GraphQL error: ${combined}.`,
+    })
+  }
+  if ('data' in payload)
+    return ok(githubObject(payload.data))
+  return ok(payload)
+}
+
+function normalizeGraphqlAuthorLogin(author: Record<string, unknown> | null): string | undefined {
+  if (!author || typeof author.login !== 'string')
+    return undefined
+  const trimmed = author.login.trim()
+  if (!trimmed)
+    return undefined
+  const typename = typeof author.__typename === 'string' ? author.__typename.trim() : ''
+  if (typename === 'Bot' && !trimmed.toLowerCase().endsWith('[bot]'))
+    return `${trimmed}[bot]`
+  return trimmed
+}
+
+const PR_REVIEW_THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          isResolved
+          comments(first: 1) {
+            nodes {
+              databaseId
+              body
+              author {
+                __typename
+                login
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+const RESOLVE_REVIEW_THREAD_MUTATION = `mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}`
+
+const ENABLE_AUTO_MERGE_MUTATION = `mutation($pullRequestId: ID!, $mergeMethod: PullRequestMergeMethod!) {
+  enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: $mergeMethod }) {
+    pullRequest {
+      id
+      autoMergeRequest {
+        enabledAt
+        mergeMethod
+      }
+    }
+  }
+}`
+
 function normalizeBaseBranch(baseRef?: string): string {
   const trimmed = baseRef?.trim()
   if (!trimmed)
@@ -544,6 +683,28 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
     return ok({ status: response.value.status, data: json.value, linkHeader })
   }
 
+  const githubGraphql = async (
+    access: GitHubAccess,
+    query: string,
+    variables?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Result<Record<string, unknown> | null, TaskFailure>> => {
+    if (options.graphql) {
+      const custom = await options.graphql(query, variables, signal)
+      if (custom._tag === 'Err')
+        return custom
+      return unwrapGraphqlData(custom.value)
+    }
+    const response = await githubRequest(access, '/graphql', {
+      method: 'POST',
+      body: variables === undefined ? { query } : { query, variables },
+      signal,
+    })
+    if (response._tag === 'Err')
+      return response
+    return unwrapGraphqlData(response.value.data)
+  }
+
   const publish = async (
     rawProposal: SafeOutputProposal,
     signal?: AbortSignal,
@@ -621,6 +782,18 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const overviewMarker = formatOverviewMarker(scrubbed.prNumber)
         const baseBranch = options.baseRef ? normalizeBaseBranch(options.baseRef) : undefined
 
+        const scopedFindings = scrubbed.findings !== undefined
+          ? (options.diffText
+              ? (() => {
+                  const addedLines = parseAddedDiffLines(options.diffText)
+                  return scrubbed.findings.map(finding => ({
+                    ...finding,
+                    scope: classifyFindingScope(finding, addedLines),
+                  }))
+                })()
+              : scrubbed.findings)
+          : undefined
+
         // 1. Find existing bot-owned canonical PR overview comment (never overwrite a human comment).
         let existingOverview: Record<string, unknown> | undefined
         let nextOverviewPath: string | null = `${repoPath}/issues/${scrubbed.prNumber}/comments?per_page=100`
@@ -646,11 +819,11 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
 
         let previousFixedSummaries: string[] | undefined
-        if (scrubbed.findings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
+        if (scopedFindings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
           const previousBlocking = extractBlockingSummaries(existingOverview.body)
           if (previousBlocking.length > 0) {
             const currentBlocking = new Set(
-              scrubbed.findings
+              scopedFindings
                 .filter(isBlockingFinding)
                 .map(f => cleanFindingSummary(f.summary).toLowerCase()),
             )
@@ -660,13 +833,13 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           }
         }
 
-        const overviewBody = scrubbed.findings !== undefined
+        const renderedOverviewBody = scopedFindings !== undefined
           ? renderCanonicalReviewComment({
               repository: options.repository,
               ...(options.headSha ? { headSha: options.headSha } : {}),
               ...(baseBranch ? { baseRef: baseBranch } : {}),
               prNumber: scrubbed.prNumber,
-              findings: scrubbed.findings,
+              findings: scopedFindings,
               ...(scrubbed.worth !== undefined ? { worth: scrubbed.worth } : {}),
               ...(scrubbed.visionFit !== undefined ? { visionFit: scrubbed.visionFit } : {}),
               ...(scrubbed.scopeFit !== undefined ? { scopeFit: scrubbed.scopeFit } : {}),
@@ -687,6 +860,12 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               ...(options.model ? { model: options.model } : {}),
               ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
             })
+        const overviewBody = applyFooterCommands(renderedOverviewBody, {
+          ...(options.backend ? { backend: options.backend } : {}),
+          ...(options.model ? { model: options.model } : {}),
+          ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+          ...(options.commands ? { commands: options.commands } : {}),
+        })
 
         let overviewId = 0
         let overviewUrl: string | undefined
@@ -731,9 +910,11 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
         const candidates: CandidateInlineComment[] = []
         const seenBatchFingerprints = new Set<string>()
-        if (scrubbed.findings !== undefined) {
-          for (const finding of scrubbed.findings) {
-            if (!isBlockingFinding(finding) && !isListedFollowUpFinding(finding))
+        if (scopedFindings !== undefined) {
+          for (const finding of scopedFindings) {
+            const shouldThread = isBlockingFinding(finding)
+              || (options.inlineFollowUps === true && isListedFollowUpFinding(finding))
+            if (!shouldThread)
               continue
             if (finding.path === undefined || finding.line === undefined)
               continue
@@ -850,8 +1031,75 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           }
         }
 
-        // 3. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings or hard rejections remain.
-        const hasBlockingFindings = scrubbed.findings?.some(isBlockingFinding) === true
+        // 3. Best-effort GraphQL auto-resolve of fixed bot-owned inline threads.
+        let resolvedThreads = 0
+        if (scopedFindings !== undefined && options.headSha) {
+          const activeFingerprints = new Set<string>(
+            scopedFindings
+              .filter(finding => isBlockingFinding(finding) || isListedFollowUpFinding(finding))
+              .map(finding => findingFingerprint(finding)),
+          )
+          const threadsRes = await githubGraphql(
+            'review',
+            PR_REVIEW_THREADS_QUERY,
+            {
+              owner: parsedRepo.value.owner,
+              name: parsedRepo.value.name,
+              number: scrubbed.prNumber,
+            },
+            signal,
+          )
+          if (threadsRes._tag === 'Ok') {
+            const repoObj = githubObject(threadsRes.value?.repository)
+            const prObj = githubObject(repoObj?.pullRequest)
+            const reviewThreadsObj = githubObject(prObj?.reviewThreads)
+            const threadNodes = Array.isArray(reviewThreadsObj?.nodes) ? reviewThreadsObj.nodes : []
+            for (const rawThread of threadNodes) {
+              const thread = githubObject(rawThread)
+              if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
+                continue
+              const commentsObj = githubObject(thread.comments)
+              const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
+              if (!firstComment || typeof firstComment.body !== 'string')
+                continue
+              const authorLogin = normalizeGraphqlAuthorLogin(githubObject(firstComment.author))
+              if (!authorLogin || !isTrustedBotAuthor({ user: { login: authorLogin } }, trustOptions))
+                continue
+              const threadFingerprints = extractFindingFingerprints(firstComment.body)
+              if (threadFingerprints.length === 0 || threadFingerprints.some(fp => activeFingerprints.has(fp)))
+                continue
+
+              if (githubId(firstComment.databaseId)) {
+                const resolvedBody = renderResolvedThreadBody(firstComment.body, options.headSha, options.repository)
+                if (resolvedBody !== firstComment.body) {
+                  const patched = await githubRequest('review', `${repoPath}/pulls/comments/${firstComment.databaseId}`, {
+                    method: 'PATCH',
+                    body: { body: resolvedBody },
+                    signal,
+                  })
+                  if (patched._tag === 'Err') {
+                    // Best-effort thread body update must never block publishing the review verdict.
+                  }
+                }
+              }
+
+              const resolved = await githubGraphql(
+                'review',
+                RESOLVE_REVIEW_THREAD_MUTATION,
+                { threadId: thread.id },
+                signal,
+              )
+              if (resolved._tag === 'Ok') {
+                resolvedThreads++
+              }
+              // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication.
+            }
+          }
+          // Best-effort GraphQL query errors (e.g. insufficient scope or mocks without /graphql) must never block posting the verdict.
+        }
+
+        // 4. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings or hard rejections remain.
+        const hasBlockingFindings = scopedFindings?.some(isBlockingFinding) === true
         const hasHardReject = scrubbed.worth === 0 || scrubbed.visionFit === 'Misaligned' || scrubbed.scopeFit === 'WrongPremise'
         if (options.allowApprove === true && scrubbed.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
           const approveRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
@@ -876,6 +1124,125 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           ...(overviewUrl ? { url: overviewUrl } : {}),
           ...(reviewId !== undefined ? { reviewId } : {}),
           updated: overviewUpdated,
+          ...(resolvedThreads > 0 ? { resolvedThreads } : {}),
+        })
+      }
+
+      case 'reply_review_comment': {
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
+        const created = await githubRequest(
+          'review',
+          `${repoPath}/pulls/${scrubbed.prNumber}/comments/${scrubbed.commentId}/replies`,
+          {
+            method: 'POST',
+            body: { body },
+            signal,
+          },
+        )
+        if (created._tag === 'Err')
+          return created
+        const obj = githubObject(created.value.data)
+        const id = githubId(obj?.id) ? obj.id : 0
+        const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        return ok({
+          type: 'reply_review_comment',
+          id,
+          prNumber: scrubbed.prNumber,
+          commentId: scrubbed.commentId,
+          ...(url ? { url } : {}),
+        })
+      }
+
+      case 'enable_auto_merge': {
+        const prRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}`, { signal })
+        if (prRes._tag === 'Err')
+          return prRes
+        const prObj = githubObject(prRes.value.data)
+        if (!prObj) {
+          return err({
+            _tag: 'Permanent',
+            message: `GitHub returned an invalid pull request payload for PR #${scrubbed.prNumber}.`,
+          })
+        }
+        if (prObj.state !== 'open') {
+          return err({
+            _tag: 'Permanent',
+            message: `Cannot enable auto-merge on PR #${scrubbed.prNumber}: pull request is not open.`,
+          })
+        }
+        const nodeId = typeof prObj.node_id === 'string' ? prObj.node_id.trim() : ''
+        if (!nodeId) {
+          return err({
+            _tag: 'Permanent',
+            message: `GitHub did not return a node_id for PR #${scrubbed.prNumber}.`,
+          })
+        }
+        const headObj = githubObject(prObj.head)
+        const headRepoObj = githubObject(headObj?.repo)
+        const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+        if (headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
+          return err({
+            _tag: 'Authorization',
+            message: `Cannot enable auto-merge on PR #${scrubbed.prNumber}: fork pull requests are not eligible.`,
+          })
+        }
+
+        const blockedPaths: string[] = []
+        let nextFilesPath: string | null = `${repoPath}/pulls/${scrubbed.prNumber}/files?per_page=100`
+        let filesPages = 0
+        while (nextFilesPath && filesPages < MAX_STATE_ISSUE_PAGES) {
+          filesPages++
+          const filesRes = await githubRequest('review', nextFilesPath, { signal })
+          if (filesRes._tag === 'Err')
+            return filesRes
+          if (!Array.isArray(filesRes.value.data)) {
+            return err({
+              _tag: 'Permanent',
+              message: `GitHub returned an invalid file list for PR #${scrubbed.prNumber}.`,
+            })
+          }
+          for (const rawFile of filesRes.value.data) {
+            const fileObj = githubObject(rawFile)
+            const filePaths = [
+              typeof fileObj?.filename === 'string' ? fileObj.filename : undefined,
+              typeof fileObj?.previous_filename === 'string' ? fileObj.previous_filename : undefined,
+            ]
+            for (const filePath of filePaths) {
+              if (filePath && isProtectedPath(filePath, options.protectedPaths) && !blockedPaths.includes(filePath))
+                blockedPaths.push(filePath)
+            }
+          }
+          const links = parseGitHubLinkHeader(filesRes.value.linkHeader)
+          nextFilesPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+        }
+        if (nextFilesPath) {
+          return err({
+            _tag: 'Authorization',
+            message: `Cannot enable auto-merge on PR #${scrubbed.prNumber}: pull request exceeds maximum inspectable file pages.`,
+          })
+        }
+        if (blockedPaths.length > 0) {
+          return err({
+            _tag: 'Authorization',
+            message: `Cannot enable auto-merge on PR #${scrubbed.prNumber}: touches protected path(s): ${blockedPaths.join(', ')}.`,
+          })
+        }
+
+        const mergeMethod = scrubbed.mergeMethod ?? 'SQUASH'
+        const gqlRes = await githubGraphql(
+          'review',
+          ENABLE_AUTO_MERGE_MUTATION,
+          { pullRequestId: nodeId, mergeMethod },
+          signal,
+        )
+        if (gqlRes._tag === 'Err')
+          return gqlRes
+
+        return ok({
+          type: 'enable_auto_merge',
+          prNumber: scrubbed.prNumber,
+          mergeMethod,
+          enabled: true,
         })
       }
 
@@ -1073,11 +1440,114 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           return tokenResult
 
         const runGit = options.runGit ?? createDefaultGitRunner(tokenResult.value)
-        const branchName = resolvePatchBranchName(scrubbed.branchName, scrubbed.title, options.jobId)
         const baseBranch = normalizeBaseBranch(options.baseRef)
         const gitName = options.identity?.gitName ?? options.identity?.actorLogin ?? 'pulld[bot]'
         const gitEmail = options.identity?.gitEmail ?? `${gitName.replace(/[^\w.+-]/g, '-')}@users.noreply.github.com`
 
+        const applyCommitAndPush = async (targetBranch: string): Promise<Result<void, TaskFailure>> => {
+          const tempDir = await mkdtemp(join(tmpdir(), 'pulld-patch-'))
+          const patchFile = join(tempDir, 'proposal.patch')
+          try {
+            await writeFile(patchFile, scrubbed.diff, 'utf8')
+            const applied = await runGit(['apply', '--index', patchFile], options.workspaceDir!)
+            if (applied._tag === 'Err')
+              return applied
+          }
+          finally {
+            await rm(tempDir, { recursive: true, force: true }).catch(() => {
+              // Best-effort cleanup of temp patch file.
+            })
+          }
+
+          const committed = await runGit(
+            ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', scrubbed.title],
+            options.workspaceDir!,
+          )
+          if (committed._tag === 'Err')
+            return committed
+
+          const pushed = await runGit(
+            ['push', '--force-with-lease', 'origin', `HEAD:refs/heads/${targetBranch}`],
+            options.workspaceDir!,
+          )
+          if (pushed._tag === 'Err')
+            return pushed
+
+          return ok(undefined)
+        }
+
+        if (scrubbed.targetPrNumber !== undefined && options.allowPushToPrBranch === true) {
+          const prRes = await githubRequest('contents_write', `${repoPath}/pulls/${scrubbed.targetPrNumber}`, { signal })
+          if (prRes._tag === 'Err')
+            return prRes
+          const prObj = githubObject(prRes.value.data)
+          if (!prObj) {
+            return err({
+              _tag: 'Permanent',
+              message: `GitHub returned an invalid pull request payload for PR #${scrubbed.targetPrNumber}.`,
+            })
+          }
+          if (prObj.state !== 'open') {
+            return err({
+              _tag: 'Permanent',
+              message: `Cannot push patch to PR #${scrubbed.targetPrNumber}: pull request is not open.`,
+            })
+          }
+          const headObj = githubObject(prObj.head)
+          const headRepoObj = githubObject(headObj?.repo)
+          const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+          if (headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
+            return err({
+              _tag: 'Authorization',
+              message: `Cannot push patch to PR #${scrubbed.targetPrNumber}: fork pull requests cannot be pushed to.`,
+            })
+          }
+          const headRef = typeof headObj?.ref === 'string' ? headObj.ref.trim() : ''
+          const prBaseObj = githubObject(prObj.base)
+          const prBaseRef = typeof prBaseObj?.ref === 'string' ? normalizeBaseBranch(prBaseObj.ref) : undefined
+          const forbiddenBranches = new Set(
+            ['main', 'master', baseBranch, prBaseRef]
+              .filter((ref): ref is string => Boolean(ref))
+              .map(ref => ref.toLowerCase()),
+          )
+          if (!headRef || headRef.startsWith('-') || headRef.includes('..') || /\s/.test(headRef)) {
+            return err({
+              _tag: 'Authorization',
+              message: `Cannot push patch to PR #${scrubbed.targetPrNumber}: invalid head branch ref.`,
+            })
+          }
+          if (forbiddenBranches.has(headRef.toLowerCase())) {
+            return err({
+              _tag: 'Authorization',
+              message: `Cannot push patch to PR #${scrubbed.targetPrNumber}: refusing to push directly to protected branch "${headRef}".`,
+            })
+          }
+
+          const fetched = await runGit(['fetch', 'origin', headRef], options.workspaceDir)
+          if (fetched._tag === 'Err')
+            return fetched
+
+          const checkout = await runGit(['checkout', '-B', headRef, `origin/${headRef}`], options.workspaceDir)
+          if (checkout._tag === 'Err')
+            return checkout
+
+          const pushedResult = await applyCommitAndPush(headRef)
+          if (pushedResult._tag === 'Err')
+            return pushedResult
+
+          const url = typeof prObj.html_url === 'string' ? prObj.html_url : undefined
+          return ok({
+            type: 'propose_patch',
+            branch: headRef,
+            prNumber: scrubbed.targetPrNumber,
+            ...(url ? { url } : {}),
+            created: false,
+            draft: Boolean(prObj.draft),
+            pushedToPrBranch: true,
+          })
+        }
+
+        const branchName = resolvePatchBranchName(scrubbed.branchName, scrubbed.title, options.jobId)
         const checkoutArgs = options.baseRef
           ? ['checkout', '-B', branchName, options.baseRef]
           : ['checkout', '-B', branchName]
@@ -1085,33 +1555,9 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         if (checkout._tag === 'Err')
           return checkout
 
-        const tempDir = await mkdtemp(join(tmpdir(), 'pulld-patch-'))
-        const patchFile = join(tempDir, 'proposal.patch')
-        try {
-          await writeFile(patchFile, scrubbed.diff, 'utf8')
-          const applied = await runGit(['apply', '--index', patchFile], options.workspaceDir)
-          if (applied._tag === 'Err')
-            return applied
-        }
-        finally {
-          await rm(tempDir, { recursive: true, force: true }).catch(() => {
-            // Best-effort cleanup of temp patch file.
-          })
-        }
-
-        const committed = await runGit(
-          ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', scrubbed.title],
-          options.workspaceDir,
-        )
-        if (committed._tag === 'Err')
-          return committed
-
-        const pushed = await runGit(
-          ['push', '--force-with-lease', 'origin', `HEAD:refs/heads/${branchName}`],
-          options.workspaceDir,
-        )
-        if (pushed._tag === 'Err')
-          return pushed
+        const pushedResult = await applyCommitAndPush(branchName)
+        if (pushedResult._tag === 'Err')
+          return pushedResult
 
         const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         const draft = scrubbed.draft ?? true

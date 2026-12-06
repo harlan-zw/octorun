@@ -15,6 +15,11 @@ import {
   probeAllDrivers,
   selectReadyDriver,
 } from '../src/drivers/index.ts'
+import {
+  clampAllowedOutputsForTrustTier,
+  parseJobSpec,
+  parseSafeOutputProposal,
+} from '../src/protocol.ts'
 import { err, ok } from '../src/types.ts'
 
 interface SpawnCall {
@@ -188,6 +193,90 @@ describe('proposals & prompts', () => {
     const reviewPrompt = buildDriverSystemPrompt(makeJob({ allowedOutputs: ['post_review'] }))
     expect(reviewPrompt).toContain('"findings"')
     expect(reviewPrompt).toContain('Never use em dashes or hyphens as dashes.')
+    expect(reviewPrompt).not.toContain('reply_review_comment:')
+    expect(reviewPrompt).not.toContain('enable_auto_merge:')
+
+    const interactivePrompt = buildDriverSystemPrompt(makeJob({
+      trustTier: 'trusted',
+      trigger: 'review_comment',
+      allowedOutputs: ['reply_review_comment', 'enable_auto_merge'],
+    }))
+    expect(interactivePrompt).toContain('- reply_review_comment: {"type":"reply_review_comment","prNumber":<int>,"commentId":<int>,"body":"<markdown>"}')
+    expect(interactivePrompt).toContain('- enable_auto_merge: {"type":"enable_auto_merge","prNumber":<int>,"mergeMethod":"SQUASH"|"MERGE"|"REBASE"}')
+  })
+
+  it('parses reply_review_comment and enable_auto_merge proposals, enforces trust tier clamping, and accepts new triggers', () => {
+    const validReply = parseSafeOutputProposal({
+      type: 'reply_review_comment',
+      prNumber: 42,
+      commentId: 2_500_000_001,
+      body: 'Applied the guard check.',
+    })
+    expect(validReply).toEqual(ok({
+      type: 'reply_review_comment',
+      prNumber: 42,
+      commentId: 2_500_000_001,
+      body: 'Applied the guard check.',
+    }))
+
+    expect(parseSafeOutputProposal({ type: 'reply_review_comment', prNumber: 0, commentId: 10, body: 'hi' })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'reply_review_comment', prNumber: 42, commentId: -1, body: 'hi' })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'reply_review_comment', prNumber: 42, commentId: 10, body: '   ' })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'reply_review_comment', prNumber: 42, commentId: 10, body: 'a'.repeat(65_537) })._tag).toBe('Err')
+
+    expect(parseSafeOutputProposal({ type: 'enable_auto_merge', prNumber: 42 })).toEqual(ok({
+      type: 'enable_auto_merge',
+      prNumber: 42,
+    }))
+    expect(parseSafeOutputProposal({ type: 'enable_auto_merge', prNumber: 42, mergeMethod: 'SQUASH' })).toEqual(ok({
+      type: 'enable_auto_merge',
+      prNumber: 42,
+      mergeMethod: 'SQUASH',
+    }))
+    expect(parseSafeOutputProposal({ type: 'enable_auto_merge', prNumber: -2 })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'enable_auto_merge', prNumber: 42, mergeMethod: 'FAST_FORWARD' })._tag).toBe('Err')
+
+    expect(clampAllowedOutputsForTrustTier(['comment', 'reply_review_comment', 'enable_auto_merge', 'propose_patch'], 'untrusted')).toEqual([
+      'comment',
+      'reply_review_comment',
+    ])
+    expect(clampAllowedOutputsForTrustTier(['reply_review_comment', 'enable_auto_merge'], 'trusted')).toEqual([
+      'reply_review_comment',
+      'enable_auto_merge',
+    ])
+
+    for (const trigger of ['repair', 'review_comment'] as const) {
+      const parsedJob = parseJobSpec(makeJob({
+        trigger,
+        trustTier: 'trusted',
+        allowedOutputs: ['reply_review_comment', 'enable_auto_merge'],
+      }))
+      expect(parsedJob._tag).toBe('Ok')
+      if (parsedJob._tag === 'Ok')
+        expect(parsedJob.value.trigger).toBe(trigger)
+    }
+  })
+
+  it('extracts reply_review_comment and enable_auto_merge proposals from text and respects allowlist', () => {
+    const text = [
+      '```pulld-proposals',
+      JSON.stringify({
+        proposals: [
+          { type: 'reply_review_comment', prNumber: 42, commentId: 123456, body: 'Good catch, updated.' },
+          { type: 'enable_auto_merge', prNumber: 42, mergeMethod: 'REBASE' },
+          { type: 'enable_auto_merge', prNumber: 42, mergeMethod: 'INVALID' },
+        ],
+      }),
+      '```',
+    ].join('\n')
+
+    expect(extractProposalsFromText(text, ['reply_review_comment'])).toEqual([
+      { type: 'reply_review_comment', prNumber: 42, commentId: 123456, body: 'Good catch, updated.' },
+    ])
+    expect(extractProposalsFromText(text, ['reply_review_comment', 'enable_auto_merge'])).toEqual([
+      { type: 'reply_review_comment', prNumber: 42, commentId: 123456, body: 'Good catch, updated.' },
+      { type: 'enable_auto_merge', prNumber: 42, mergeMethod: 'REBASE' },
+    ])
   })
 
   it('extracts structured post_review proposals with severity/confidence findings and optional worth/visionFit/scopeFit', () => {

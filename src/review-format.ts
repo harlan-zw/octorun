@@ -42,6 +42,12 @@ const OPTIONAL_FOLLOW_UP_PREFIX = /^(?:(?:optional follow-up[.:]|as an optional 
 const REPOSITORY_PATTERN = /^[\w.-]+\/[\w.-]+$/
 const SHA_PATTERN = /^[a-f\d]{6,64}$/i
 const FINDING_MARKER_REGEX = /<!--\s*pulld:finding:([a-f\d]{64})\s*-->/gi
+const REVIEWED_SHA_MARKER_REGEX = /<!--\s*pulld:reviewed-sha:([0-9a-f]{7,40})\s*-->/i
+const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣]\s+\*\*/u
+const LEADING_PULLD_MARKER_REGEX = /^<!--\s*pulld:[^>]+-->$/
+const RESOLVED_HEADER_LINE_REGEX = /^🟢\s+\*\*Fixed in\b/u
+const FINDING_STATUS_LINE_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*(.*)$/u
+const BLOCKS_MERGE_SUFFIX_REGEX = /\s*·\s*blocks merge\b/gi
 
 const SECTION_OVERHEAD = 400
 const FIT_NOTES_RESERVE = 200
@@ -57,6 +63,21 @@ export interface ReviewFooterOptions {
   disclosure?: string
   commitLinkText?: string
   includeMergeNote?: boolean
+  commands?: readonly string[]
+}
+
+export type IssueTriageOutcome = 'ready' | 'needs_info' | 'needs_spec' | 'duplicate'
+
+export interface IssueTriageCommentInput {
+  outcome: IssueTriageOutcome
+  duplicateOf?: number
+  worth?: number
+  ease?: number
+  summary?: string
+  questions?: readonly string[]
+  plan?: string
+  showImplementCheckbox?: boolean
+  disclosure?: string
 }
 
 export interface CanonicalReviewInput {
@@ -225,6 +246,36 @@ export function formatReviewedShaMarker(headSha: string): string {
   return `<!-- pulld:reviewed-sha:${headSha} -->`
 }
 
+/** Extracts the reviewed commit SHA embedded in a canonical overview or thread comment. */
+export function extractReviewedSha(overviewBody: string): string | undefined {
+  const match = REVIEWED_SHA_MARKER_REGEX.exec(overviewBody)
+  return match?.[1]?.toLowerCase()
+}
+
+/** Reads the first visible canonical status line as plain concise text. */
+export function extractStatusHeadline(overviewBody: string): string | undefined {
+  let inFence = false
+  for (const rawLine of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
+    const trimmed = rawLine.trim()
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence || !STATUS_HEADLINE_REGEX.test(trimmed))
+      continue
+    const plain = cleanLine(
+      trimmed
+        .replace(/^[⚪🟢🟠🟣]\s+/u, '')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replaceAll('**', '')
+        .replaceAll('`', '')
+        .replaceAll('~~', ''),
+    )
+    return plain.length > 0 ? plain : undefined
+  }
+  return undefined
+}
+
 /** Extracts all finding fingerprints embedded in a comment body. */
 export function extractFindingFingerprints(body: string): string[] {
   const out: string[] = []
@@ -263,6 +314,13 @@ export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
     parts.push(`\`${model}\``)
   if (options.commitLinkText && options.commitLinkText.trim().length > 0)
     parts.push(options.commitLinkText.trim())
+  if (options.commands && options.commands.length > 0) {
+    for (const rawCommand of options.commands) {
+      const cleaned = cleanLine(rawCommand).replaceAll('`', '')
+      if (cleaned.length > 0)
+        parts.push(`\`${cleaned}\``)
+    }
+  }
   if (options.includeMergeNote !== false)
     parts.push('a person merges')
   return `<sub>${parts.join(' · ')}</sub>`
@@ -621,4 +679,125 @@ export function renderInlineFindingComment(
 /** Header line added when a finding thread is resolved in a commit. */
 export function renderResolvedFindingHeader(repository: string | undefined, commitSha: string): string {
   return statusLine('ready', `Fixed in ${commitLink(repository, commitSha)}`)
+}
+
+/** Prepends the resolved header, strikes through the original finding summary, and strips `blocks merge`. */
+export function renderResolvedThreadBody(existingBody: string, commitSha: string, repository?: string): string {
+  const header = renderResolvedFindingHeader(repository, commitSha)
+  const rawLines = existingBody.replaceAll('\r\n', '\n').split('\n')
+
+  const leadingMarkers: string[] = []
+  let idx = 0
+  while (idx < rawLines.length && LEADING_PULLD_MARKER_REGEX.test(rawLines[idx]!.trim())) {
+    leadingMarkers.push(rawLines[idx]!)
+    idx++
+  }
+
+  while (idx < rawLines.length && rawLines[idx]!.trim() === '')
+    idx++
+
+  if (idx < rawLines.length && RESOLVED_HEADER_LINE_REGEX.test(rawLines[idx]!.trim())) {
+    idx++
+    while (idx < rawLines.length && rawLines[idx]!.trim() === '')
+      idx++
+  }
+
+  const remaining = rawLines.slice(idx)
+  let inFence = false
+  let transformedHeadline = false
+  const bodyLines = remaining.map((line) => {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence
+      return line
+    }
+    if (inFence || transformedHeadline)
+      return line
+    const match = FINDING_STATUS_LINE_REGEX.exec(trimmed)
+    if (match?.[1]) {
+      transformedHeadline = true
+      const rest = (match[2] ?? '').replaceAll(BLOCKS_MERGE_SUFFIX_REGEX, '')
+      return `~~${match[1].trim()}~~${rest}`
+    }
+    if (trimmed.startsWith('~~')) {
+      transformedHeadline = true
+      return line.replaceAll(BLOCKS_MERGE_SUFFIX_REGEX, '')
+    }
+    return line
+  })
+
+  while (bodyLines.length > 0 && bodyLines[0]!.trim() === '')
+    bodyLines.shift()
+
+  return [
+    ...leadingMarkers,
+    header,
+    ...(bodyLines.length > 0 ? ['', ...bodyLines] : []),
+  ].join('\n')
+}
+
+function formatFiveScale(label: string, value: number | undefined): string | undefined {
+  if (value === undefined || !Number.isFinite(value))
+    return undefined
+  const clamped = Math.max(0, Math.min(5, Math.round(value)))
+  return `${label} ${clamped}/5`
+}
+
+/** Renders a concise canonical issue triage comment with optional questions, collapsed plan, and action checkbox. */
+export function renderIssueTriageComment(input: IssueTriageCommentInput): string {
+  const detail = joinDetail(formatFiveScale('worth', input.worth), formatFiveScale('ease', input.ease))
+  let status: string
+  switch (input.outcome) {
+    case 'ready':
+      status = statusLine('ready', 'Ready', detail)
+      break
+    case 'needs_info':
+      status = statusLine('act', 'Needs info', detail)
+      break
+    case 'needs_spec':
+      status = statusLine('work', 'Needs spec', detail)
+      break
+    case 'duplicate': {
+      const hasValidDuplicate = input.duplicateOf !== undefined && Number.isSafeInteger(input.duplicateOf) && input.duplicateOf > 0
+      status = statusLine('work', hasValidDuplicate ? `Duplicate of #${input.duplicateOf}` : 'Duplicate', detail)
+      break
+    }
+  }
+
+  const lines: string[] = [status]
+
+  const cleanedSummary = input.summary ? cleanText(input.summary) : ''
+  if (cleanedSummary)
+    lines.push('', cleanedSummary)
+
+  const cleanedQuestions = (input.questions ?? [])
+    .map(cleanLine)
+    .filter(question => question.length > 0)
+  if (cleanedQuestions.length > 0)
+    lines.push('', ...cleanedQuestions.map(question => `- ${question}`))
+
+  const cleanedPlan = input.plan ? cleanText(input.plan) : ''
+  if (cleanedPlan) {
+    lines.push(
+      '',
+      '<details><summary><b>Implementation plan</b></summary>',
+      '',
+      cleanedPlan,
+      '',
+      '</details>',
+    )
+  }
+
+  if (input.showImplementCheckbox)
+    lines.push('', '- [ ] Implement this plan <!-- pulld:action:implement-plan -->')
+
+  lines.push(
+    '',
+    formatReviewFooter({
+      ...(input.disclosure ? { disclosure: input.disclosure } : {}),
+      includeMergeNote: false,
+    }),
+  )
+
+  return lines.join('\n')
 }

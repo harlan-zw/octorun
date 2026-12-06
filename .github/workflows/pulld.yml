@@ -1,0 +1,127 @@
+name: Pulld
+
+on:
+  workflow_call:
+    inputs:
+      relay-url:
+        description: Optional URL of the Pulld relay Worker (defaults to repository or organization variable PULLD_RELAY_URL).
+        required: false
+        default: ''
+        type: string
+      agent:
+        description: Agent backend (auto, claude, codex, agy, or opencode).
+        required: false
+        default: auto
+        type: string
+      model:
+        description: Optional explicit model override.
+        required: false
+        default: ''
+        type: string
+      verify:
+        description: Optional shell command run in-runner to verify agent patches before publishing.
+        required: false
+        default: ''
+        type: string
+      priority:
+        description: Scheduling priority from -1000 to 1000 (higher claimed first; default 0).
+        required: false
+        default: 0
+        type: number
+      state-key:
+        description: Optional GitHub Issue state key for cross-run memory (empty or none to disable).
+        required: false
+        default: ''
+        type: string
+      inline-follow-ups:
+        description: Post inline code threads for non-blocking follow-ups (default false so required thread resolution never blocks merge).
+        required: false
+        default: false
+        type: boolean
+      allow-push-to-pr-branch:
+        description: Allow propose_patch with targetPrNumber to push verified commits directly to same-repo PR head branches.
+        required: false
+        default: false
+        type: boolean
+      post-working-comment:
+        description: Show a live Reviewing status placeholder on pull request reviews while running.
+        required: false
+        default: true
+        type: boolean
+      wait-for-daemon:
+        description: Seconds to wait for an online daemon before exiting neutrally.
+        required: false
+        default: 30
+        type: number
+      app-id:
+        description: Optional GitHub App ID for bot-attributed publishing.
+        required: false
+        default: ''
+        type: string
+      bot-name:
+        description: Optional git commit author and bot display name.
+        required: false
+        default: ''
+        type: string
+      bot-email:
+        description: Optional git commit author email.
+        required: false
+        default: ''
+        type: string
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+    secrets:
+      app-private-key:
+        description: Optional GitHub App PEM private key for bot-attributed publishing.
+        required: false
+      github-token:
+        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        required: false
+
+jobs:
+  pulld:
+    if: ${{ (inputs.relay-url != '' || vars.PULLD_RELAY_URL != '') && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Ensure bubblewrap for isolated verify
+        if: ${{ inputs.verify != '' }}
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+          fi
+      - name: Run Pulld Action
+        uses: harlan-zw/pulld@main
+        with:
+          relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
+          agent: ${{ inputs.agent }}
+          model: ${{ inputs.model }}
+          trust-tier: ${{ (github.event_name == 'pull_request_review_comment' && github.event.pull_request.head.repo.full_name != github.repository) && 'untrusted' || 'trusted' }}
+          verify: ${{ inputs.verify }}
+          priority: ${{ inputs.priority }}
+          state-key: ${{ inputs.state-key }}
+          inline-follow-ups: ${{ inputs.inline-follow-ups }}
+          allow-push-to-pr-branch: ${{ inputs.allow-push-to-pr-branch }}
+          post-working-comment: ${{ inputs.post-working-comment }}
+          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
+          app-id: ${{ inputs.app-id }}
+          app-private-key: ${{ secrets.app-private-key }}
+          bot-name: ${{ inputs.bot-name }}
+          bot-email: ${{ inputs.bot-email }}
+          oidc-audience: ${{ inputs.oidc-audience }}
+          github-token: ${{ secrets.github-token || github.token }}
