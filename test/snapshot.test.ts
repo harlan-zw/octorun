@@ -120,6 +120,9 @@ describe('buildStrippedSnapshot', () => {
 
     expect(isStrippedSnapshotPath('.claude/settings.json')).toBe(true)
     expect(isStrippedSnapshotPath('packages/a/.env.production')).toBe(true)
+    expect(isStrippedSnapshotPath('layers/saas/migrations/20261201_init/snapshot.json')).toBe(true)
+    expect(isStrippedSnapshotPath('migrations/meta/0001_snapshot.json')).toBe(true)
+    expect(isStrippedSnapshotPath('layers/saas/migrations/20261201_init/migration.sql')).toBe(false)
     expect(isStrippedSnapshotPath('src/index.ts')).toBe(false)
   })
 
@@ -178,6 +181,22 @@ describe('buildStrippedSnapshot', () => {
     expect(result._tag).toBe('Err')
     if (result._tag === 'Err')
       expect(result.error._tag).toBe('Capacity')
+  })
+
+  it('strips Drizzle migration snapshot.json files while keeping SQL migrations', async () => {
+    const workspace = await makeTempDir('pulld-snap-drizzle-')
+    await mkdir(join(workspace, 'layers/saas/migrations/20261201_init'), { recursive: true })
+    await writeFile(join(workspace, 'layers/saas/migrations/20261201_init/snapshot.json'), '{"tables":{}}', 'utf8')
+    await writeFile(join(workspace, 'layers/saas/migrations/20261201_init/migration.sql'), 'CREATE TABLE t (id INT);', 'utf8')
+
+    const result = await buildStrippedSnapshot({ workspaceDir: workspace })
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+    const entries = await listTarEntries(result.value.archive)
+    expect(entries).toContain('layers/saas/migrations/20261201_init/migration.sql')
+    expect(entries).not.toContain('layers/saas/migrations/20261201_init/snapshot.json')
+    expect(result.value.strippedFiles).toContain('layers/saas/migrations/20261201_init/snapshot.json')
   })
 
   it('skips binary media assets and oversized individual files while preserving code files', async () => {
