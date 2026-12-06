@@ -73,6 +73,7 @@ describe('parseRepoPulldConfigYaml', () => {
       '  - src/auth/**',
       '  - relay/**',
       '  - src/auth/**',
+      'aiPolicyUrl: https://harlanzw.com/blog/ai-in-open-source',
       'labels:',
       '  ready: ship-it',
     ].join('\n'))
@@ -90,6 +91,7 @@ describe('parseRepoPulldConfigYaml', () => {
       expect(parsed.value.agent).toBe('codex')
       expect(parsed.value.model).toBe('gpt-5-codex')
       expect(parsed.value.protectedPaths).toEqual(['src/auth/**', 'relay/**'])
+      expect(parsed.value.aiPolicyUrl).toBe('https://harlanzw.com/blog/ai-in-open-source')
     }
   })
 
@@ -108,6 +110,12 @@ describe('parseRepoPulldConfigYaml', () => {
     expect(parseRepoPulldConfigYaml('prConformance:\n  authors: [""]')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('prConformance:\n  authors: ["bad\\u0000user"]')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('prConformance:\n  unknownKey: true')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('aiPolicyUrl: http://harlanzw.com/blog/ai-in-open-source')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('aiPolicyUrl: javascript:alert(1)')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('aiPolicyUrl: "https://harlanzw.com/blog (bad)"')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('aiPolicyUrl: "https://harlanzw.com/blog[bad]"')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('aiPolicyUrl: "https://user:pass@harlanzw.com/blog"')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('aiPolicyUrl: 123')._tag).toBe('Err')
 
     const withAuthors = parseRepoPulldConfigYaml([
       'prConformance:',

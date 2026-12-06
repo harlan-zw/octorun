@@ -114,6 +114,10 @@ inputs:
     description: Built-in automation routine name (ci-review, dependency-updates, stale-prs, custom) for zero-token gating.
     required: false
     default: ''
+  ai-policy-url:
+    description: Optional HTTPS URL to an AI open-source policy linked in Pulld comment footers.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -153,6 +157,7 @@ runs:
         INPUT_POST_WORKING_COMMENT: ${{ inputs.post-working-comment }}
         INPUT_AUTOMATION_SCRIPT: ${{ inputs.automation-script }}
         INPUT_ROUTINE: ${{ inputs.routine }}
+        INPUT_AI_POLICY_URL: ${{ inputs.ai-policy-url }}
       run: |
         set -euo pipefail
         node "${ACTION_PATH}/dist/action.mjs"

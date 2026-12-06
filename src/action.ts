@@ -152,6 +152,7 @@ export interface RunActionOptions {
   eventName?: string
   eventPayload?: JsonObject
   runUrl?: string
+  aiPolicyUrl?: string
   automationScript?: string
   routine?: string
   protectedPaths?: readonly string[]
@@ -923,6 +924,8 @@ function renderWorkingStatusComment(input: {
   statusText: string
   lastReviewedSha?: string
   previousHeadline?: string
+  runUrl?: string
+  policyUrl?: string
   disclosure?: string
 }): string {
   const lines: string[] = [
@@ -935,6 +938,8 @@ function renderWorkingStatusComment(input: {
   lines.push(
     '',
     formatReviewFooter({
+      ...(input.runUrl ? { runUrl: input.runUrl } : {}),
+      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
       ...(input.disclosure ? { disclosure: input.disclosure } : {}),
       includeMergeNote: false,
     }),
@@ -952,11 +957,15 @@ function renderDeterministicCommandReply(
     inlineFollowUps: boolean
     allowPushToPrBranch: boolean
     protectedPaths?: readonly string[]
+    runUrl?: string
+    policyUrl?: string
     disclosure?: string
   },
 ): string {
   const footer = formatReviewFooter({
     disclosure: details.disclosure ?? 'pulld command response',
+    ...(details.runUrl ? { runUrl: details.runUrl } : {}),
+    ...(details.policyUrl ? { policyUrl: details.policyUrl } : {}),
     includeMergeNote: false,
   })
 
@@ -1832,6 +1841,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   ])]
   const effectiveProtectedPaths = mergedProtectedPaths.length > 0 ? mergedProtectedPaths : undefined
   const effectivePostWorkingComment = options.postWorkingComment !== false
+  const safeRunUrl = sanitizeHttpsRunUrl(options.runUrl)
+  const effectivePolicyUrl = options.aiPolicyUrl?.trim() || repoConfig.aiPolicyUrl || undefined
 
   const jobId = `job-${randomUUID().replace(/-/g, '').slice(0, 16)}`
   const normalizedEventName = options.eventName?.trim().toLowerCase()
@@ -1970,7 +1981,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             const posted = await githubRest('comment', `${repoPath}/issues/${commentTargetNumber}/comments`, {
               method: 'POST',
               body: {
-                body: `${filedLine}\n\n${formatReviewFooter({ disclosure: options.identity?.disclosure ?? 'pulld interactive control', includeMergeNote: false })}`,
+                body: `${filedLine}\n\n${formatReviewFooter({
+                  disclosure: options.identity?.disclosure ?? 'pulld interactive control',
+                  ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+                  ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
+                  includeMergeNote: false,
+                })}`,
               },
             })
             if (posted._tag === 'Ok') {
@@ -2003,7 +2019,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           dismissedMarker,
           '⚪ **Dismissed** · finding suppressed on future runs.',
           '',
-          formatReviewFooter({ disclosure: options.identity?.disclosure ?? 'pulld interactive control', includeMergeNote: false }),
+          formatReviewFooter({
+            disclosure: options.identity?.disclosure ?? 'pulld interactive control',
+            ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+            ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
+            includeMergeNote: false,
+          }),
         ].join('\n')
         const publishedItems: PublishedOutput[] = []
         if (hasGitHubAuth && commentTargetNumber !== undefined && !options.dryRun) {
@@ -2040,7 +2061,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           const posted = await githubRest('comment', `${repoPath}/issues/${commentTargetNumber}/comments`, {
             method: 'POST',
             body: {
-              body: `${ackText}\n\n${formatReviewFooter({ disclosure: options.identity?.disclosure ?? 'pulld interactive control', includeMergeNote: false })}`,
+              body: `${ackText}\n\n${formatReviewFooter({
+                disclosure: options.identity?.disclosure ?? 'pulld interactive control',
+                ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+                ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
+                includeMergeNote: false,
+              })}`,
             },
           })
           if (posted._tag === 'Err')
@@ -2097,6 +2123,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             inlineFollowUps: effectiveInlineFollowUps,
             allowPushToPrBranch: effectiveAllowPushToPrBranch,
             ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+            ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+            ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
             ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
           })
           const deterministicPublished: PublishedOutput[] = []
@@ -2496,7 +2524,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
-  const safeRunUrl = sanitizeHttpsRunUrl(options.runUrl)
   let mergeRiskFloor: MergeRiskFloorResult | undefined
   let effectiveModelTier: ModelTier | undefined
   let allowedPrConformanceAuthors: readonly string[] | undefined
@@ -2714,6 +2741,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(lastReviewedSha ? { lastReviewedSha } : {}),
         prNumber: effectivePrNumber,
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+        ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(previousHeadline ? { previousHeadline } : {}),
         ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
       })
@@ -2776,6 +2804,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       statusText,
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
       ...(previousHeadline ? { previousHeadline } : {}),
+      ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+      ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
       ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
     })
     const patched = await githubRest('comment', `${repoPath}/issues/comments/${workingCommentId}`, {
@@ -3417,6 +3447,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(backend ? { backend } : {}),
         ...(model ? { model } : {}),
         ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
+        ...(effectivePolicyUrl ? { policyUrl: effectivePolicyUrl } : {}),
         ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
         inlineFollowUps: effectiveInlineFollowUps,
         allowPushToPrBranch: effectiveAllowPushToPrBranch,
@@ -3816,6 +3847,7 @@ export async function runActionFromEnv(
   const serverUrl = env.GITHUB_SERVER_URL?.trim().replace(/\/+$/, '')
   const runId = env.GITHUB_RUN_ID?.trim()
   const runUrl = overrides.runUrl ?? (serverUrl && repository.trim() && runId ? `${serverUrl}/${repository.trim()}/actions/runs/${runId}` : undefined)
+  const aiPolicyUrl = overrides.aiPolicyUrl ?? (env.INPUT_AI_POLICY_URL?.trim() || env.PULLD_AI_POLICY_URL?.trim() || undefined)
 
   let priority = overrides.priority
   const rawPriority = env.INPUT_PRIORITY?.trim()
@@ -3927,6 +3959,7 @@ export async function runActionFromEnv(
     ...(eventName ? { eventName } : {}),
     ...(eventPayload ? { eventPayload } : {}),
     ...(runUrl ? { runUrl } : {}),
+    ...(aiPolicyUrl ? { aiPolicyUrl } : {}),
     ...(automationScript ? { automationScript } : {}),
     ...(routine ? { routine } : {}),
     ...(baseRef ? { baseRef } : {}),

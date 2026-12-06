@@ -98,6 +98,11 @@ on:
         required: false
         default: ''
         type: string
+      ai-policy-url:
+        description: Optional HTTPS URL to an AI open-source policy linked in Pulld comment footers (defaults to repository or organization variable PULLD_AI_POLICY_URL).
+        required: false
+        default: ''
+        type: string
     secrets:
       app-private-key:
         description: Optional GitHub App PEM private key for bot-attributed publishing.
@@ -334,4 +339,5 @@ jobs:
           bot-email: ${{ inputs.bot-email }}
           oidc-audience: ${{ inputs.oidc-audience }}
           metadata-json: ${{ inputs.metadata-json }}
+          ai-policy-url: ${{ inputs.ai-policy-url || vars.PULLD_AI_POLICY_URL }}
           github-token: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}

@@ -67,6 +67,8 @@ export interface SafePublisherOptions {
   model?: string
   /** Optional HTTPS GitHub Actions run URL linked in review comment footers. */
   runUrl?: string
+  /** Optional HTTPS AI policy URL linked in comment footers. */
+  policyUrl?: string
   /** Allowed GitHub author logins for `update_pr` PR conformance edits (required when publishing `update_pr`). */
   allowedPrConformanceAuthors?: readonly string[]
   idempotencyKey?: string
@@ -582,6 +584,7 @@ function applyFooterCommands(
     backend?: string
     model?: string
     runUrl?: string
+    policyUrl?: string
     disclosure?: string
     commands?: readonly string[]
   },
@@ -592,12 +595,14 @@ function applyFooterCommands(
     ...(options.backend ? { backend: options.backend } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
     ...(options.disclosure ? { disclosure: options.disclosure } : {}),
   })
   const footerWithCommands = formatReviewFooter({
     ...(options.backend ? { backend: options.backend } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+    ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
     ...(options.disclosure ? { disclosure: options.disclosure } : {}),
     commands: options.commands,
   })
@@ -1021,6 +1026,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               ...(options.backend ? { backend: options.backend } : {}),
               ...(options.model ? { model: options.model } : {}),
               ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+              ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
               ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
               ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
               showControls: options.showControls ?? true,
@@ -1036,12 +1042,14 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               ...(options.backend ? { backend: options.backend } : {}),
               ...(options.model ? { model: options.model } : {}),
               ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+              ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
               ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
             })
         const overviewBody = applyFooterCommands(renderedOverviewBody, {
           ...(options.backend ? { backend: options.backend } : {}),
           ...(options.model ? { model: options.model } : {}),
           ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+          ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
           ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
           ...(options.commands ? { commands: options.commands } : {}),
         })
@@ -1549,6 +1557,8 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           ...(scrubbed.questions !== undefined ? { questions: scrubbed.questions } : {}),
           ...(scrubbed.plan !== undefined ? { plan: scrubbed.plan } : {}),
           ...(effectiveOutcome === 'ready' && scrubbed.showImplementCheckbox !== undefined ? { showImplementCheckbox: scrubbed.showImplementCheckbox } : {}),
+          ...(options.runUrl ? { runUrl: options.runUrl } : {}),
+          ...(options.policyUrl ? { policyUrl: options.policyUrl } : {}),
           ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
         })
         const body = `${triageMarker}\n${rendered}`

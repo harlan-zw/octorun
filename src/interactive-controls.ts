@@ -24,6 +24,7 @@ export interface WorkingReviewCommentInput {
   lastReviewedSha?: string
   prNumber: number
   runUrl?: string
+  policyUrl?: string
   previousHeadline?: string
   disclosure?: string
 }
@@ -203,6 +204,7 @@ export function renderWorkingReviewComment(input: WorkingReviewCommentInput): st
   lines.push(
     '',
     formatReviewFooter({
+      ...(input.policyUrl ? { policyUrl: input.policyUrl } : {}),
       ...(input.disclosure ? { disclosure: input.disclosure } : {}),
       includeMergeNote: false,
     }),
