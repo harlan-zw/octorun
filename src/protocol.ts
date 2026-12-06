@@ -16,7 +16,7 @@ export const MAX_PROMPT_CHARS = 200_000
 export const MAX_VERIFY_OUTPUT_CHARS = 32_000
 
 export type TrustTier = 'untrusted' | 'trusted'
-export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue'
+export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue' | 'update_pr'
 export type JobTrigger = 'pr_review' | 'issue_comment' | 'review_comment' | 'issue_opened' | 'ci_failure' | 'repair' | 'schedule' | 'post_release' | 'manual'
 export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
 export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
@@ -24,7 +24,7 @@ export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
 export type JobState = 'queued' | 'running' | JobTerminalStatus
 
 export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
-export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge', 'triage_issue'])
+export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge', 'triage_issue', 'update_pr'])
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'review_comment', 'issue_opened', 'ci_failure', 'repair', 'schedule', 'post_release', 'manual'])
 export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
 export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
@@ -167,6 +167,12 @@ export type SafeOutputProposal
     plan?: string
     labels?: string[]
     showImplementCheckbox?: boolean
+  }
+  | {
+    type: 'update_pr'
+    prNumber: number
+    title?: string
+    body?: string
   }
 
 export type JobEventPayload
@@ -681,6 +687,30 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         ...(plan !== undefined ? { plan } : {}),
         ...(labels !== undefined ? { labels } : {}),
         ...(raw.showImplementCheckbox !== undefined ? { showImplementCheckbox: raw.showImplementCheckbox } : {}),
+      })
+    }
+    case 'update_pr': {
+      if (!isPositiveInt(raw.prNumber))
+        return err({ _tag: 'Configuration', message: 'update_pr requires a positive prNumber.' })
+      let title: string | undefined
+      if (raw.title !== undefined) {
+        if (!isNonEmptyString(raw.title, 256) || /[\r\n\0]/.test(raw.title))
+          return err({ _tag: 'Configuration', message: 'update_pr title must be a single-line non-empty string up to 256 chars.' })
+        title = raw.title.trim()
+      }
+      let body: string | undefined
+      if (raw.body !== undefined) {
+        if (!isNonEmptyString(raw.body, 65_536))
+          return err({ _tag: 'Configuration', message: 'update_pr body must be a non-empty string up to 65536 chars.' })
+        body = raw.body
+      }
+      if (title === undefined && body === undefined)
+        return err({ _tag: 'Configuration', message: 'update_pr requires at least one of title or body.' })
+      return ok({
+        type: 'update_pr',
+        prNumber: raw.prNumber,
+        ...(title !== undefined ? { title } : {}),
+        ...(body !== undefined ? { body } : {}),
       })
     }
     default:

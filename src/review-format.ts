@@ -69,6 +69,7 @@ const FOLLOW_UP_GROUPS: readonly ReviewFindingScope[] = ['change', 'existing', '
 export interface ReviewFooterOptions {
   backend?: string
   model?: string
+  runUrl?: string
   disclosure?: string
   commitLinkText?: string
   includeMergeNote?: boolean
@@ -109,6 +110,7 @@ export interface CanonicalReviewInput {
   summaryNote?: string
   backend?: string
   model?: string
+  runUrl?: string
   disclosure?: string
   previousFixedSummaries?: readonly string[]
   showControls?: boolean
@@ -124,6 +126,7 @@ export interface LegacyReviewInput {
   comments?: readonly ReviewCommentItem[]
   backend?: string
   model?: string
+  runUrl?: string
   disclosure?: string
 }
 
@@ -444,6 +447,25 @@ function cleanDisclosureText(disclosure: string | undefined): string {
   return cleanLine(text)
 }
 
+function sanitizeRunUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl)
+    return null
+  const trimmed = rawUrl.trim()
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed.startsWith('https://') || /[\u0000-\u001F\u007F\s()[\]<>]/.test(trimmed))
+    return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  }
+  catch {
+    return null
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.length === 0 || parsed.username.length > 0 || parsed.password.length > 0)
+    return null
+  return trimmed
+}
+
 /** Single subtle `<sub>` footer line at the bottom of a review comment or card. */
 export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
   const base = cleanDisclosureText(options.disclosure) || 'pulld automated review'
@@ -454,6 +476,9 @@ export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
     parts.push(`\`${backend}\``)
   if (model)
     parts.push(`\`${model}\``)
+  const safeRunUrl = sanitizeRunUrl(options.runUrl)
+  if (safeRunUrl)
+    parts.push(`[logs](${safeRunUrl})`)
   if (options.commitLinkText && options.commitLinkText.trim().length > 0)
     parts.push(options.commitLinkText.trim())
   if (options.commands && options.commands.length > 0) {
@@ -695,6 +720,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
   const footer = formatReviewFooter({
     ...(input.backend ? { backend: input.backend } : {}),
     ...(input.model ? { model: input.model } : {}),
+    ...(input.runUrl ? { runUrl: input.runUrl } : {}),
     ...(input.disclosure ? { disclosure: input.disclosure } : {}),
   })
 
@@ -775,6 +801,7 @@ export function renderLegacyReviewComment(input: LegacyReviewInput): string {
   const footer = formatReviewFooter({
     ...(input.backend ? { backend: input.backend } : {}),
     ...(input.model ? { model: input.model } : {}),
+    ...(input.runUrl ? { runUrl: input.runUrl } : {}),
     ...(input.disclosure ? { disclosure: input.disclosure } : {}),
   })
 

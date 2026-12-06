@@ -2,7 +2,7 @@ import type { AgentDriver, DriverRunContext, VerifyFeedback } from '../src/drive
 import type { DaemonProfile, PulldPlugin } from '../src/profile.ts'
 import type { DaemonToRelayFrame, JobSpec, RelayToDaemonFrame } from '../src/protocol.ts'
 import { describe, expect, it, vi } from 'vitest'
-import { startPulldDaemon } from '../src/daemon.ts'
+import { startPulldDaemon, stripSandboxPathsFromSummary } from '../src/daemon.ts'
 import { DEFAULT_DAEMON_PROFILE, definePulldPlugin } from '../src/profile.ts'
 import { err, ok } from '../src/types.ts'
 
@@ -631,5 +631,80 @@ describe('startPulldDaemon', () => {
     })
     expect(invalidEnvTier).toEqual({ claimedModel: undefined, driverModel: undefined })
     expect(logs.some(line => line.includes('Invalid model tier'))).toBe(true)
+  })
+
+  it('strips sandbox workspace and root temp path prefixes from agent.log summaries before emitting over relay', async () => {
+    expect(stripSandboxPathsFromSummary(
+      'Read: /tmp/pulld-job-QlTxWk/workspace/src/action.ts',
+      '/tmp/pulld-job-QlTxWk/workspace',
+    )).toBe('Read: src/action.ts')
+    expect(stripSandboxPathsFromSummary(
+      'Glob: /tmp/pulld-job-QlTxWk/workspace and /tmp/pulld-job-QlTxWk/agent-config/hooks.json',
+      '/tmp/pulld-job-QlTxWk/workspace',
+    )).toBe('Glob: . and agent-config/hooks.json')
+
+    const sockets: MockWebSocket[] = []
+    const driver: AgentDriver = {
+      id: 'claude',
+      probe: async () => ({ kind: 'claude', id: 'claude', ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        ctx.onEvent({
+          type: 'agent.log',
+          stream: 'tool',
+          summary: `Read: ${ctx.sandbox.workspaceDir}/src/action.ts`,
+        })
+        ctx.onEvent({
+          type: 'agent.log',
+          stream: 'tool',
+          summary: `Glob: ${ctx.sandbox.workspaceDir}`,
+        })
+        return ok({ finalText: '', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    }
+
+    const handle = startPulldDaemon({
+      relayUrl: 'http://localhost:8787',
+      token: 'tok',
+      daemonId: 'daemon-strip-paths',
+      profile: DEFAULT_DAEMON_PROFILE,
+      drivers: [driver],
+      createWebSocket: (url) => {
+        const ws = new MockWebSocket(url)
+        sockets.push(ws)
+        return ws as unknown as WebSocket
+      },
+    })
+
+    try {
+      const ws = sockets[0]!
+      ws.open()
+      await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+
+      ws.receiveFromRelay({
+        _tag: 'JobAssign',
+        job: makeJob({ id: 'job-strip-01', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      })
+
+      await waitFor(() =>
+        ws.sentFrames.some(
+          f => f._tag === 'DaemonEvent' && f.jobId === 'job-strip-01' && f.event.type === 'job.completed',
+        ),
+      )
+
+      const logSummaries = ws.sentFrames
+        .filter((f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+          f._tag === 'DaemonEvent' && f.jobId === 'job-strip-01' && f.event.type === 'agent.log',
+        )
+        .map(f => f.event.type === 'agent.log' ? f.event.summary : '')
+
+      expect(logSummaries).toEqual([
+        'Read: src/action.ts',
+        'Glob: .',
+      ])
+    }
+    finally {
+      await handle.stop()
+    }
   })
 })

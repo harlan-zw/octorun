@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { clampAllowedOutputsForTrustTier, parseJobSpec } from '../src/protocol.ts'
+import { buildDriverSystemPrompt, extractProposalsFromText } from '../src/drivers/proposals.ts'
+import {
+  clampAllowedOutputsForTrustTier,
+  parseJobSpec,
+  parseSafeOutputProposal,
+  UNTRUSTED_ALLOWED_OUTPUTS,
+} from '../src/protocol.ts'
 
 function baseJob(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -53,13 +59,81 @@ describe('parseJobSpec', () => {
     }
   })
 
-  it('clamps allowed outputs for untrusted jobs', () => {
-    expect(clampAllowedOutputsForTrustTier(['post_review', 'propose_patch', 'enable_auto_merge'], 'untrusted')).toEqual([
+  it('clamps allowed outputs for untrusted jobs including update_pr', () => {
+    expect(UNTRUSTED_ALLOWED_OUTPUTS).not.toContain('update_pr')
+    expect(clampAllowedOutputsForTrustTier(['post_review', 'propose_patch', 'enable_auto_merge', 'update_pr'], 'untrusted')).toEqual([
       'post_review',
     ])
-    expect(clampAllowedOutputsForTrustTier(['post_review', 'propose_patch'], 'trusted')).toEqual([
+    expect(clampAllowedOutputsForTrustTier(['post_review', 'propose_patch', 'update_pr'], 'trusted')).toEqual([
       'post_review',
       'propose_patch',
+      'update_pr',
+    ])
+  })
+
+  it('validates update_pr proposals and documents update_pr in driver system prompts', () => {
+    const titleOnly = parseSafeOutputProposal({
+      type: 'update_pr',
+      prNumber: 42,
+      title: '  feat(conformance): enforce PR title rules  ',
+    })
+    expect(titleOnly).toEqual({
+      _tag: 'Ok',
+      value: {
+        type: 'update_pr',
+        prNumber: 42,
+        title: 'feat(conformance): enforce PR title rules',
+      },
+    })
+
+    const bodyOnly = parseSafeOutputProposal({
+      type: 'update_pr',
+      prNumber: 42,
+      body: '### 📚 Description\n\nFixes PR conformance checks.',
+    })
+    expect(bodyOnly).toEqual({
+      _tag: 'Ok',
+      value: {
+        type: 'update_pr',
+        prNumber: 42,
+        body: '### 📚 Description\n\nFixes PR conformance checks.',
+      },
+    })
+
+    const both = parseSafeOutputProposal({
+      type: 'update_pr',
+      prNumber: 42,
+      title: 'fix: clean title',
+      body: 'Updated body',
+    })
+    expect(both._tag).toBe('Ok')
+
+    for (const invalid of [
+      { type: 'update_pr', prNumber: 0, title: 'fix: bad prNumber' },
+      { type: 'update_pr', prNumber: 42 },
+      { type: 'update_pr', prNumber: 42, title: '   ' },
+      { type: 'update_pr', prNumber: 42, title: 'line1\nline2' },
+      { type: 'update_pr', prNumber: 42, title: 'a'.repeat(257) },
+      { type: 'update_pr', prNumber: 42, body: '   ' },
+      { type: 'update_pr', prNumber: 42, body: 'b'.repeat(65_537) },
+    ]) {
+      const parsed = parseSafeOutputProposal(invalid)
+      expect(parsed._tag, JSON.stringify(invalid)).toBe('Err')
+    }
+
+    const jobResult = parseJobSpec(baseJob({ allowedOutputs: ['post_review', 'update_pr'] }))
+    expect(jobResult._tag).toBe('Ok')
+    if (jobResult._tag === 'Ok') {
+      const prompt = buildDriverSystemPrompt(jobResult.value)
+      expect(prompt).toContain('- update_pr: {"type":"update_pr","prNumber":<int>')
+    }
+
+    const extracted = extractProposalsFromText(
+      '```pulld-proposals\n{"proposals":[{"type":"update_pr","prNumber":12,"title":"fix: valid title"}]}\n```',
+      ['post_review', 'update_pr'],
+    )
+    expect(extracted).toEqual([
+      { type: 'update_pr', prNumber: 12, title: 'fix: valid title' },
     ])
   })
 })

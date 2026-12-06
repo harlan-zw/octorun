@@ -26,6 +26,8 @@ const MAX_VERIFY_CHARS = 1024
 const MAX_REVIEW_PROMPT_CHARS = 32_768
 const MAX_MODEL_CHARS = 128
 const MAX_PROTECTED_PATHS = 200
+const MAX_PR_CONFORMANCE_AUTHORS = 100
+const MAX_AUTHOR_CHARS = 128
 const MAX_CELL_CHARS = 240
 const MARKER_FRAGMENT_PATTERN = /<!--|-->/g
 
@@ -36,6 +38,7 @@ export interface RepoPulldConfig {
   inlineFollowUps?: boolean
   allowPushToPrBranch?: boolean
   autoMerge?: boolean
+  prConformance?: boolean | { authors?: string[] }
   agent?: AgentBackend
   model?: string
   protectedPaths?: string[]
@@ -144,6 +147,40 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     autoMerge = raw.autoMerge
   }
 
+  let prConformance: boolean | { authors?: string[] } | undefined
+  if (raw.prConformance !== undefined) {
+    if (typeof raw.prConformance === 'boolean') {
+      prConformance = raw.prConformance
+    }
+    else if (isPlainObject(raw.prConformance)) {
+      const allowedKeys = new Set(['authors'])
+      for (const key of Object.keys(raw.prConformance)) {
+        if (!allowedKeys.has(key))
+          return err(configError(`Unknown prConformance option: "${key}".`))
+      }
+      if (raw.prConformance.authors !== undefined) {
+        if (!Array.isArray(raw.prConformance.authors) || raw.prConformance.authors.length > MAX_PR_CONFORMANCE_AUTHORS)
+          return err(configError(`prConformance.authors must be an array of at most ${MAX_PR_CONFORMANCE_AUTHORS} strings.`))
+        const cleanedAuthors: string[] = []
+        for (const item of raw.prConformance.authors) {
+          // eslint-disable-next-line no-control-regex
+          if (typeof item !== 'string' || item.trim().length === 0 || item.length > MAX_AUTHOR_CHARS || /[\u0000-\u001F\u007F]/.test(item))
+            return err(configError('prConformance.authors entries must be non-empty strings without control characters.'))
+          const trimmed = item.trim()
+          if (!cleanedAuthors.includes(trimmed))
+            cleanedAuthors.push(trimmed)
+        }
+        prConformance = { authors: cleanedAuthors }
+      }
+      else {
+        prConformance = {}
+      }
+    }
+    else {
+      return err(configError('prConformance must be a boolean or an object with an optional authors array.'))
+    }
+  }
+
   let agent: AgentBackend | undefined
   if (raw.agent !== undefined) {
     if (typeof raw.agent !== 'string' || !VALID_BACKENDS.has(raw.agent.trim() as AgentBackend))
@@ -182,6 +219,7 @@ export function parseRepoPulldConfigYaml(yamlText: string): Result<RepoPulldConf
     ...(inlineFollowUps !== undefined ? { inlineFollowUps } : {}),
     ...(allowPushToPrBranch !== undefined ? { allowPushToPrBranch } : {}),
     ...(autoMerge !== undefined ? { autoMerge } : {}),
+    ...(prConformance !== undefined ? { prConformance } : {}),
     ...(agent !== undefined ? { agent } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(protectedPaths !== undefined ? { protectedPaths } : {}),

@@ -1,5 +1,6 @@
 preset: balanced
 verify: pnpm check
+prConformance: true
 reviewers:
   - correctness
   - security

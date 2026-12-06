@@ -66,6 +66,7 @@ describe('parseRepoPulldConfigYaml', () => {
       'inlineFollowUps: true',
       'allowPushToPrBranch: false',
       'autoMerge: true',
+      'prConformance: true',
       'agent: codex',
       'model: gpt-5-codex',
       'protectedPaths:',
@@ -85,6 +86,7 @@ describe('parseRepoPulldConfigYaml', () => {
       expect(parsed.value.inlineFollowUps).toBe(true)
       expect(parsed.value.allowPushToPrBranch).toBe(false)
       expect(parsed.value.autoMerge).toBe(true)
+      expect(parsed.value.prConformance).toBe(true)
       expect(parsed.value.agent).toBe('codex')
       expect(parsed.value.model).toBe('gpt-5-codex')
       expect(parsed.value.protectedPaths).toEqual(['src/auth/**', 'relay/**'])
@@ -101,6 +103,27 @@ describe('parseRepoPulldConfigYaml', () => {
     expect(parseRepoPulldConfigYaml('allowPushToPrBranch: "true"')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('protectedPaths: [123]')._tag).toBe('Err')
     expect(parseRepoPulldConfigYaml('preset: does-not-exist')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance: "yes"')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance:\n  authors: harlan-zw')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance:\n  authors: [""]')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance:\n  authors: ["bad\\u0000user"]')._tag).toBe('Err')
+    expect(parseRepoPulldConfigYaml('prConformance:\n  unknownKey: true')._tag).toBe('Err')
+
+    const withAuthors = parseRepoPulldConfigYaml([
+      'prConformance:',
+      '  authors:',
+      '    - harlan-zw',
+      '    - bot-user',
+      '    - harlan-zw',
+    ].join('\n'))
+    expect(withAuthors._tag).toBe('Ok')
+    if (withAuthors._tag === 'Ok')
+      expect(withAuthors.value.prConformance).toEqual({ authors: ['harlan-zw', 'bot-user'] })
+
+    const disabled = parseRepoPulldConfigYaml('prConformance: false\n')
+    expect(disabled._tag).toBe('Ok')
+    if (disabled._tag === 'Ok')
+      expect(disabled.value.prConformance).toBe(false)
   })
 })
 

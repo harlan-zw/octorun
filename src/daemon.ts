@@ -15,6 +15,7 @@ import type { ScrubberOptions } from './scrubber.ts'
 import type { Result, TaskFailure, Usage } from './types.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname as osHostname } from 'node:os'
+import { dirname } from 'node:path'
 import { buildDriverSystemPrompt } from './drivers/proposals.ts'
 import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile } from './profile.ts'
@@ -59,6 +60,7 @@ interface ActiveJobEntry {
   jobId: string
   abortController: AbortController
   pids: Set<number>
+  workspaceDir?: string
   cancelled: boolean
   cancelReason?: string
   timedOut: boolean
@@ -298,6 +300,31 @@ async function downloadSnapshot(
   return bufResult
 }
 
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** Strips job sandbox workspace and root temp directory prefixes from log summaries. */
+export function stripSandboxPathsFromSummary(summary: string, workspaceDir: string): string {
+  const cleanWorkspace = workspaceDir.replace(/[\\/]+$/, '')
+  if (!cleanWorkspace)
+    return summary
+
+  let out = summary
+    .replaceAll(`${cleanWorkspace}/`, '')
+    .replaceAll(`${cleanWorkspace}\\`, '')
+    .replace(new RegExp(`${escapeRegexLiteral(cleanWorkspace)}(?![\\w.-])`, 'g'), '.')
+
+  const rootDir = dirname(cleanWorkspace).replace(/[\\/]+$/, '')
+  if (rootDir.length > 1 && rootDir !== cleanWorkspace) {
+    out = out
+      .replaceAll(`${rootDir}/`, '')
+      .replaceAll(`${rootDir}\\`, '')
+  }
+
+  return out
+}
+
 function buildSystemPrompt(job: JobSpec, allowedOutputs: readonly SafeOutputType[]): string {
   return buildDriverSystemPrompt({ ...job, allowedOutputs: [...allowedOutputs] })
 }
@@ -340,9 +367,13 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const emitJobEvent = (jobId: string, event: JobEventPayload): void => {
     let scrubbed: JobEventPayload = event
     if (event.type === 'agent.log') {
+      const workspaceDir = activeJobs.get(jobId)?.workspaceDir
+      const relativeSummary = workspaceDir
+        ? stripSandboxPathsFromSummary(event.summary, workspaceDir)
+        : event.summary
       scrubbed = {
         ...event,
-        summary: truncateOutput(redactSecrets(event.summary, scrubberOpts), MAX_AGENT_LOG_CHARS),
+        summary: truncateOutput(redactSecrets(relativeSummary, scrubberOpts), MAX_AGENT_LOG_CHARS),
       }
     }
     else if (event.type === 'job.proposal') {
@@ -580,6 +611,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         return
       }
       sandbox = sandboxResult.value
+      entry.workspaceDir = sandbox.paths.workspaceDir
 
       const resolveDriverModel = (): string | undefined => {
         const explicitModel = job.model?.trim()
