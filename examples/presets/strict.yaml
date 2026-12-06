@@ -1,13 +1,8 @@
-# Strict preset: flagship multi-agent specialist pool (correctness, security, regression).
+# Strict preset: flagship review covering correctness, security, and regression checks.
 # Best for core libraries, security-critical repositories, and public packages.
 preset: strict
+verify: pnpm test
 labels:
   ready: ready
   spec: needs-spec
   needsInfo: needs-info
-  autoMerge: auto-merge
-  delicate: delicate
-verifyAfterMerge:
-  mode: release-and-smoke
-  skipRevisionOnSkippedDeploy: true
-  acceptSupersededDeploy: true

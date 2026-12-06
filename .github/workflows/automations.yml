@@ -74,7 +74,7 @@ on:
         default: 30
         type: number
       app-id:
-        description: Optional GitHub App ID for bot-attributed publishing.
+        description: Optional GitHub App ID for bot-attributed publishing (defaults to repository or organization variable PULLD_APP_ID).
         required: false
         default: ''
         type: string
@@ -102,8 +102,14 @@ on:
       app-private-key:
         description: Optional GitHub App PEM private key for bot-attributed publishing.
         required: false
+      PULLD_APP_PRIVATE_KEY:
+        description: Optional repository or organization GitHub App PEM private key fallback (used with secrets inherit).
+        required: false
       github-token:
-        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        description: Optional GitHub token override (defaults to PULLD_GITHUB_TOKEN or GITHUB_TOKEN).
+        required: false
+      PULLD_GITHUB_TOKEN:
+        description: Optional repository or organization GitHub token fallback for user-bot attribution (used with secrets inherit).
         required: false
 
 jobs:
@@ -141,7 +147,7 @@ jobs:
           PROMPT: ${{ inputs.prompt }}
           PROMPT_FILE: ${{ inputs.prompt-file }}
           COLLECT_COMMAND: ${{ inputs.collect-command }}
-          GH_TOKEN: ${{ secrets.github-token || github.token }}
+          GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -322,10 +328,10 @@ jobs:
           wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
           context-file: /tmp/pulld-schedule-context.json
           state-key: ${{ steps.prepare.outputs.state_key }}
-          app-id: ${{ inputs.app-id }}
-          app-private-key: ${{ secrets.app-private-key }}
+          app-id: ${{ inputs.app-id || vars.PULLD_APP_ID }}
+          app-private-key: ${{ secrets.app-private-key || secrets.PULLD_APP_PRIVATE_KEY }}
           bot-name: ${{ inputs.bot-name }}
           bot-email: ${{ inputs.bot-email }}
           oidc-audience: ${{ inputs.oidc-audience }}
           metadata-json: ${{ inputs.metadata-json }}
-          github-token: ${{ secrets.github-token || github.token }}
+          github-token: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}

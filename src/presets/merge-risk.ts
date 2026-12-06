@@ -14,6 +14,7 @@ export interface MergeRiskPolicy {
   maximumChangedLines: number
   requireTestChange: boolean
   sensitivePaths: string[]
+  ignorePaths?: readonly string[]
 }
 
 export interface PullRequestFile {
@@ -27,6 +28,8 @@ export interface PullRequestFile {
 export interface MergeRiskFloorOptions {
   /** Extra protected patterns in addition to Pulld's default protected paths. */
   extraProtectedPaths?: readonly string[]
+  /** Extra ignore patterns in addition to `policy.ignorePaths`. */
+  ignorePaths?: readonly string[]
   /** True when GitHub reports merge conflicts on the pull request head. */
   hasMergeConflicts?: boolean
   /** True when the diff includes binary files that cannot be line-audited. */
@@ -77,23 +80,26 @@ function touchedPaths(file: PullRequestFile): string[] {
   return file.previousFilename === null ? [file.path] : [file.path, file.previousFilename]
 }
 
-const RISK_RANK: Record<MergeRisk['_tag'], number> = {
-  Contained: 0,
-  Reviewable: 1,
-  Sensitive: 2,
-}
-
-/** Monotonically combines deterministic floor risk with an agent claim; never lowers the floor. */
-export function combineMergeRisk(floor: MergeRisk, claim: MergeRisk): MergeRisk {
-  return RISK_RANK[claim._tag] > RISK_RANK[floor._tag] ? claim : floor
+function isIgnoredFile(
+  file: PullRequestFile,
+  patterns: readonly string[],
+  isProtectedOrSensitive: (path: string) => boolean,
+): boolean {
+  if (patterns.length === 0)
+    return false
+  const paths = touchedPaths(file)
+  if (paths.some(isProtectedOrSensitive))
+    return false
+  return paths.every(path => patterns.some(pattern => matchesGlob(path, pattern)))
 }
 
 /**
  * Deterministic Merge risk + Ease floor computed strictly from changed paths and counts.
  *
  * - Evaluates protected and sensitive paths across ALL raw touched paths (including `previousFilename`)
- *   BEFORE excluding pure test files or lockfiles.
- * - Excludes pure test files and lockfiles from production file/line/move limits.
+ *   BEFORE applying ignorePaths or excluding pure test files or lockfiles.
+ * - Excludes ignored generated files (when neither protected nor sensitive), pure test files,
+ *   and lockfiles from production file/line/move limits.
  * - Exempts pure prose-only pull requests from `requireTestChange`.
  */
 export function evaluateMergeRiskFloor(
@@ -103,6 +109,7 @@ export function evaluateMergeRiskFloor(
 ): MergeRiskFloorResult {
   const reasons: string[] = []
   const extraProtected = options.extraProtectedPaths ?? []
+  const ignorePatterns = [...(policy.ignorePaths ?? []), ...(options.ignorePaths ?? [])]
   if (files.length === 0) {
     const reason = 'The pull request changes no file.'
     return {
@@ -126,11 +133,19 @@ export function evaluateMergeRiskFloor(
   const sensitivePath = touched.find(path => policy.sensitivePaths.some(pattern => matchesGlob(path, pattern)))
   const hasSensitivePaths = sensitivePath !== undefined
 
-  const testFileEntries = files.filter(isPureTestFile)
-  const lockFileEntries = files.filter(isPureLockfile)
-  const prodFileEntries = files.filter(file => !isPureTestFile(file) && !isPureLockfile(file))
+  const isProtectedOrSensitive = (path: string): boolean =>
+    isProtectedPath(path, extraProtected) || policy.sensitivePaths.some(pattern => matchesGlob(path, pattern))
+
+  const effectiveFiles = ignorePatterns.length > 0
+    ? files.filter(file => !isIgnoredFile(file, ignorePatterns, isProtectedOrSensitive))
+    : files
+  const effectiveTouched = effectiveFiles.flatMap(touchedPaths)
+
+  const testFileEntries = effectiveFiles.filter(isPureTestFile)
+  const lockFileEntries = effectiveFiles.filter(isPureLockfile)
+  const prodFileEntries = effectiveFiles.filter(file => !isPureTestFile(file) && !isPureLockfile(file))
   const prodLines = prodFileEntries.reduce((total, file) => total + file.additions + file.deletions, 0)
-  const isProseOnly = touched.length > 0 && touched.every(path => isProsePath(path, extraProtected))
+  const isProseOnly = effectiveTouched.length > 0 && effectiveTouched.every(path => isProsePath(path, extraProtected))
 
   const removedLockfile = lockFileEntries.find(file => file.status === 'removed')
   const testDeletions = testFileEntries.reduce((total, file) => total + file.deletions, 0)
@@ -172,7 +187,7 @@ export function evaluateMergeRiskFloor(
       reasons.push(reason)
     }
     else if (policy.containedPaths.length > 0) {
-      const outsidePath = touched.find(path => !policy.containedPaths.some(pattern => matchesGlob(path, pattern)))
+      const outsidePath = effectiveTouched.find(path => !policy.containedPaths.some(pattern => matchesGlob(path, pattern)))
       if (outsidePath !== undefined) {
         const reason = `\`${outsidePath}\` is outside the paths this repository lets auto-merge cover.`
         risk = { _tag: 'Reviewable', reason }
@@ -221,8 +236,4 @@ export function evaluateMergeRiskFloor(
     isProseOnly,
     reasons,
   }
-}
-
-export function mergeRiskFloor(files: readonly PullRequestFile[], policy: MergeRiskPolicy, options?: MergeRiskFloorOptions): MergeRisk {
-  return evaluateMergeRiskFloor(files, policy, options).risk
 }

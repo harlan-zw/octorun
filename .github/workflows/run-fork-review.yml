@@ -29,7 +29,7 @@ on:
         default: 30
         type: number
       app-id:
-        description: Optional GitHub App ID for bot-attributed review publishing.
+        description: Optional GitHub App ID for bot-attributed review publishing (defaults to repository or organization variable PULLD_APP_ID).
         required: false
         default: ''
         type: string
@@ -47,8 +47,14 @@ on:
       app-private-key:
         description: Optional GitHub App PEM private key for bot-attributed review publishing.
         required: false
+      PULLD_APP_PRIVATE_KEY:
+        description: Optional repository or organization GitHub App PEM private key fallback (used with secrets inherit).
+        required: false
       github-token:
-        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        description: Optional GitHub token override (defaults to PULLD_GITHUB_TOKEN or GITHUB_TOKEN).
+        required: false
+      PULLD_GITHUB_TOKEN:
+        description: Optional repository or organization GitHub token fallback for user-bot attribution (used with secrets inherit).
         required: false
 
 jobs:
@@ -72,8 +78,8 @@ jobs:
           trust-tier: untrusted
           skip-snapshot: 'true'
           wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
-          app-id: ${{ inputs.app-id }}
-          app-private-key: ${{ secrets.app-private-key }}
+          app-id: ${{ inputs.app-id || vars.PULLD_APP_ID }}
+          app-private-key: ${{ secrets.app-private-key || secrets.PULLD_APP_PRIVATE_KEY }}
           bot-name: ${{ inputs.bot-name }}
           oidc-audience: ${{ inputs.oidc-audience }}
-          github-token: ${{ secrets.github-token || github.token }}
+          github-token: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}

@@ -1,24 +1,20 @@
 import type { MergeRiskFloorResult, PullRequestAssessmentInput, PullRequestFile } from '../src/presets/index.ts'
-import { readFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   assessPullRequest,
   BUILTIN_REVIEW_POLICIES,
-  combineMergeRisk,
-  createPresetPlugin,
+  BUILTIN_SENSITIVE_PATHS,
   detectImplementationDrift,
   evaluateIssueIntake,
   evaluateIssueScore,
   evaluateMergeRiskFloor,
   hasAdvisoryFindingRisk,
   isBlockingFinding,
+  isPresetBucket,
+  parsePresetSelectionConfig,
   parseReviewPolicyYaml,
-  PRESET_ANCHORS,
   rankIssues,
   rankNeedsYouPullRequests,
-  rankServiceQueue,
-  resolvePresetBucket,
   resolveReviewPolicy,
   sanitizeConfidence,
   selectEffectiveModelTier,
@@ -58,74 +54,125 @@ function assess(overrides: Partial<PullRequestAssessmentInput> = {}) {
   })
 }
 
-describe('pulld/presets policy resolution and plugin wiring', () => {
-  it('resolves all 5,151 integer triangle points deterministically with safety-first tie-break', () => {
-    let total = 0
-    for (let speed = 0; speed <= 100; speed++) {
-      for (let mustWork = 0; mustWork <= 100 - speed; mustWork++) {
-        const budget = 100 - speed - mustWork
-        const resolved = resolvePresetBucket({ speed, mustWork, budget })
-        expect(resolved._tag).toBe('Ok')
-        total++
+describe('pulld/presets policy resolution and model tier selection', () => {
+  it('resolves all four built-in presets and rejects unknown presets', () => {
+    expect(isPresetBucket('strict')).toBe(true)
+    expect(isPresetBucket('balanced')).toBe(true)
+    expect(isPresetBucket('frugal')).toBe(true)
+    expect(isPresetBucket('rapid')).toBe(true)
+    expect(isPresetBucket('custom')).toBe(false)
+
+    expect(BUILTIN_REVIEW_POLICIES.strict.reviewers).toEqual(['correctness', 'security', 'regression'])
+    expect(BUILTIN_REVIEW_POLICIES.balanced.reviewers).toEqual(['correctness'])
+    expect(BUILTIN_REVIEW_POLICIES.frugal.reviewers).toEqual(['correctness'])
+    expect(BUILTIN_REVIEW_POLICIES.rapid.reviewers).toEqual(['correctness'])
+
+    for (const preset of ['strict', 'balanced', 'frugal', 'rapid'] as const) {
+      const parsed = parseReviewPolicyYaml(`preset: ${preset}\n`)
+      expect(parsed._tag).toBe('Ok')
+      if (parsed._tag === 'Ok') {
+        expect(parsed.value).toEqual(BUILTIN_REVIEW_POLICIES[preset])
       }
     }
-    expect(total).toBe(5151)
 
-    for (const anchor of PRESET_ANCHORS) {
-      expect(resolvePresetBucket({ speed: anchor.speed, mustWork: anchor.mustWork, budget: anchor.budget })).toEqual({
-        _tag: 'Ok',
-        value: anchor.bucket,
+    expect(parseReviewPolicyYaml('preset: unknown-preset\n')._tag).toBe('Err')
+    expect(parseReviewPolicyYaml('preset: constructor\n')._tag).toBe('Err')
+  })
+
+  it('parses legacy v1 .pulld.yaml review keys and top-level ignorePaths/sensitivePaths while keeping built-in sensitive paths immutable', () => {
+    const legacyYaml = [
+      'preset: balanced',
+      'review:',
+      '  roles:',
+      '    - correctness',
+      '    - security',
+      '  ignorePaths:',
+      '    - "**/dist/**"',
+      '    - "**/*.snap"',
+      '  mergeRisk:',
+      '    sensitivePaths:',
+      '      - "**/payments/**"',
+      'ignorePaths:',
+      '  - "**/generated/**"',
+      'sensitivePaths:',
+      '  - "**/webhooks/**"',
+      'labels:',
+      '  ready: bot:ready',
+      '  spec: bot:spec',
+      '  needsInfo: bot:needs-info',
+    ].join('\n')
+
+    const parsed = parseReviewPolicyYaml(legacyYaml)
+    expect(parsed._tag).toBe('Ok')
+    if (parsed._tag === 'Ok') {
+      expect(parsed.value.preset).toBe('balanced')
+      expect(parsed.value.reviewers).toEqual(['correctness', 'security'])
+      expect(parsed.value.mergeRisk.ignorePaths).toEqual(['**/dist/**', '**/*.snap', '**/generated/**'])
+      expect(parsed.value.mergeRisk.sensitivePaths).toContain('**/payments/**')
+      expect(parsed.value.mergeRisk.sensitivePaths).toContain('**/webhooks/**')
+      for (const builtinPath of BUILTIN_SENSITIVE_PATHS)
+        expect(parsed.value.mergeRisk.sensitivePaths).toContain(builtinPath)
+      expect(parsed.value.labels).toEqual({
+        ready: 'bot:ready',
+        spec: 'bot:spec',
+        needsInfo: 'bot:needs-info',
       })
     }
 
-    expect(resolvePresetBucket({ speed: 27.5, mustWork: 57.5, budget: 15 })).toEqual({ _tag: 'Ok', value: 'strict' })
-    expect(resolvePresetBucket({ speed: -1, mustWork: 50, budget: 51 })._tag).toBe('Err')
-    expect(resolvePresetBucket({ speed: 0, mustWork: 0, budget: 0 })._tag).toBe('Err')
-  })
-
-  it('enables multi-agent specialist pooling only on strict and loads starter YAML examples cleanly', async () => {
-    expect(BUILTIN_REVIEW_POLICIES.strict.multiAgentPool).toBe(true)
-    expect(BUILTIN_REVIEW_POLICIES.strict.reviewers).toEqual(['correctness', 'security', 'regression'])
-    expect(BUILTIN_REVIEW_POLICIES.balanced.multiAgentPool).toBe(false)
-    expect(BUILTIN_REVIEW_POLICIES.frugal.multiAgentPool).toBe(false)
-    expect(BUILTIN_REVIEW_POLICIES.rapid.multiAgentPool).toBe(false)
-
-    for (const name of ['strict', 'balanced', 'frugal', 'rapid', 'custom'] as const) {
-      const yaml = await readFile(resolve(`examples/presets/${name}.yaml`), 'utf8')
-      const parsed = parseReviewPolicyYaml(yaml)
-      expect(parsed._tag, name).toBe('Ok')
-      if (parsed._tag === 'Ok') {
-        const plugin = createPresetPlugin({ policy: parsed.value })
-        expect(plugin.name).toBe(`pulld-preset:${parsed.value.name}`)
-        expect(plugin.policy.preset).toBe(name === 'custom' ? 'balanced' : name)
-      }
-    }
-  })
-
-  it('supports custom YAML extends, generic labels, and risk-floored model tier elevation', () => {
-    const resolved = resolveReviewPolicy({
-      preset: 'my-saas',
-      presets: {
-        'my-saas': {
-          extends: 'balanced',
-          labels: { ready: 'bot:ready' },
-          sensitivePathsAdd: ['**/payments/**'],
-        },
-      },
-      labels: { autoMerge: 'bot:auto-merge' },
-    })
-    expect(resolved._tag).toBe('Ok')
-    if (resolved._tag === 'Ok') {
-      expect(resolved.value.labels.ready).toBe('bot:ready')
-      expect(resolved.value.labels.autoMerge).toBe('bot:auto-merge')
-      expect(resolved.value.mergeRisk.sensitivePaths).toContain('**/payments/**')
-      expect(resolved.value.mergeRisk.sensitivePaths).toContain('**/migrations/**')
+    // Explicit reviewers.set overrides legacy review.roles, and reviewers.add appends.
+    const precedenceYaml = [
+      'preset: frugal',
+      'review:',
+      '  roles: [perf]',
+      'reviewers:',
+      '  set: [correctness]',
+      '  add: [regression]',
+      'policy:',
+      '  ignorePaths:',
+      '    - "**/*.gen.ts"',
+      '  sensitivePaths:',
+      '    add:',
+      '      - "**/crypto/**"',
+    ].join('\n')
+    const precedence = parseReviewPolicyYaml(precedenceYaml)
+    expect(precedence._tag).toBe('Ok')
+    if (precedence._tag === 'Ok') {
+      expect(precedence.value.reviewers).toEqual(['correctness', 'regression'])
+      expect(precedence.value.mergeRisk.ignorePaths).toEqual(['**/*.gen.ts'])
+      expect(precedence.value.mergeRisk.sensitivePaths).toContain('**/crypto/**')
     }
 
-    expect(selectEffectiveModelTier(BUILTIN_REVIEW_POLICIES.frugal, { ease: 5, worth: 2, hasProtectedPaths: false })).toBe('standard')
-    expect(selectEffectiveModelTier(BUILTIN_REVIEW_POLICIES.frugal, { ease: 5, worth: 2, hasProtectedPaths: true })).toBe('flagship')
-    expect(selectEffectiveModelTier(BUILTIN_REVIEW_POLICIES.rapid, { ease: 2, worth: 3, hasProtectedPaths: false })).toBe('flagship')
-    expect(selectEffectiveModelTier(BUILTIN_REVIEW_POLICIES.rapid, { ease: 5, worth: 5, hasProtectedPaths: false })).toBe('flagship')
+    // Rejects invalid shapes on legacy and new fields.
+    expect(parsePresetSelectionConfig({ review: 'invalid' })._tag).toBe('Err')
+    expect(parsePresetSelectionConfig({ review: { roles: ['unknown'] } })._tag).toBe('Err')
+    expect(parsePresetSelectionConfig({ review: { ignorePaths: [123] } })._tag).toBe('Err')
+    expect(parsePresetSelectionConfig({ ignorePaths: 'not-an-array' })._tag).toBe('Err')
+    expect(parsePresetSelectionConfig({ sensitivePaths: [42] })._tag).toBe('Err')
+    expect(resolveReviewPolicy({ preset: 'balanced', ignorePaths: ['**/dist/**'] })._tag).toBe('Ok')
+  })
+
+  it('selects effective model tier with risk elevation, trivial downgrade, and stage1 behavior', () => {
+    const { strict, balanced, frugal, rapid } = BUILTIN_REVIEW_POLICIES
+
+    // High-risk elevation always returns flagship, even on rapid/frugal or when isTrivial is true.
+    expect(selectEffectiveModelTier(frugal, { ease: 5, worth: 2, hasProtectedPaths: true, isTrivial: true })).toBe('flagship')
+    expect(selectEffectiveModelTier(rapid, { ease: 5, worth: 1, hasProtectedPaths: false, hasSensitivePaths: true, isTrivial: true })).toBe('flagship')
+    expect(selectEffectiveModelTier(rapid, { ease: 5, worth: 1, hasProtectedPaths: false, isExternalFork: true, isTrivial: true })).toBe('flagship')
+    expect(selectEffectiveModelTier(rapid, { ease: 2, worth: 3, hasProtectedPaths: false })).toBe('flagship')
+    expect(selectEffectiveModelTier(rapid, { ease: 5, worth: 5, hasProtectedPaths: false })).toBe('flagship')
+
+    // Trivial diffs (when not elevated) use stage1 tier.
+    expect(selectEffectiveModelTier(strict, { ease: 5, worth: 1, hasProtectedPaths: false, isTrivial: true })).toBe('flagship')
+    expect(selectEffectiveModelTier(balanced, { ease: 5, worth: 1, hasProtectedPaths: false, isTrivial: true })).toBe('standard')
+    expect(selectEffectiveModelTier(frugal, { ease: 5, worth: 1, hasProtectedPaths: false, isTrivial: true })).toBe('fast')
+    expect(selectEffectiveModelTier(rapid, { ease: 5, worth: 1, hasProtectedPaths: false, isTrivial: true })).toBe('fast')
+
+    // Explicit stage 1 uses stage1 tier; normal non-trivial uses default tier.
+    expect(selectEffectiveModelTier(balanced, { ease: 4, worth: 3, hasProtectedPaths: false, stage: 1 })).toBe('standard')
+    expect(selectEffectiveModelTier(balanced, { ease: 4, worth: 3, hasProtectedPaths: false, stage: 2 })).toBe('flagship')
+    expect(selectEffectiveModelTier(frugal, { ease: 5, worth: 2, hasProtectedPaths: false })).toBe('standard')
+    expect(selectEffectiveModelTier(frugal, { ease: 5, worth: 2, hasProtectedPaths: false, stage: 1 })).toBe('fast')
+    expect(selectEffectiveModelTier(rapid, { ease: 4, worth: 3, hasProtectedPaths: false })).toBe('fast')
   })
 })
 
@@ -159,8 +206,97 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
 
     const deletedTests = evaluateMergeRiskFloor([prFile('test/old.test.ts', { status: 'removed', additions: 0, deletions: 30 })], policy)
     expect(deletedTests.risk._tag).toBe('Reviewable')
+  })
 
-    expect(combineMergeRisk({ _tag: 'Sensitive', reason: 'locked' }, { _tag: 'Contained' })._tag).toBe('Sensitive')
+  it('applies ignorePaths AFTER protectedPaths and sensitivePaths so generated files do not inflate limits', () => {
+    // Generated dist/snap files are excluded from file/line counts via policy.ignorePaths and options.ignorePaths.
+    const withIgnored = evaluateMergeRiskFloor(
+      [
+        prFile('src/app.ts', { additions: 10, deletions: 2 }),
+        prFile('test/app.test.ts', { additions: 15, deletions: 0 }),
+        prFile('dist/bundle.mjs', { additions: 2500, deletions: 1200 }),
+        prFile('test/__snapshots__/app.test.ts.snap', { additions: 800, deletions: 300 }),
+      ],
+      { ...policy, ignorePaths: ['**/dist/**'] },
+      { ignorePaths: ['**/*.snap'] },
+    )
+    expect(withIgnored.risk._tag).toBe('Contained')
+    expect(withIgnored.prodFiles).toBe(1)
+    expect(withIgnored.prodLines).toBe(12)
+    expect(withIgnored.easeFloor).toBe(5)
+
+    // Protected and sensitive paths are NEVER ignored even when ignorePaths matches them.
+    const sensitiveNotIgnored = evaluateMergeRiskFloor(
+      [
+        prFile('src/auth/session.ts', { additions: 20, deletions: 5 }),
+      ],
+      { ...policy, ignorePaths: ['**/auth/**', '**/*.ts'] },
+    )
+    expect(sensitiveNotIgnored.risk._tag).toBe('Sensitive')
+    expect(sensitiveNotIgnored.hasSensitivePaths).toBe(true)
+    expect(sensitiveNotIgnored.prodFiles).toBe(1)
+    expect(sensitiveNotIgnored.prodLines).toBe(25)
+    expect(sensitiveNotIgnored.easeFloor).toBe(2)
+
+    const protectedNotIgnored = evaluateMergeRiskFloor(
+      [
+        prFile('CLAUDE.md', { additions: 10, deletions: 2 }),
+      ],
+      policy,
+      { ignorePaths: ['**/*.md'] },
+    )
+    expect(protectedNotIgnored.risk._tag).toBe('Sensitive')
+    expect(protectedNotIgnored.hasProtectedPaths).toBe(true)
+    expect(protectedNotIgnored.prodFiles).toBe(1)
+
+    // Renaming a non-ignored source file into an ignored path is NOT ignored.
+    const renameIntoIgnored = evaluateMergeRiskFloor(
+      [
+        prFile('dist/app.js', { previousFilename: 'src/app.ts', status: 'renamed', additions: 5, deletions: 5 }),
+      ],
+      { ...policy, ignorePaths: ['**/dist/**'] },
+    )
+    expect(renameIntoIgnored.risk._tag).toBe('Reviewable')
+    expect(renameIntoIgnored.prodFiles).toBe(1)
+
+    // Prose + ignored generated files remains isProseOnly.
+    const proseWithIgnored = evaluateMergeRiskFloor(
+      [
+        prFile('README.md', { additions: 4, deletions: 1 }),
+        prFile('dist/index.mjs', { additions: 500, deletions: 100 }),
+      ],
+      { ...policy, ignorePaths: ['**/dist/**'] },
+    )
+    expect(proseWithIgnored.risk._tag).toBe('Contained')
+    expect(proseWithIgnored.isProseOnly).toBe(true)
+    expect(proseWithIgnored.prodFiles).toBe(1)
+    expect(proseWithIgnored.prodLines).toBe(5)
+  })
+
+  it('parses documented .pulld.yaml with reviewers array and top-level mergeRisk block', () => {
+    const parsed = parseReviewPolicyYaml([
+      'preset: balanced',
+      'reviewers:',
+      '  - correctness',
+      '  - security',
+      'mergeRisk:',
+      '  ignorePaths:',
+      '    - "**/dist/**"',
+      '    - "**/*.snap"',
+      '  sensitivePaths:',
+      '    - "relay/**"',
+      '    - "src/*auth*"',
+      '  containedPaths:',
+      '    - "src/**"',
+    ].join('\n'))
+    expect(parsed._tag).toBe('Ok')
+    if (parsed._tag === 'Ok') {
+      expect(parsed.value.reviewers).toEqual(['correctness', 'security'])
+      expect(parsed.value.mergeRisk.ignorePaths).toEqual(['**/dist/**', '**/*.snap'])
+      expect(parsed.value.mergeRisk.sensitivePaths).toContain('relay/**')
+      expect(parsed.value.mergeRisk.sensitivePaths).toContain('src/*auth*')
+      expect(parsed.value.mergeRisk.containedPaths).toEqual(['src/**'])
+    }
   })
 
   it('enforces 20-step Value grid, red-team guardrails, issue routes, drift, and ranking', () => {
@@ -196,10 +332,6 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
       { id: 'b', fleetPriority: 4, score: evaluateIssueScore({ kind: 'chore', worth: 0, hasSufficientContext: true, confidence: 90, ease: 4 }) },
       { id: 'a', fleetPriority: 2, score: evaluateIssueScore({ kind: 'bug', worth: 4, hasSufficientContext: true, confidence: 90, ease: 4 }) },
     ]).map(x => x.id)).toEqual(['a', 'b'])
-    expect(rankServiceQueue([
-      { kind: 'routine', id: 'r', value: 100, fleetPriority: 4 },
-      { kind: 'pr_review_repair', id: 'p', value: 40, fleetPriority: 1, ease: 3 },
-    ]).map(x => x.id)).toEqual(['p', 'r'])
   })
 
   it('fixes review edge cases: rapid respects Reviewable floor, test deletion fails requireTestChange, repoHasNoCi reaches Review, strict config parsing, and matchesGlob', () => {
@@ -226,18 +358,10 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
     expect(noCi.verdict).toBe('Review')
     expect(noCi.needsYou).toBe(true)
 
-    // Config validation rejects string booleans, invalid minEase, prototype keys, and keeps same-named built-in base.
+    // Config validation rejects string booleans, invalid minEase, and prototype keys.
     expect(parseReviewPolicyYaml('preset: balanced\npolicy:\n  fastMerge:\n    allowSanityProof: "false"\n')._tag).toBe('Err')
     expect(parseReviewPolicyYaml('preset: balanced\npolicy:\n  fastMerge:\n    minEase: 0\n')._tag).toBe('Err')
-    expect(parseReviewPolicyYaml('preset: constructor\npresets:\n  custom: {}\n')._tag).toBe('Err')
-
-    const customStrict = parseReviewPolicyYaml('preset: strict\npresets:\n  strict:\n    addReviewers: [perf]\n    delicateMaxEase: 3\n')
-    expect(customStrict._tag).toBe('Ok')
-    if (customStrict._tag === 'Ok') {
-      expect(customStrict.value.preset).toBe('strict')
-      expect(customStrict.value.reviewers).toContain('security')
-      expect(customStrict.value.reviewers).toContain('perf')
-    }
+    expect(parseReviewPolicyYaml('preset: constructor\n')._tag).toBe('Err')
 
     // Directory-level sensitive patterns work (src/auth/session.ts, docker-compose.yaml).
     expect(evaluateMergeRiskFloor([prFile('src/auth/session.ts')], policy).risk._tag).toBe('Sensitive')

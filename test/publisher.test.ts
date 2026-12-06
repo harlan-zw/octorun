@@ -1,6 +1,7 @@
 import type { GitHubAppAuth } from '../src/github-auth.ts'
 import type { SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it, vi } from 'vitest'
+import { BUILTIN_REVIEW_POLICIES } from '../src/presets/policy.ts'
 import {
   clampAllowedOutputsForTrustTier,
   isValidStateKey,
@@ -2315,5 +2316,231 @@ describe('createSafeOutputsPublisher', () => {
       findings: [],
     })
     expect(fallbackRes).toMatchObject({ _tag: 'Ok', value: { type: 'post_review', id: 7102, updated: false } })
+  })
+
+  it('enforces mergeRiskPolicy on direct enable_auto_merge publication', async () => {
+    const makeHarness = (pr: Record<string, unknown>, files: Array<Record<string, unknown>>) => {
+      const gqlCalls: number[] = []
+      const fetch = vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        if (url.pathname.endsWith('/pulls/55'))
+          return new Response(JSON.stringify(pr), { status: 200 })
+        if (url.pathname.endsWith('/pulls/55/files'))
+          return new Response(JSON.stringify(files), { status: 200 })
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+      const graphql = vi.fn(async () => {
+        gqlCalls.push(1)
+        return ok({ enablePullRequestAutoMerge: { pullRequest: { id: pr.node_id } } })
+      })
+      return { fetch, graphql, gqlCalls }
+    }
+
+    const basePr = {
+      number: 55,
+      state: 'open',
+      node_id: 'PR_kwDO_55',
+      mergeable_state: 'clean',
+      head: { ref: 'feat/small', repo: { full_name: 'harlan-zw/pulld' } },
+    }
+
+    // 1. Contained PR with test passes mergeRiskPolicy
+    const contained = makeHarness(basePr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
+      { filename: 'test/util.test.ts', status: 'modified', additions: 10, deletions: 0 },
+    ])
+    const containedPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      fetch: contained.fetch,
+      graphql: contained.graphql,
+    })
+    const okRes = await containedPub.publish({ type: 'enable_auto_merge', prNumber: 55 })
+    expect(okRes).toEqual(ok({ type: 'enable_auto_merge', prNumber: 55, mergeMethod: 'SQUASH', enabled: true }))
+    expect(contained.gqlCalls).toHaveLength(1)
+
+    // 2. Sensitive path fails closed before GraphQL
+    const sensitive = makeHarness(basePr, [
+      { filename: 'src/auth/token.ts', status: 'modified', additions: 5, deletions: 1 },
+      { filename: 'test/auth.test.ts', status: 'modified', additions: 10, deletions: 0 },
+    ])
+    const sensitivePub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      fetch: sensitive.fetch,
+      graphql: sensitive.graphql,
+    })
+    const sensitiveRes = await sensitivePub.publish({ type: 'enable_auto_merge', prNumber: 55 })
+    expect(sensitiveRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(sensitive.gqlCalls).toHaveLength(0)
+
+    // 3. Non-contained PR (missing test change when requireTestChange=true) fails closed
+    const noTest = makeHarness(basePr, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
+    ])
+    const noTestPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      fetch: noTest.fetch,
+      graphql: noTest.graphql,
+    })
+    const noTestRes = await noTestPub.publish({ type: 'enable_auto_merge', prNumber: 55 })
+    expect(noTestRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(noTest.gqlCalls).toHaveLength(0)
+
+    // 4. Dirty mergeable_state fails closed
+    const dirty = makeHarness({ ...basePr, mergeable_state: 'dirty' }, [
+      { filename: 'src/util.ts', status: 'modified', additions: 5, deletions: 2 },
+      { filename: 'test/util.test.ts', status: 'modified', additions: 10, deletions: 0 },
+    ])
+    const dirtyPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      mergeRiskPolicy: BUILTIN_REVIEW_POLICIES.balanced.mergeRisk,
+      fetch: dirty.fetch,
+      graphql: dirty.graphql,
+    })
+    const dirtyRes = await dirtyPub.publish({ type: 'enable_auto_merge', prNumber: 55 })
+    expect(dirtyRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(dirty.gqlCalls).toHaveLength(0)
+  })
+
+  it('deterministically demotes triage_issue via reviewPolicy, suppresses implement checkbox, and syncs/cleans triage labels', async () => {
+    const postedBodies: string[] = []
+    const postedLabels: string[][] = []
+    const deletedLabels: string[] = []
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.pathname.endsWith('/issues/25/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/25/comments')) {
+        postedBodies.push(String(body?.body ?? ''))
+        return new Response(JSON.stringify({ id: 901, html_url: 'https://github.com/harlan-zw/pulld/issues/25#issuecomment-901' }), { status: 201 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/25/labels')) {
+        postedLabels.push(Array.isArray(body?.labels) ? body.labels as string[] : [])
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (method === 'DELETE' && url.pathname.includes('/issues/25/labels/')) {
+        const label = decodeURIComponent(url.pathname.split('/labels/')[1] ?? '')
+        deletedLabels.push(label)
+        return new Response('{}', { status: label === 'needs-info' ? 404 : 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['triage_issue'],
+      token: 'ghs_test_token_1234567890123456',
+      reviewPolicy: BUILTIN_REVIEW_POLICIES.balanced,
+      fetch: mockFetch,
+    })
+
+    // 1. Low ease (2 <= balanced.issueSpecMaxEase 2) demotes ready -> needs_spec, removes checkbox, swaps ready -> needs-spec
+    const lowEaseRes = await publisher.publish({
+      type: 'triage_issue',
+      issueNumber: 25,
+      outcome: 'ready',
+      worth: 4,
+      ease: 2,
+      plan: '1. Refactor core.',
+      labels: ['enhancement', 'ready'],
+      showImplementCheckbox: true,
+    })
+    expect(lowEaseRes).toMatchObject({
+      _tag: 'Ok',
+      value: { type: 'triage_issue', issueNumber: 25, labels: ['enhancement', 'needs-spec'] },
+    })
+    expect(postedBodies[0]).toContain('⚪ **Needs spec** · worth 4/5 · ease 2/5')
+    expect(postedBodies[0]).not.toContain('Implement this plan')
+    expect(postedLabels[0]).toEqual(['enhancement', 'needs-spec'])
+    expect(deletedLabels).toEqual(['ready', 'needs-info'])
+
+    // 2. Open questions also demote ready -> needs_spec even when ease is 4
+    deletedLabels.length = 0
+    const questionsRes = await publisher.publish({
+      type: 'triage_issue',
+      issueNumber: 25,
+      outcome: 'ready',
+      worth: 3,
+      ease: 4,
+      questions: ['Should this support custom headers?'],
+      showImplementCheckbox: true,
+    })
+    expect(questionsRes).toMatchObject({
+      _tag: 'Ok',
+      value: { type: 'triage_issue', issueNumber: 25, labels: ['needs-spec'] },
+    })
+    expect(postedBodies[1]).toContain('⚪ **Needs spec** · worth 3/5 · ease 4/5')
+    expect(postedBodies[1]).not.toContain('Implement this plan')
+    expect(deletedLabels).toEqual(['ready', 'needs-info'])
+
+    // 3. Clean ready issue (ease 4, no questions) stays ready, keeps checkbox, cleans stale spec + needs-info
+    deletedLabels.length = 0
+    const readyRes = await publisher.publish({
+      type: 'triage_issue',
+      issueNumber: 25,
+      outcome: 'ready',
+      worth: 3,
+      ease: 4,
+      showImplementCheckbox: true,
+    })
+    expect(readyRes).toMatchObject({
+      _tag: 'Ok',
+      value: { type: 'triage_issue', issueNumber: 25, labels: ['ready'] },
+    })
+    expect(postedBodies[2]).toContain('🟢 **Ready** · worth 3/5 · ease 4/5')
+    expect(postedBodies[2]).toContain('- [ ] Implement this plan <!-- pulld:action:implement-plan -->')
+    expect(deletedLabels).toEqual(['needs-spec', 'needs-info'])
+  })
+
+  it('forwards riskFlag and autoMergeEnabled options when rendering canonical PR overview comments', async () => {
+    const postedBodies: string[] = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.pathname.endsWith('/issues/77/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/77/comments')) {
+        postedBodies.push(String(body?.body ?? ''))
+        return new Response(JSON.stringify({ id: 7701, html_url: 'https://github.com/harlan-zw/pulld/pull/77#issuecomment-7701' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const delicatePub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      riskFlag: { kind: 'delicate', label: 'sensitive path', reason: '`src/auth/token.ts` is a sensitive path.' },
+      fetch: mockFetch,
+    })
+    await delicatePub.publish({ type: 'post_review', prNumber: 77, event: 'COMMENT', body: '', comments: [], findings: [], worth: 4 })
+    expect(postedBodies[0]).toContain('⚪ **Delicate** · sensitive path · V80')
+    expect(postedBodies[0]).toContain('Needs human review: `src/auth/token.ts` is a sensitive path.')
+
+    const autoMergePub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      autoMergeEnabled: true,
+      fetch: mockFetch,
+    })
+    await autoMergePub.publish({ type: 'post_review', prNumber: 77, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3 })
+    expect(postedBodies[1]).toContain('🟢 **Ready** · auto-merge · V60')
   })
 })

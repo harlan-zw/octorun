@@ -830,4 +830,115 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
     expect(largeWithControls).toContain('<!-- pulld:action:file-issue:')
     assertNoForbiddenDashes(largeWithControls)
   })
+
+  it('renders riskFlag delicate/review headlines, auto-merge badge, and suppresses triage checkbox on non-ready outcomes', () => {
+    const delicate = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [],
+      worth: 4,
+      riskFlag: {
+        kind: 'delicate',
+        label: 'protected path',
+        reason: '`.github/workflows/ci.yml` is a protected path.',
+      },
+      autoMergeEnabled: true,
+    })
+    expect(delicate).toContain('⚪ **Delicate** · protected path · V80')
+    expect(delicate).toContain(`No blocking issues found in [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}).`)
+    expect(delicate).toContain('Needs human review: `.github/workflows/ci.yml` is a protected path.')
+    expect(delicate).not.toContain('auto-merge')
+    assertNoForbiddenDashes(delicate)
+
+    const reviewFork = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [{
+        summary: 'Document fallback edge case',
+        proof: 'Edge case is subtle.',
+        severity: 'medium',
+        confidence: 70,
+        path: 'src/util.ts',
+        line: 5,
+        scope: 'change',
+      }],
+      worth: 3,
+      riskFlag: {
+        kind: 'review',
+        label: 'fork PR',
+        reason: 'External fork pull request requires maintainer review.',
+      },
+    })
+    expect(reviewFork).toContain('⚪ **Review** · fork PR · 1 follow-up · V60')
+    expect(reviewFork).toContain('Needs human review: External fork pull request requires maintainer review.')
+    assertNoForbiddenDashes(reviewFork)
+
+    const readyAutoMerge = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [],
+      worth: 3,
+      autoMergeEnabled: true,
+    })
+    expect(readyAutoMerge).toContain('🟢 **Ready** · auto-merge · V60')
+    expect(readyAutoMerge).toContain(`No issues found in [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}).`)
+    assertNoForbiddenDashes(readyAutoMerge)
+
+    const readyAutoMergeWithFollowUp = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [{
+        summary: 'Extract constant',
+        proof: 'Duplicated twice.',
+        severity: 'medium',
+        confidence: 70,
+        scope: 'change',
+      }],
+      worth: 4,
+      autoMergeEnabled: true,
+    })
+    expect(readyAutoMergeWithFollowUp).toContain('🟢 **Ready** · auto-merge · 1 follow-up · V80')
+    assertNoForbiddenDashes(readyAutoMergeWithFollowUp)
+
+    const blockedIgnoresRiskFlag = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [{
+        summary: 'SQL injection risk',
+        proof: 'Unsanitized query input.',
+        severity: 'critical',
+        confidence: 95,
+        path: 'src/db.ts',
+        line: 12,
+        scope: 'change',
+      }],
+      worth: 4,
+      riskFlag: { kind: 'delicate', label: 'sensitive path', reason: 'Touches db.' },
+      autoMergeEnabled: true,
+    })
+    expect(blockedIgnoresRiskFlag).toContain('🟠 **Blocked** · 1 issue to fix before merge · V80')
+    expect(blockedIgnoresRiskFlag).not.toContain('Needs human review:')
+    expect(blockedIgnoresRiskFlag).not.toContain('auto-merge')
+    assertNoForbiddenDashes(blockedIgnoresRiskFlag)
+
+    // Triage comment never renders Implement this plan checkbox unless outcome === 'ready'.
+    for (const outcome of ['needs_spec', 'needs_info', 'duplicate'] as const) {
+      const rendered = renderIssueTriageComment({
+        outcome,
+        worth: 4,
+        ease: 2,
+        plan: '1. Draft spec.',
+        showImplementCheckbox: true,
+      })
+      expect(rendered).toContain('worth 4/5 · ease 2/5')
+      expect(rendered).not.toContain('Implement this plan')
+      expect(rendered).not.toContain('pulld:action:implement-plan')
+      assertNoForbiddenDashes(rendered)
+    }
+  })
 })

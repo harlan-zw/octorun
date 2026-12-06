@@ -12,7 +12,9 @@ import { runCli } from '../src/cli.ts'
 import {
   findingFingerprint,
   formatDismissedMarker,
+  formatOverviewMarker,
   formatStateMarker,
+  formatTriageMarker,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
 } from '../src/publisher.ts'
@@ -2756,5 +2758,586 @@ describe('pulld action v1', () => {
     })
     expect(watchCode).toBe(0)
     expect(watchedWsUrl).toContain('token=daemon-secret-tok')
+  })
+
+  it('auto-resolves user bot PAT identity via GET /user for upserts and 1-click checkboxes, ignoring 403 fallback', async () => {
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+    const patchedCommentIds: number[] = []
+    let userLookupCalls = 0
+
+    const fetchForPat = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url === 'https://api.github.com/user') {
+        userLookupCalls++
+        return new Response(JSON.stringify({ login: 'im-brundlefly' }), { status: 200 })
+      }
+      if (url.includes('/pulls/47/files'))
+        return new Response(JSON.stringify([{ filename: 'README.md', status: 'modified', additions: 2, deletions: 1 }]), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/47/comments')) {
+        return new Response(JSON.stringify([{
+          id: 9100,
+          body: `${formatOverviewMarker(47)}\n🟢 **Ready**`,
+          html_url: 'https://github.com/harlan-zw/pulld/pull/47#issuecomment-9100',
+          user: { login: 'im-brundlefly' },
+        }]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/47/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PATCH' && url.includes('/issues/comments/9100')) {
+        patchedCommentIds.push(9100)
+        return new Response(JSON.stringify({ id: 9100, html_url: 'https://github.com/harlan-zw/pulld/pull/47#issuecomment-9100' }), { status: 200 })
+      }
+      if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+        const spec = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        return new Response(JSON.stringify({ id: spec.id, state: 'queued' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const reviewRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      prNumber: 47,
+      trigger: 'pr_review',
+      prompt: 'Review PR.',
+      skipSnapshot: true,
+      postWorkingComment: false,
+      githubToken: 'ghp_pat_token_1234567890abcdef',
+      relayToken: 'static-client-token',
+      fetch: fetchForPat,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-pat'
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 47, event: 'COMMENT', body: '', comments: [], findings: [] },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(reviewRes._tag).toBe('Ok')
+    expect(userLookupCalls).toBe(1)
+    expect(patchedCommentIds).toEqual([9100])
+
+    // 1-click checkbox edited on a comment owned by im-brundlefly is recognized via /user lookup.
+    const fp = findingFingerprint({ path: 'src/a.ts', summary: 'Follow up' })
+    const beforeBody = `${formatOverviewMarker(47)}\n- [ ] Dismiss <!-- pulld:action:dismiss:${fp} -->`
+    const afterBody = `${formatOverviewMarker(47)}\n- [x] Dismiss <!-- pulld:action:dismiss:${fp} -->`
+    const checkboxPosts: string[] = []
+    const checkboxFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url === 'https://api.github.com/user')
+        return new Response(JSON.stringify({ login: 'im-brundlefly' }), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/47/comments')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { body?: string }
+        checkboxPosts.push(body.body ?? '')
+        return new Response(JSON.stringify({ id: 9200 }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const checkboxRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'edited',
+        issue: { number: 47, pull_request: {} },
+        sender: { login: 'harlan-zw' },
+        comment: { id: 9100, body: afterBody, user: { login: 'im-brundlefly' } },
+        changes: { body: { from: beforeBody } },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghp_pat_token_1234567890abcdef',
+      fetch: checkboxFetch,
+      onLog: () => {},
+    })
+    expect(checkboxRes._tag).toBe('Ok')
+    if (checkboxRes._tag === 'Ok')
+      expect(checkboxRes.value.status).toBe('succeeded')
+    expect(checkboxPosts[0]).toContain(formatDismissedMarker(fp))
+
+    // Installation token returning 403 on /user still works via github-actions[bot] default.
+    const fallbackPatched: number[] = []
+    const fetch403 = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url === 'https://api.github.com/user')
+        return new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 })
+      if (url.includes('/pulls/47/files'))
+        return new Response(JSON.stringify([{ filename: 'README.md', status: 'modified', additions: 1, deletions: 0 }]), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/47/comments')) {
+        return new Response(JSON.stringify([{
+          id: 9300,
+          body: `${formatOverviewMarker(47)}\n🟢 **Ready**`,
+          user: { login: 'github-actions[bot]' },
+        }]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/47/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PATCH' && url.includes('/issues/comments/9300')) {
+        fallbackPatched.push(9300)
+        return new Response(JSON.stringify({ id: 9300 }), { status: 200 })
+      }
+      if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+        const spec = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        return new Response(JSON.stringify({ id: spec.id, state: 'queued' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const fallbackRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      prNumber: 47,
+      trigger: 'pr_review',
+      prompt: 'Review PR.',
+      skipSnapshot: true,
+      postWorkingComment: false,
+      githubToken: 'ghs_installation_token',
+      relayToken: 'static-client-token',
+      fetch: fetch403,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-403'
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 47, event: 'COMMENT', body: '', comments: [], findings: [] },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(fallbackRes._tag).toBe('Ok')
+    expect(fallbackPatched).toEqual([9300])
+  })
+
+  it('computes PR pre-flight mergeRiskFloor (GitHub files, >5-page fail-closed, git fallback) and routes JobSpec.modelTier', async () => {
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-action-risk-'))
+    tempDirs.push(repoDir)
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    }
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv })
+    await writeFile(join(repoDir, '.pulld.yaml'), 'preset: frugal\n', 'utf8')
+    await writeFile(join(repoDir, 'README.md'), '# hello\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: repoDir, env: gitEnv })
+    await execFileAsync('git', ['commit', '-m', 'chore: init'], { cwd: repoDir, env: gitEnv })
+    await execFileAsync('git', ['checkout', '-b', 'feat/docs'], { cwd: repoDir, env: gitEnv })
+    await writeFile(join(repoDir, 'README.md'), '# hello\nupdated docs\n', 'utf8')
+    await execFileAsync('git', ['add', 'README.md'], { cwd: repoDir, env: gitEnv })
+    await execFileAsync('git', ['commit', '-m', 'docs: update readme'], { cwd: repoDir, env: gitEnv })
+
+    // 1. Git fallback (no githubToken) computes prose-only Contained floor -> modelTier: 'fast' on frugal preset
+    let capturedSpec: { modelTier?: string } | undefined
+    let capturedSnapshotBuf: Uint8Array | undefined
+    const gitFallbackFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url.includes('/v1/snapshots/') && method === 'PUT') {
+        capturedSnapshotBuf = init?.body as Uint8Array
+        return new Response(JSON.stringify({ snapshotUrl: url }), { status: 201 })
+      }
+      if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+        capturedSpec = JSON.parse(String(init?.body ?? '{}')) as { modelTier?: string }
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const gitFallbackRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 61,
+      trigger: 'pr_review',
+      prompt: 'Review PR.',
+      workspaceDir: repoDir,
+      skipSnapshot: false,
+      relayToken: 'static-client-token',
+      fetch: gitFallbackFetch,
+      onLog: () => {},
+    })
+    expect(gitFallbackRes._tag).toBe('Ok')
+    expect(capturedSpec?.modelTier).toBe('fast')
+    expect(capturedSnapshotBuf).toBeDefined()
+
+    // Inspect .pulld-context.json inside uploaded snapshot to confirm mergeRiskFloor injection
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-snap-extract-'))
+    tempDirs.push(extractDir)
+    const tarPath = join(extractDir, 'snap.tar.gz')
+    await writeFile(tarPath, Buffer.from(capturedSnapshotBuf!))
+    await execFileAsync('tar', ['-xzf', tarPath, '-C', extractDir])
+    const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as {
+      mergeRiskFloor?: { risk: string, easeFloor: number, isProseOnly: boolean, hasSensitivePaths: boolean, hasProtectedPaths: boolean }
+    }
+    expect(contextJson.mergeRiskFloor).toMatchObject({
+      risk: 'Contained',
+      easeFloor: 5,
+      isProseOnly: true,
+      hasSensitivePaths: false,
+      hasProtectedPaths: false,
+    })
+
+    // 2. Sensitive path via GitHub /files elevates frugal preset to flagship
+    let sensitiveSpec: { modelTier?: string } | undefined
+    const sensitiveFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url === 'https://api.github.com/user')
+        return new Response('{}', { status: 403 })
+      if (url.includes('/pulls/62/files')) {
+        return new Response(JSON.stringify([
+          { filename: 'src/auth/jwt.ts', status: 'modified', additions: 12, deletions: 4 },
+        ]), { status: 200 })
+      }
+      if (url.includes('/issues/62/comments') || url.includes('/pulls/62/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+        sensitiveSpec = JSON.parse(String(init?.body ?? '{}')) as { modelTier?: string }
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 62,
+      trigger: 'pr_review',
+      prompt: 'Review PR.',
+      workspaceDir: repoDir,
+      skipSnapshot: true,
+      postWorkingComment: false,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: sensitiveFetch,
+      onLog: () => {},
+    })
+    expect(sensitiveSpec?.modelTier).toBe('flagship')
+
+    // 3. >5 pages of PR files fails closed (elevates to flagship even if pages 1..5 are docs-only)
+    let truncatedSpec: { modelTier?: string } | undefined
+    let filePagesFetched = 0
+    const truncatedFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url === 'https://api.github.com/user')
+        return new Response('{}', { status: 403 })
+      if (url.includes('/pulls/63/files')) {
+        filePagesFetched++
+        return new Response(JSON.stringify([
+          { filename: `docs/page-${filePagesFetched}.md`, status: 'modified', additions: 1, deletions: 0 },
+        ]), {
+          status: 200,
+          headers: {
+            link: `<https://api.github.com/repos/harlan-zw/pulld/pulls/63/files?per_page=100&page=${filePagesFetched + 1}>; rel="next"`,
+          },
+        })
+      }
+      if (url.includes('/issues/63/comments') || url.includes('/pulls/63/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+        truncatedSpec = JSON.parse(String(init?.body ?? '{}')) as { modelTier?: string }
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 63,
+      trigger: 'pr_review',
+      prompt: 'Review PR.',
+      workspaceDir: repoDir,
+      skipSnapshot: true,
+      postWorkingComment: false,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: truncatedFetch,
+      onLog: () => {},
+    })
+    expect(filePagesFetched).toBe(5)
+    expect(truncatedSpec?.modelTier).toBe('flagship')
+  })
+
+  it('gates enable_auto_merge safely, handles non-fatal GraphQL errors without overwriting review, and applies riskFlag', async () => {
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+
+    const runScenario = async (scenario: {
+      files: Array<Record<string, unknown>>
+      gqlMode: 'ok' | 'forbidden'
+      proposals: SafeOutputProposal[]
+    }) => {
+      const postedComments: string[] = []
+      const patchedComments: string[] = []
+      let gqlAutoMergeCalls = 0
+      const logs: string[] = []
+
+      const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+        if (url === 'https://api.github.com/user')
+          return new Response('{}', { status: 403 })
+        if (url.includes('/pulls/70/files'))
+          return new Response(JSON.stringify(scenario.files), { status: 200 })
+        if (method === 'GET' && url.endsWith('/pulls/70')) {
+          return new Response(JSON.stringify({
+            number: 70,
+            state: 'open',
+            node_id: 'PR_kwDO_70',
+            mergeable_state: 'clean',
+            head: { ref: 'feat/safe', repo: { full_name: 'harlan-zw/pulld' } },
+          }), { status: 200 })
+        }
+        if (method === 'GET' && url.includes('/issues/70/comments')) {
+          return new Response(JSON.stringify(
+            postedComments.length > 0
+              ? [{ id: 7001, body: postedComments.at(-1), user: { login: 'github-actions[bot]' } }]
+              : [],
+          ), { status: 200 })
+        }
+        if (method === 'GET' && url.includes('/pulls/70/comments'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.includes('/issues/70/comments')) {
+          postedComments.push(String(body?.body ?? ''))
+          return new Response(JSON.stringify({ id: 7001, html_url: 'https://github.com/harlan-zw/pulld/pull/70#issuecomment-7001' }), { status: 201 })
+        }
+        if (method === 'PATCH' && url.includes('/issues/comments/7001')) {
+          patchedComments.push(String(body?.body ?? ''))
+          return new Response(JSON.stringify({ id: 7001, html_url: 'https://github.com/harlan-zw/pulld/pull/70#issuecomment-7001' }), { status: 200 })
+        }
+        if (method === 'POST' && url.endsWith('/graphql')) {
+          const query = String(body?.query ?? '')
+          if (query.includes('enablePullRequestAutoMerge')) {
+            gqlAutoMergeCalls++
+            if (scenario.gqlMode === 'forbidden')
+              return new Response(JSON.stringify({ data: null, errors: [{ type: 'FORBIDDEN', message: 'Auto-merge is not enabled for this repository' }] }), { status: 200 })
+            return new Response(JSON.stringify({ data: { enablePullRequestAutoMerge: { pullRequest: { id: 'PR_kwDO_70', autoMergeRequest: { enabledAt: '2026-12-06T00:00:00Z' } } } } }), { status: 200 })
+          }
+          return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+        }
+        if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+          const spec = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+          return new Response(JSON.stringify({ id: spec.id, state: 'queued' }), { status: 201 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        prNumber: 70,
+        trigger: 'pr_review',
+        prompt: 'Review PR.',
+        allowedOutputs: ['post_review', 'comment', 'enable_auto_merge'],
+        skipSnapshot: true,
+        githubToken: 'ghs_test_token',
+        relayToken: 'static-client-token',
+        fetch: fetchFn,
+        onLog: line => logs.push(line),
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-70'
+            let seq = 1
+            for (const proposal of scenario.proposals)
+              sock.receive({ _tag: 'RelayEvent', event: { seq: seq++, ts: seq, jobId, type: 'job.proposal', round: 1, proposal } })
+            sock.receive({ _tag: 'RelayEvent', event: { seq: seq++, ts: seq, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+      return { res, postedComments, patchedComments, gqlAutoMergeCalls, logs }
+    }
+
+    const cleanProposals: SafeOutputProposal[] = [
+      { type: 'post_review', prNumber: 70, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3, visionFit: 'Aligned', scopeFit: 'Focused' },
+      { type: 'enable_auto_merge', prNumber: 70, mergeMethod: 'SQUASH' },
+    ]
+    const containedFiles = [
+      { filename: 'src/util.ts', status: 'modified', additions: 8, deletions: 2 },
+      { filename: 'test/util.test.ts', status: 'modified', additions: 12, deletions: 0 },
+    ]
+
+    // 1. Sensitive path drops enable_auto_merge (0 GraphQL calls) and marks review Delicate
+    const sensitiveRun = await runScenario({
+      files: [{ filename: 'src/auth/token.ts', status: 'modified', additions: 5, deletions: 1 }],
+      gqlMode: 'ok',
+      proposals: cleanProposals,
+    })
+    expect(sensitiveRun.res._tag).toBe('Ok')
+    expect(sensitiveRun.gqlAutoMergeCalls).toBe(0)
+    expect(sensitiveRun.patchedComments.at(-1)).toContain('⚪ **Delicate** · sensitive path · V60')
+    expect(sensitiveRun.patchedComments.at(-1)).toContain('Needs human review:')
+    expect(sensitiveRun.logs.some(line => line.includes('Dropping enable_auto_merge'))).toBe(true)
+
+    // 2. Non-fatal GraphQL rejection on Contained PR logs warning and preserves clean Ready comment without Error overwrite
+    const gqlRejectedRun = await runScenario({
+      files: containedFiles,
+      gqlMode: 'forbidden',
+      proposals: cleanProposals,
+    })
+    expect(gqlRejectedRun.res._tag).toBe('Ok')
+    if (gqlRejectedRun.res._tag === 'Ok') {
+      expect(gqlRejectedRun.res.value.status).toBe('succeeded')
+      expect(gqlRejectedRun.res.value.shouldFail).toBe(false)
+      expect(gqlRejectedRun.res.value.published.map(p => p.type)).toEqual(['post_review'])
+    }
+    expect(gqlRejectedRun.gqlAutoMergeCalls).toBe(1)
+    expect(gqlRejectedRun.patchedComments.at(-1)).toContain('🟢 **Ready** · V60')
+    expect(gqlRejectedRun.patchedComments.at(-1)).not.toContain('auto-merge')
+    expect(gqlRejectedRun.patchedComments.at(-1)).not.toContain('⚪ **Error**')
+    expect(gqlRejectedRun.logs.some(line => line.includes('enable_auto_merge failed (non-fatal)'))).toBe(true)
+
+    // 3. Clean Contained PR with GraphQL success shows Ready · auto-merge · V60
+    const gqlOkRun = await runScenario({
+      files: containedFiles,
+      gqlMode: 'ok',
+      proposals: cleanProposals,
+    })
+    expect(gqlOkRun.res._tag).toBe('Ok')
+    if (gqlOkRun.res._tag === 'Ok')
+      expect(gqlOkRun.res.value.published.map(p => p.type)).toEqual(['post_review', 'enable_auto_merge'])
+    expect(gqlOkRun.gqlAutoMergeCalls).toBe(1)
+    expect(gqlOkRun.patchedComments.at(-1)).toContain('🟢 **Ready** · auto-merge · V60')
+  })
+
+  it('forces draft: true and prepends warning on propose_patch when issue-to-PR drift guard triggers DemoteToSpec', async () => {
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+    const publishedProposals: SafeOutputProposal[] = []
+    const sensitiveDiff = [
+      'diff --git a/src/auth/session.ts b/src/auth/session.ts',
+      '--- a/src/auth/session.ts',
+      '+++ b/src/auth/session.ts',
+      '@@ -1 +1,2 @@',
+      '-export const ttl = 60',
+      '+export const ttl = 120',
+      '+export const strict = true',
+    ].join('\n')
+
+    const mockPublisher = {
+      publish: vi.fn(async (proposal: SafeOutputProposal) => {
+        publishedProposals.push(proposal)
+        return ok({ type: 'propose_patch' as const, branch: 'pulld/fix', prNumber: 90, created: true, draft: true })
+      }),
+      publishAll: vi.fn(async (proposals: readonly SafeOutputProposal[]) => {
+        publishedProposals.push(...proposals)
+        return ok(proposals.map(() => ({ type: 'propose_patch' as const, branch: 'pulld/fix', prNumber: 90, created: true, draft: true })))
+      }),
+    }
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (url === 'https://api.github.com/user')
+        return new Response('{}', { status: 403 })
+      if (method === 'GET' && url.includes('/issues/88/comments')) {
+        return new Response(JSON.stringify([{
+          id: 8801,
+          body: `${formatTriageMarker(88)}\n🟢 **Ready** · worth 4/5 · ease 5/5\n\nSimple tweak.`,
+          user: { login: 'github-actions[bot]' },
+        }]), { status: 200 })
+      }
+      if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+        const spec = JSON.parse(String(init?.body ?? '{}')) as { id: string }
+        return new Response(JSON.stringify({ id: spec.id, state: 'queued' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      issueNumber: 88,
+      trigger: 'issue_opened',
+      prompt: 'Implement issue #88.',
+      allowedOutputs: ['propose_patch', 'comment'],
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      publisher: mockPublisher,
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-drift'
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'propose_patch',
+                title: 'feat: adjust auth session ttl',
+                body: 'Implements issue #88.',
+                diff: sensitiveDiff,
+                draft: false,
+              },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(publishedProposals).toHaveLength(1)
+    const patch = publishedProposals[0]
+    expect(patch?.type).toBe('propose_patch')
+    if (patch?.type === 'propose_patch') {
+      expect(patch.draft).toBe(true)
+      expect(patch.body).toContain('Implementation drift detected')
+      expect(patch.body).toContain('Implements issue #88.')
+    }
   })
 })

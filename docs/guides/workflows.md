@@ -31,6 +31,7 @@ jobs:
   pulld:
     if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
+    secrets: inherit
 ```
 
 This single caller handles four event groups:
@@ -42,55 +43,78 @@ This single caller handles four event groups:
 | `pull_request_review_comment` | `review_comment` | Replies inline inside review threads via `reply_review_comment`. |
 | `issues` | `issue_opened` | Runs issue triage or implementation when configured. |
 
+## Zero-touch bot identity
+
+Keep `secrets: inherit` on each caller job to publish under a custom bot without changing workflow files.
+Reusable workflows (`pulld.yml@v0`, `automations.yml@v0`, and `run-fork-review.yml@v0`) resolve credentials in this order:
+
+1. **GitHub App bot:** Pass explicit `app-id` and `app-private-key`, or set repository/organization variable `PULLD_APP_ID` and secret `PULLD_APP_PRIVATE_KEY`.
+2. **User bot:** Pass explicit `github-token`, or set repository/organization secret `PULLD_GITHUB_TOKEN`.
+3. **Default fallback:** When no custom credentials are configured, Pulld uses `GITHUB_TOKEN`.
+
 ## Configure `.pulld.yaml` on the default branch
 
 Keep repository review rules declarative in `.pulld.yaml` at the repository root.
 Pulld loads `.pulld.yaml` from the trusted base or default branch so a pull request cannot weaken its own review policy.
-Even on fork pull request comments, `pulld.yml@v0` checks out only the trusted base branch with `fetch-depth: 1`, `skip-snapshot: 'true'`, and `trust-tier: 'untrusted'` to load `.pulld.yaml` safely.
+On fork pull request comments, `pulld.yml@v0` checks out only the trusted base branch with `fetch-depth: 1`, `skip-snapshot: 'true'`, and `trust-tier: 'untrusted'`.
 
 ```yaml
-version: 1
-
-review:
-  roles:
-    - correctness
-    - security
+preset: balanced
+verify: pnpm check
+autoMerge: false
+reviewers:
+  - correctness
+  - security
+mergeRisk:
   ignorePaths:
     - '**/dist/**'
     - '**/*.snap'
-
-gate:
-  enabled: true
-  skipProseOnly: true
-  sanityMaxFiles: 3
-  sanityMaxLines: 40
-  directionMode: live
+  sensitivePaths:
+    - '**/migrations/**'
+    - '**/auth/**'
+protectedPaths:
+  - 'deploy/**'
+labels:
+  ready: ready
+  spec: needs-spec
+  needsInfo: needs-info
 ```
 
-See [examples/pulld-mdream.yaml](../../examples/pulld-mdream.yaml) for an example with path-scoped checks.
+Supported `.pulld.yaml` fields:
+
+| Field | Purpose |
+| --- | --- |
+| `preset` | Starter preset (`strict`, `balanced`, `frugal`, or `rapid`). Defaults to `balanced`. |
+| `verify` | In-runner shell command executed inside Bubblewrap before publishing patches. |
+| `autoMerge` | Enable opt-in auto-merge for verified low-risk pull requests (`true` or `false`). |
+| `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |
+| `mergeRisk.sensitivePaths` | Glob patterns that elevate merge risk and require flagship review. |
+| `mergeRisk.ignorePaths` | Glob patterns ignored during merge-risk scoring. |
+| `protectedPaths` | Glob patterns that block agent patch proposals. |
+| `labels` | Repository label names for `ready`, `spec`, and `needsInfo`. |
+
+See [examples/presets/](../../examples/presets/) for starter `.pulld.yaml` files.
 
 ## Select a preset (`pulld/presets`)
 
 Use one of four built-in presets in `.pulld.yaml` or programmatically through `pulld/presets`:
 
-| Preset | Focus | Reviewers | Default model tier | Post-merge check |
-| --- | --- | --- | --- | --- |
-| `strict` | Maximum safety | `correctness`, `security`, `regression` | `flagship` | `release-and-smoke` |
-| `balanced` | Speed and safety | `correctness` | `flagship` (`standard` stage 1) | `deploy-and-smoke` |
-| `frugal` | Minimum token cost | `correctness` | `standard` (`fast` stage 1) | `ci-only` |
-| `rapid` | Maximum ship speed | `correctness` | `fast` | `light-smoke` |
+| Preset | Focus | Reviewers | Default model tier |
+| --- | --- | --- | --- |
+| `strict` | Maximum safety | `correctness`, `security`, `regression` | `flagship` |
+| `balanced` | Speed and safety | `correctness` | `flagship` (`standard` stage 1) |
+| `frugal` | Minimum token cost | `correctness` | `standard` (`fast` stage 1) |
+| `rapid` | Maximum ship speed | `correctness` | `fast` |
 
 High-risk changes (sensitive paths, external forks, or low ease scores) always elevate to the `flagship` model tier.
 See [examples/presets/](../../examples/presets/) for complete YAML examples.
 
 ```ts
-import { createPresetPlugin, resolveReviewPolicy } from 'pulld/presets'
+import { resolveReviewPolicy } from 'pulld/presets'
 
 const resolved = resolveReviewPolicy({ preset: 'strict' })
-if (resolved._tag === 'Ok') {
-  const plugin = createPresetPlugin({ policy: resolved.value })
-  console.log(plugin.name)
-}
+if (resolved._tag === 'Ok')
+  console.log(resolved.value.reviewers)
 ```
 
 ## Opt-in fork pull request reviews
@@ -107,7 +131,7 @@ Comment commands and thread replies stay in `pulld.yml`, so the two workflows ne
 - **Codemode automations:** Pass `script: examples/automations/ci-watch.ts` to run a local TypeScript or JavaScript gate before waking the daemon.
   Return `null` to skip with zero tokens, `{ closeStateIssue: true }` to close the state issue with zero tokens, or `{ prompt, context }` to wake the agent with targeted evidence.
 - **Post-release checks:** Call `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` on `release: [published]` to run a live `smoke-command` and wake the daemon only if verification fails (see [pulld-verify-release.yml](../../examples/workflows/pulld-verify-release.yml)).
-- **Branch repair:** Call `harlan-zw/pulld/.github/workflows/run.yml@v0` with `allow-push-to-pr-branch: true` and a `verify` command to push verified repair commits directly to same-repo pull request branches (see [pulld-repair.yml](../../examples/workflows/pulld-repair.yml)).
+- **Branch repair:** Call `harlan-zw/pulld/.github/workflows/pulld.yml@v0` with `secrets: inherit`, `allow-push-to-pr-branch: true`, and a `verify` command to push verified repair commits directly to same-repo pull request branches (see [pulld-repair.yml](../../examples/workflows/pulld-repair.yml)).
 
 ## Extend Pulld with a plugin
 
