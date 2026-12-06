@@ -8,7 +8,14 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatActionSummaryMarkdown, loadStateIssue, mintGitHubOidcToken, runAction, runActionFromEnv } from '../src/action.ts'
-import { formatStateMarker } from '../src/publisher.ts'
+import { runCli } from '../src/cli.ts'
+import {
+  findingFingerprint,
+  formatDismissedMarker,
+  formatStateMarker,
+  renderCanonicalReviewComment,
+  renderInlineFindingComment,
+} from '../src/publisher.ts'
 import { ok } from '../src/types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -1544,7 +1551,7 @@ describe('pulld action v1', () => {
         action: 'created',
         pull_request: { number: 55 },
         sender: { login: 'harlan-zw' },
-        comment: { id: 888, path: 'src/index.ts', line: 10, body: 'Why export this?', author_association: 'OWNER', user: { login: 'harlan-zw' } },
+        comment: { id: 888, path: 'src/index.ts', line: 10, body: '@pulld Why export this?', author_association: 'OWNER', user: { login: 'harlan-zw' } },
       },
       skipSnapshot: true,
       relayToken: 'static-client-token',
@@ -1744,5 +1751,1010 @@ describe('pulld action v1', () => {
         baseRef: 'main',
       },
     })
+  })
+
+  it('runs codemode automationScript for Skip, CloseStateIssue, InvokeAgent, and blocks untrusted tier', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-auto-'))
+    tempDirs.push(wsDir)
+
+    await writeFile(join(wsDir, 'skip.mjs'), 'export default async () => null\n', 'utf8')
+    await writeFile(
+      join(wsDir, 'close.mjs'),
+      'export default async () => ({ closeStateIssue: true, title: "CI green", body: "All runs passed." })\n',
+      'utf8',
+    )
+    await writeFile(
+      join(wsDir, 'invoke.mjs'),
+      'export default async () => ({ prompt: "Fix failing lint job", context: { failedJob: "lint" }, allowedOutputs: ["propose_patch", "comment"], priority: 25, agent: "codex", model: "gpt-5" })\n',
+      'utf8',
+    )
+
+    let relayCalls = 0
+    let closedIssuePatch: Record<string, unknown> | null = null
+    const captured: { job: Record<string, unknown> | null, archive: Uint8Array | null } = { job: null, archive: null }
+    let openStateIssues: unknown[] = []
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (url.includes('relay.pulld.dev/v1/snapshots/') && method === 'PUT') {
+        relayCalls++
+        captured.archive = init?.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (url.endsWith('/v1/jobs') && method === 'POST') {
+        relayCalls++
+        captured.job = body ?? null
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      if (method === 'GET' && url.includes('/issues?state=open'))
+        return new Response(JSON.stringify(openStateIssues), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/71/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PATCH' && url.includes('/issues/71')) {
+        closedIssuePatch = body ?? null
+        return new Response(JSON.stringify({ number: 71, html_url: 'https://github.com/harlan-zw/pulld/issues/71' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. Untrusted tier is rejected before running script
+    const untrustedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: wsDir,
+      trustTier: 'untrusted',
+      automationScript: 'skip.mjs',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(untrustedRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(relayCalls).toBe(0)
+
+    // 2. Skip decision -> neutral no_op, 0 relay calls
+    const skipRes = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'abcdef1234567890abcdef1234567890abcdef12',
+      GITHUB_WORKSPACE: wsDir,
+      INPUT_AUTOMATION_SCRIPT: 'skip.mjs',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, { fetch: fetchFn, onLog: () => {} })
+    expect(skipRes._tag).toBe('Ok')
+    if (skipRes._tag === 'Ok') {
+      expect(skipRes.value.status).toBe('neutral')
+      expect(skipRes.value.neutralReason).toBe('no_op')
+      expect(skipRes.value.shouldFail).toBe(false)
+    }
+    expect(relayCalls).toBe(0)
+
+    // 3. CloseStateIssue decision -> closes open tracker issue with 0 relay calls
+    openStateIssues = [{
+      number: 71,
+      title: 'CI Tracker',
+      html_url: 'https://github.com/harlan-zw/pulld/issues/71',
+      updated_at: '2026-12-06T00:00:00Z',
+      author_association: 'OWNER',
+      user: { login: 'harlan-zw' },
+      labels: [],
+      body: `Tracking failures\n\n${formatStateMarker('ci-review')}`,
+    }]
+    const closeRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: wsDir,
+      stateKey: 'ci-review',
+      automationScript: 'close.mjs',
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(closeRes._tag).toBe('Ok')
+    if (closeRes._tag === 'Ok') {
+      expect(closeRes.value.status).toBe('succeeded')
+      expect(closeRes.value.published).toEqual([
+        expect.objectContaining({ type: 'upsert_issue', number: 71, stateKey: 'ci-review', action: 'closed' }),
+      ])
+    }
+    expect(closedIssuePatch).toMatchObject({ title: 'CI green', state: 'closed' })
+    expect(relayCalls).toBe(0)
+
+    // 4. InvokeAgent decision -> dispatches job with returned prompt, overrides, and merged context
+    openStateIssues = []
+    const invokeRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: wsDir,
+      automationScript: 'invoke.mjs',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(invokeRes._tag).toBe('Ok')
+    expect(captured.job).toMatchObject({
+      prompt: 'Fix failing lint job',
+      allowedOutputs: ['propose_patch', 'comment'],
+      priority: 25,
+      backend: 'codex',
+      model: 'gpt-5',
+    })
+    expect(captured.archive).not.toBeNull()
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-auto-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(captured.archive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    const ctx = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as Record<string, unknown>
+    expect(ctx).toMatchObject({ failedJob: 'lint' })
+  })
+
+  it('gates built-in ci-review routine with zero tokens when failedRuns is empty (Skip or CloseStateIssue)', async () => {
+    let relayCalls = 0
+    let closedStatePatch: Record<string, unknown> | null = null
+    let openStateIssues: unknown[] = []
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (url.includes('relay.pulld.dev')) {
+        relayCalls++
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      if (method === 'GET' && url.includes('/issues?state=open'))
+        return new Response(JSON.stringify(openStateIssues), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/72/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PATCH' && url.includes('/issues/72')) {
+        closedStatePatch = body ?? null
+        return new Response(JSON.stringify({ number: 72, html_url: 'https://github.com/harlan-zw/pulld/issues/72' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. No open state issue -> Skip with 0 relay calls
+    const skipped = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Inspect CI failures.',
+      routine: 'ci-review',
+      stateKey: 'ci-review',
+      contextJson: { failedRuns: [] },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(skipped._tag).toBe('Ok')
+    if (skipped._tag === 'Ok') {
+      expect(skipped.value.status).toBe('neutral')
+      expect(skipped.value.neutralReason).toBe('no_op')
+    }
+    expect(relayCalls).toBe(0)
+
+    // 2. Open state issue exists -> closes tracker with 0 relay calls
+    openStateIssues = [{
+      number: 72,
+      title: 'CI Review Tracker',
+      html_url: 'https://github.com/harlan-zw/pulld/issues/72',
+      updated_at: '2026-12-06T00:00:00Z',
+      author_association: 'OWNER',
+      user: { login: 'harlan-zw' },
+      labels: [],
+      body: `Old failure\n\n${formatStateMarker('ci-review')}`,
+    }]
+    const closed = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prompt: 'Inspect CI failures.',
+      routine: 'ci-review',
+      stateKey: 'ci-review',
+      contextJson: { failedRuns: [] },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(closed._tag).toBe('Ok')
+    if (closed._tag === 'Ok') {
+      expect(closed.value.status).toBe('succeeded')
+      expect(closed.value.published).toEqual([
+        expect.objectContaining({ type: 'upsert_issue', number: 72, action: 'closed' }),
+      ])
+    }
+    expect(closedStatePatch).toMatchObject({ state: 'closed' })
+    expect(relayCalls).toBe(0)
+  })
+
+  it('executes 1-click file-issue (POST /issues + Filed comment) and dismiss (pulld:dismissed marker) checkboxes with zero LLM calls', async () => {
+    const finding = {
+      summary: 'Extract retry helper',
+      proof: 'Retry logic is duplicated across two handlers.',
+      fix: 'move shared backoff helper to src/retry.ts.',
+      severity: 'medium' as const,
+      confidence: 82,
+      path: 'src/client.ts',
+      line: 30,
+      scope: 'change' as const,
+    }
+    const fp = findingFingerprint(finding)
+    const beforeOverview = renderCanonicalReviewComment({
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      prNumber: 90,
+      findings: [finding],
+      showControls: true,
+    })
+    const afterFileIssue = beforeOverview.replace(
+      `- [ ] File issue <!-- pulld:action:file-issue:${fp} -->`,
+      `- [x] File issue <!-- pulld:action:file-issue:${fp} -->`,
+    )
+    const afterDismiss = beforeOverview.replace(
+      `- [ ] Dismiss <!-- pulld:action:dismiss:${fp} -->`,
+      `- [x] Dismiss <!-- pulld:action:dismiss:${fp} -->`,
+    )
+
+    let relayCalls = 0
+    const capturedIssue: { payload: Record<string, unknown> | null } = { payload: null }
+    const postedPrComments: string[] = []
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (url.includes('relay.pulld.dev')) {
+        relayCalls++
+        return new Response('{}', { status: 503 })
+      }
+      if (method === 'GET' && url.includes('/issues?state=open'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.endsWith('/repos/harlan-zw/pulld/issues')) {
+        capturedIssue.payload = body ?? null
+        return new Response(JSON.stringify({ number: 123, html_url: 'https://github.com/harlan-zw/pulld/issues/123' }), { status: 201 })
+      }
+      if (method === 'POST' && url.includes('/issues/90/comments')) {
+        postedPrComments.push(String(body?.body ?? ''))
+        return new Response(JSON.stringify({ id: 901, html_url: 'https://github.com/harlan-zw/pulld/pull/90#issuecomment-901' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. file-issue checkbox creates GitHub issue and posts Filed confirmation
+    const fileRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'edited',
+        issue: { number: 90, pull_request: {} },
+        sender: { login: 'harlan-zw' },
+        comment: { body: afterFileIssue, user: { login: 'github-actions[bot]' }, author_association: 'NONE' },
+        changes: { body: { from: beforeOverview } },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(fileRes._tag).toBe('Ok')
+    if (fileRes._tag === 'Ok') {
+      expect(fileRes.value.status).toBe('succeeded')
+      expect(fileRes.value.published).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'create_issue', number: 123, created: true }),
+      ]))
+    }
+    expect(capturedIssue.payload).toMatchObject({ title: 'Follow-up: Extract retry helper' })
+    expect(String(capturedIssue.payload?.body)).toContain('move shared backoff helper to src/retry.ts.')
+    expect(postedPrComments[0]).toContain('🟣 **Filed** · #123 (https://github.com/harlan-zw/pulld/issues/123)')
+
+    // 2. dismiss checkbox posts durable pulld:dismissed marker comment
+    const dismissRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'edited',
+        issue: { number: 90, pull_request: {} },
+        sender: { login: 'harlan-zw' },
+        comment: { body: afterDismiss, user: { login: 'github-actions[bot]' }, author_association: 'NONE' },
+        changes: { body: { from: beforeOverview } },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(dismissRes._tag).toBe('Ok')
+    expect(postedPrComments[1]).toContain(formatDismissedMarker(fp))
+    expect(postedPrComments[1]).toContain('⚪ **Dismissed** · finding suppressed on future runs.')
+    expect(relayCalls).toBe(0)
+  })
+
+  it('passes priorFindings and dismissedFingerprints on pr_review and formats triage_issue in summary markdown', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-dedupe-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, 'server.ts'), 'export const ok = true\n', 'utf8')
+
+    const openFinding = {
+      summary: 'Missing rate limit',
+      proof: 'Endpoint allows unlimited bursts.',
+      fix: 'add token bucket rate limiter.',
+      severity: 'high' as const,
+      confidence: 88,
+      path: 'src/server.ts',
+      line: 14,
+      scope: 'change' as const,
+    }
+    const dismissedFinding = {
+      summary: 'Prefer explicit return type',
+      proof: 'Function omits return annotation.',
+      fix: 'add return type.',
+      severity: 'medium' as const,
+      confidence: 75,
+      path: 'src/server.ts',
+      line: 20,
+      scope: 'change' as const,
+    }
+    const openFp = findingFingerprint(openFinding)
+    const dismissedFp = findingFingerprint(dismissedFinding)
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+
+    let registeredPrompt = ''
+    let uploadedArchive: Uint8Array | null = null
+    let finalOverviewBody = ''
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'PUT' && url.includes('/v1/snapshots/')) {
+        uploadedArchive = init?.body instanceof Uint8Array ? init.body : null
+        return new Response(JSON.stringify({ url }), { status: 200 })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        registeredPrompt = String(body?.prompt ?? '')
+        return new Response(JSON.stringify({ id: String(body?.id ?? 'job-dedupe') }), { status: 201 })
+      }
+      if (method === 'GET' && url.includes('/issues/95/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 9501,
+            user: { login: 'github-actions[bot]' },
+            body: `${formatDismissedMarker(dismissedFp)}\n⚪ **Dismissed** · finding suppressed on future runs.`,
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/95/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 9502,
+            user: { login: 'github-actions[bot]' },
+            path: 'src/server.ts',
+            line: 14,
+            body: renderInlineFindingComment(openFinding, { headSha }),
+          },
+          {
+            id: 9503,
+            user: { login: 'github-actions[bot]' },
+            path: 'src/server.ts',
+            line: 20,
+            body: renderInlineFindingComment(dismissedFinding, { headSha }),
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'POST' && url.includes('/issues/95/comments')) {
+        finalOverviewBody = String(body?.body ?? '')
+        return new Response(JSON.stringify({ id: 9504, html_url: 'https://github.com/harlan-zw/pulld/pull/95#issuecomment-9504' }), { status: 201 })
+      }
+      if (method === 'POST' && url.includes('/pulls/95/reviews'))
+        return new Response(JSON.stringify({ id: 9505 }), { status: 200 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      prNumber: 95,
+      trigger: 'pr_review',
+      prompt: 'Review PR changes.',
+      allowedOutputs: ['post_review', 'comment'],
+      workspaceDir: wsDir,
+      postWorkingComment: false,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-dedupe'
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude' },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'post_review',
+                prNumber: 95,
+                event: 'COMMENT',
+                body: '',
+                comments: [],
+                findings: [openFinding, dismissedFinding],
+              },
+            },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(registeredPrompt).toContain('Reuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate.')
+    expect(finalOverviewBody).toContain('Missing rate limit')
+    expect(finalOverviewBody).not.toContain('Prefer explicit return type')
+
+    expect(uploadedArchive).not.toBeNull()
+    const extractDir = await mkdtemp(join(tmpdir(), 'pulld-dedupe-extract-'))
+    tempDirs.push(extractDir)
+    const archivePath = join(extractDir, 'snap.tar.gz')
+    await writeFile(archivePath, Buffer.from(uploadedArchive!))
+    await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir])
+    const contextJson = JSON.parse(await readFile(join(extractDir, '.pulld-context.json'), 'utf8')) as {
+      priorFindings?: Array<{ fingerprint: string, path?: string, line?: number, summary?: string }>
+    }
+    expect(contextJson.priorFindings).toEqual([
+      {
+        fingerprint: openFp,
+        path: 'src/server.ts',
+        line: 14,
+        summary: 'Missing rate limit',
+      },
+    ])
+
+    const summaryMd = formatActionSummaryMarkdown({
+      jobId: 'job-triage-1',
+      status: 'succeeded',
+      verifyRounds: [],
+      proposals: [],
+      published: [
+        { type: 'triage_issue', issueNumber: 101, commentId: 202, updated: false, labels: ['ready'], url: 'https://github.com/harlan-zw/pulld/issues/101#issuecomment-202' },
+      ],
+      shouldFail: false,
+    })
+    expect(summaryMd).toContain('Issue triage on #101 (created, labels: ready)')
+  })
+
+  it('enforces automationScript allowedOutputs ceiling, CloseStateIssue ceiling, and preserves workflow verifyCommand', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-ceiling-'))
+    tempDirs.push(wsDir)
+
+    await writeFile(
+      join(wsDir, 'escalate.mjs'),
+      'export default async () => ({ prompt: "Try escalate", allowedOutputs: ["propose_patch", "comment"] })\n',
+      'utf8',
+    )
+    await writeFile(
+      join(wsDir, 'close.mjs'),
+      'export default async () => ({ closeStateIssue: true, title: "Done", body: "Resolved" })\n',
+      'utf8',
+    )
+    await writeFile(
+      join(wsDir, 'verify-override.mjs'),
+      'export default async () => ({ prompt: "Fix bug", allowedOutputs: ["propose_patch"], verify: "echo evil" })\n',
+      'utf8',
+    )
+
+    const { fetchFn: relayFetch, getJobId } = makeRelayFetch()
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes('/issues?state=open')) {
+        return new Response(JSON.stringify([{
+          number: 73,
+          title: 'Tracker',
+          html_url: 'https://github.com/harlan-zw/pulld/issues/73',
+          updated_at: '2026-12-06T00:00:00Z',
+          author_association: 'OWNER',
+          user: { login: 'harlan-zw' },
+          labels: [],
+          body: `Open\n\n${formatStateMarker('ci-review')}`,
+        }]), { status: 200 })
+      }
+      if (url.includes('/issues/73/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      return relayFetch(input, init)
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. Script requesting propose_patch outside workflow ceiling ["comment"] -> Authorization error
+    const escalated = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: wsDir,
+      allowedOutputs: ['comment'],
+      automationScript: 'escalate.mjs',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(escalated).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    // 2. CloseStateIssue when workflow ceiling excludes upsert_issue -> Authorization error
+    const blockedClose = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: wsDir,
+      stateKey: 'ci-review',
+      allowedOutputs: ['comment'],
+      automationScript: 'close.mjs',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(blockedClose).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    // 3. Explicit workflow verifyCommand cannot be overwritten by decision.verify
+    let seenVerifyCommand = ''
+    const verifyRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      workspaceDir: wsDir,
+      allowedOutputs: ['propose_patch'],
+      verifyCommand: 'pnpm test:run',
+      automationScript: 'verify-override.mjs',
+      skipSnapshot: true,
+      dryRun: true,
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      runVerify: async (input) => {
+        seenVerifyCommand = input.verifyCommand
+        return { passed: true, output: 'ok' }
+      },
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = getJobId()
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'propose_patch', title: 'fix: ok', body: 'ok', diff: ROUND_2_DIFF },
+            },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' },
+          })
+        })
+        return sock
+      },
+    })
+    expect(verifyRes._tag).toBe('Ok')
+    expect(seenVerifyCommand).toBe('pnpm test:run')
+  })
+
+  it('requires bot ownership for edited checkboxes, ignores deleted comments, and guards pull_request_review_comment', async () => {
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.includes('/pulls/comments/500'))
+        return new Response(JSON.stringify({ id: 500, user: { login: 'github-actions[bot]' }, body: 'Bot finding' }), { status: 200 })
+      if (method === 'GET' && url.includes('/pulls/comments/501'))
+        return new Response(JSON.stringify({ id: 501, user: { login: 'teammate' }, body: 'Human comment' }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. Non-bot comment edited with planted pulld:action checkbox -> neutral no_op
+    const plantedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'edited',
+        issue: { number: 15, pull_request: {} },
+        sender: { login: 'harlan-zw' },
+        comment: {
+          body: '- [x] Fix <!-- pulld:action:fix:abc123 -->',
+          user: { login: 'external-attacker' },
+          author_association: 'NONE',
+        },
+        changes: { body: { from: '- [ ] Fix <!-- pulld:action:fix:abc123 -->' } },
+      },
+      skipSnapshot: true,
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(plantedRes._tag).toBe('Ok')
+    if (plantedRes._tag === 'Ok')
+      expect(plantedRes.value.neutralReason).toBe('no_op')
+
+    // 2. Deleted issue_comment containing @pulld review -> neutral no_op
+    const deletedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'deleted',
+        issue: { number: 15, pull_request: {} },
+        sender: { login: 'harlan-zw' },
+        comment: { body: '@pulld review', author_association: 'OWNER' },
+      },
+      skipSnapshot: true,
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(deletedRes._tag).toBe('Ok')
+    if (deletedRes._tag === 'Ok')
+      expect(deletedRes.value.neutralReason).toBe('no_op')
+
+    // 3. pull_request_review_comment from Bot sender -> neutral no_op
+    const botRc = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'pull_request_review_comment',
+      eventPayload: {
+        action: 'created',
+        pull_request: { number: 15 },
+        sender: { login: 'harlan-zw', type: 'Bot' },
+        comment: { id: 601, body: '@pulld check this', author_association: 'OWNER' },
+      },
+      skipSnapshot: true,
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(botRc._tag).toBe('Ok')
+    if (botRc._tag === 'Ok')
+      expect(botRc.value.neutralReason).toBe('no_op')
+
+    // 4. pull_request_review_comment with edited action -> neutral no_op
+    const editedRc = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'pull_request_review_comment',
+      eventPayload: {
+        action: 'edited',
+        pull_request: { number: 15 },
+        sender: { login: 'harlan-zw', type: 'User' },
+        comment: { id: 602, body: '@pulld check this', author_association: 'OWNER' },
+      },
+      skipSnapshot: true,
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(editedRc._tag).toBe('Ok')
+    if (editedRc._tag === 'Ok')
+      expect(editedRc.value.neutralReason).toBe('no_op')
+
+    // 5. Human-to-human review comment reply (parent owned by human) -> neutral no_op
+    const humanThreadRc = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'pull_request_review_comment',
+      eventPayload: {
+        action: 'created',
+        pull_request: { number: 15 },
+        sender: { login: 'harlan-zw', type: 'User' },
+        comment: { id: 603, in_reply_to_id: 501, body: 'Good point, will rename', author_association: 'OWNER' },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(humanThreadRc._tag).toBe('Ok')
+    if (humanThreadRc._tag === 'Ok')
+      expect(humanThreadRc.value.neutralReason).toBe('no_op')
+
+    // 6. Maintainer replying directly to bot-owned review thread (in_reply_to_id=500) -> dispatches job!
+    const botThreadRc = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'pull_request_review_comment',
+      eventPayload: {
+        action: 'created',
+        pull_request: { number: 15 },
+        sender: { login: 'harlan-zw', type: 'User' },
+        comment: { id: 604, in_reply_to_id: 500, body: 'Is this still needed after refactor?', author_association: 'OWNER' },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(botThreadRc._tag).toBe('Ok')
+    if (botThreadRc._tag === 'Ok')
+      expect(botThreadRc.value.neutralReason).toBe('daemon_offline')
+  })
+
+  it('fails closed on deleted forks and workflow_run forks, and applies relay trustTier/allowedOutputs downgrades locally', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-fork-'))
+    tempDirs.push(wsDir)
+
+    const deletedForkPath = join(wsDir, 'deleted-fork.json')
+    await writeFile(deletedForkPath, JSON.stringify({
+      action: 'opened',
+      pull_request: { number: 10, head: { sha: 'a'.repeat(40), repo: null }, base: { ref: 'main' } },
+      repository: { full_name: 'harlan-zw/pulld' },
+    }), 'utf8')
+
+    const wfForkPath = join(wsDir, 'wf-fork.json')
+    await writeFile(wfForkPath, JSON.stringify({
+      action: 'completed',
+      workflow_run: { head_repository: { full_name: 'stranger/pulld' } },
+      repository: { full_name: 'harlan-zw/pulld' },
+    }), 'utf8')
+
+    const submittedJobs: Array<Record<string, unknown>> = []
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        submittedJobs.push(JSON.parse(String(init.body)) as Record<string, unknown>)
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'a'.repeat(40),
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: deletedForkPath,
+      INPUT_PROMPT: 'Review deleted fork PR',
+      INPUT_ALLOWED_OUTPUTS: 'propose_patch,post_review',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, { fetch: fetchFn, onLog: () => {} })
+
+    await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'a'.repeat(40),
+      GITHUB_EVENT_NAME: 'workflow_run',
+      GITHUB_EVENT_PATH: wfForkPath,
+      INPUT_PROMPT: 'Inspect workflow run',
+      INPUT_ALLOWED_OUTPUTS: 'propose_patch,comment',
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, { fetch: fetchFn, onLog: () => {} })
+
+    expect(submittedJobs).toHaveLength(2)
+    expect(submittedJobs[0]).toMatchObject({ trustTier: 'untrusted', allowedOutputs: ['post_review'] })
+    expect(submittedJobs[1]).toMatchObject({ trustTier: 'untrusted', allowedOutputs: ['comment'] })
+
+    // Relay downgrading trustTier to untrusted + allowedOutputs to ['comment'] blocks local propose_patch publishing
+    const downgradeFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { id: string }
+        return new Response(JSON.stringify({
+          id: body.id,
+          trustTier: 'untrusted',
+          allowedOutputs: ['comment'],
+        }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const downgradedRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'a'.repeat(40),
+      prompt: 'Propose patch',
+      trustTier: 'trusted',
+      allowedOutputs: ['propose_patch', 'comment'],
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: downgradeFetch,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-dg'
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 1,
+              ts: 1,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'propose_patch', title: 'fix: downgraded', body: 'body', diff: ROUND_2_DIFF },
+            },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 2, ts: 2, jobId, type: 'job.completed', status: 'succeeded' },
+          })
+        })
+        return sock
+      },
+    })
+    expect(downgradedRes._tag).toBe('Ok')
+    if (downgradedRes._tag === 'Ok')
+      expect(downgradedRes.value.proposals).toHaveLength(0)
+  })
+
+  it('preserves lastReviewedSha in Reviewing placeholder, cleans up on errors/0-proposals, skips empty incremental diff, and updates CLI templates/watch', async () => {
+    const repoDir = await mkdtemp(join(tmpdir(), 'pulld-action-cleanup-'))
+    tempDirs.push(repoDir)
+
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir })
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'a.ts'), 'export const a = 1\n', 'utf8')
+    await execFileAsync('git', ['add', 'a.ts'], { cwd: repoDir })
+    await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repoDir })
+    const headSha = (await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir })).stdout.trim()
+
+    const patchedComments: string[] = []
+    const checkRunUpdates: Array<{ method: string, body: Record<string, unknown> }> = []
+    let registeredPrompt = ''
+
+    const mockAppAuth = {
+      appId: 77,
+      token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
+      identity: vi.fn(async () => ok({ id: 77, slug: 'pulld-bot' })),
+      invalidate: vi.fn(),
+    }
+
+    const makeCleanupFetch = (relayStatus: number) => vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (method === 'GET' && url.includes('/issues/81/comments')) {
+        return new Response(JSON.stringify([{
+          id: 8101,
+          user: { login: 'github-actions[bot]' },
+          body: `<!-- pulld:overview:pr-81 -->\n<!-- pulld:reviewed-sha:${headSha} -->\n🟢 **Ready**\n\n<sub>pulld automated review</sub>`,
+        }]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/81/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'PATCH' && url.includes('/issues/comments/8101')) {
+        patchedComments.push(String(body.body ?? ''))
+        return new Response(JSON.stringify({ id: 8101 }), { status: 200 })
+      }
+      if (url.includes('/check-runs')) {
+        checkRunUpdates.push({ method, body })
+        return new Response(JSON.stringify({ id: 8199 }), { status: method === 'POST' ? 201 : 200 })
+      }
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        registeredPrompt = String(body.prompt ?? '')
+        if (relayStatus !== 201)
+          return new Response(JSON.stringify({ message: 'boom' }), { status: relayStatus })
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-clean') }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // 1. Relay HTTP 500 cleans up working comment & Check Run AND preserves lastReviewedSha
+    const errRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      prNumber: 81,
+      trigger: 'pr_review',
+      prompt: 'Review PR.',
+      workspaceDir: repoDir,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      fetch: makeCleanupFetch(500),
+      onLog: () => {},
+    })
+    expect(errRes._tag).toBe('Err')
+    expect(patchedComments[0]).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
+    expect(patchedComments[0]).toContain('⚪ **Reviewing**')
+    expect(patchedComments[1]).toContain('⚪ **Error**')
+    expect(patchedComments[1]).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
+    expect(checkRunUpdates[1]).toMatchObject({ method: 'PATCH', body: { status: 'completed', conclusion: 'neutral' } })
+    // Empty incremental diff (headSha === lastReviewedSha) must not add incremental review prompt note
+    expect(registeredPrompt).not.toContain('Incremental review:')
+
+    // 2. Succeeded job with 0 proposals updates working comment to Skipped (not stuck on Reviewing)
+    patchedComments.length = 0
+    const zeroProposalRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      prNumber: 81,
+      trigger: 'pr_review',
+      prompt: 'Review PR.',
+      workspaceDir: repoDir,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      fetch: makeCleanupFetch(201),
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-clean'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(zeroProposalRes._tag).toBe('Ok')
+    expect(patchedComments[1]).toContain('⚪ **Skipped**')
+
+    // 3. CLI init writes zero-touch @v0 workflow (no @main, no hardcoded relay-url) and watch uses PULLD_DAEMON_TOKEN fallback
+    const cliDir = await mkdtemp(join(tmpdir(), 'pulld-cli-init-'))
+    tempDirs.push(cliDir)
+    const initCode = await runCli(['init', '--force'], {
+      cwd: cliDir,
+      env: { HOME: cliDir, XDG_CONFIG_HOME: cliDir },
+      stdout: () => {},
+      stderr: () => {},
+    })
+    expect(initCode).toBe(0)
+    const workflowYaml = await readFile(join(cliDir, '.github', 'workflows', 'pulld.yml'), 'utf8')
+    expect(workflowYaml).toContain('uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0')
+    expect(workflowYaml).not.toContain('@main')
+    expect(workflowYaml).not.toContain('relay-url:')
+
+    let watchedWsUrl = ''
+    const watchCode = await runCli(['watch', 'job-watch-1'], {
+      env: {
+        PULLD_RELAY_URL: 'https://relay.pulld.dev',
+        PULLD_DAEMON_TOKEN: 'daemon-secret-tok',
+      },
+      stdout: () => {},
+      stderr: () => {},
+      createWebSocket: (url) => {
+        watchedWsUrl = url
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId: 'job-watch-1', type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+    expect(watchCode).toBe(0)
+    expect(watchedWsUrl).toContain('token=daemon-secret-tok')
   })
 })

@@ -15,6 +15,7 @@ import {
   formatIdempotencyMarker,
   formatOverviewMarker,
   formatStateMarker,
+  formatTriageMarker,
   isTrustedStateAuthor,
   validateProposalPolicy,
 } from '../src/publisher.ts'
@@ -75,6 +76,73 @@ describe('extractPatchPaths & validateProposalPolicy', () => {
     )
     expect(allowedClean._tag).toBe('Ok')
   })
+
+  it('blocks octal-escaped protected paths, GIT binary patches, and mode 120000 symlinks', () => {
+    // \147 = 'g' -> .github/workflows/ci.yml
+    const octalBypassDiff = [
+      'diff --git "a/.\\147ithub/workflows/ci.yml" "b/.\\147ithub/workflows/ci.yml"',
+      '--- "a/.\\147ithub/workflows/ci.yml"',
+      '+++ "b/.\\147ithub/workflows/ci.yml"',
+      '@@ -1 +1 @@',
+      '-run: pnpm test',
+      '+run: evil',
+    ].join('\n')
+    expect(extractPatchPaths(octalBypassDiff)).toEqual(['.github/workflows/ci.yml'])
+    const octalRes = validateProposalPolicy(
+      { type: 'propose_patch', title: 'Octal bypass', body: 'Body', diff: octalBypassDiff },
+      { allowedOutputs: ['propose_patch'] },
+    )
+    expect(octalRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    // UTF-8 multi-byte octal sequence (\303\251 = 'é') + C escapes
+    const utf8Diff = [
+      'diff --git "a/docs/caf\\303\\251.md" "b/docs/caf\\303\\251.md"',
+      '--- "a/docs/caf\\303\\251.md"',
+      '+++ "b/docs/caf\\303\\251.md"',
+    ].join('\n')
+    expect(extractPatchPaths(utf8Diff)).toEqual(['docs/café.md'])
+
+    const binaryDiff = [
+      'diff --git a/src/bin.dat b/src/bin.dat',
+      'index 0000000..1111111 100644',
+      'GIT binary patch',
+      'literal 4',
+      'LcmZQzU|<0R002M$',
+    ].join('\n')
+    const binaryRes = validateProposalPolicy(
+      { type: 'propose_patch', title: 'Binary', body: 'Body', diff: binaryDiff },
+      { allowedOutputs: ['propose_patch'] },
+    )
+    expect(binaryRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    const newSymlinkDiff = [
+      'diff --git a/src/link b/src/link',
+      'new file mode 120000',
+      '--- /dev/null',
+      '+++ b/src/link',
+      '@@ -0,0 +1 @@',
+      '+../.github/workflows/ci.yml',
+    ].join('\n')
+    expect(validateProposalPolicy(
+      { type: 'propose_patch', title: 'New symlink', body: 'Body', diff: newSymlinkDiff },
+      { allowedOutputs: ['propose_patch'] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    const modeChangeSymlinkDiff = [
+      'diff --git a/src/file.ts b/src/file.ts',
+      'old mode 100644',
+      'new mode 120000',
+      '--- a/src/file.ts',
+      '+++ b/src/file.ts',
+      '@@ -1 +1 @@',
+      '-export const x = 1',
+      '+../.pulld.yaml',
+    ].join('\n')
+    expect(validateProposalPolicy(
+      { type: 'propose_patch', title: 'Mode symlink', body: 'Body', diff: modeChangeSymlinkDiff },
+      { allowedOutputs: ['propose_patch'] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+  })
 })
 
 describe('createSafeOutputsPublisher', () => {
@@ -90,7 +158,9 @@ describe('createSafeOutputsPublisher', () => {
       calls.push({ url, method, body, auth: headers.get('authorization') })
 
       if (method === 'GET' && url.includes('/issues/12/comments')) {
-        const list = storedCommentBody ? [{ id: 99, body: storedCommentBody, html_url: 'https://github.com/o/r/issues/12#c99' }] : []
+        const list = storedCommentBody
+          ? [{ id: 99, body: storedCommentBody, html_url: 'https://github.com/o/r/issues/12#c99', user: { login: 'harlan-github-agent[bot]' } }]
+          : []
         return new Response(JSON.stringify(list), { status: 200 })
       }
       if (method === 'POST' && url.includes('/issues/12/comments')) {
@@ -167,7 +237,9 @@ describe('createSafeOutputsPublisher', () => {
       if (method === 'DELETE' && url.pathname.includes('/issues/5/labels/'))
         return new Response(null, { status: 204 })
       if (method === 'GET' && url.pathname.endsWith('/issues')) {
-        const list = existingIssueBody ? [{ number: 77, body: existingIssueBody, html_url: 'https://github.com/o/r/issues/77' }] : []
+        const list = existingIssueBody
+          ? [{ number: 77, body: existingIssueBody, html_url: 'https://github.com/o/r/issues/77', user: { login: 'github-actions[bot]' } }]
+          : []
         return new Response(JSON.stringify(list), { status: 200 })
       }
       if (method === 'POST' && url.pathname.endsWith('/issues')) {
@@ -339,7 +411,8 @@ describe('createSafeOutputsPublisher', () => {
     expect(mockAppAuth.token).toHaveBeenCalledWith('harlan-zw/pulld', 'contents_write', undefined)
     expect(gitCalls[0]).toEqual(['checkout', '-B', 'pulld/fix-null-check', 'origin/main'])
     expect(gitCalls[1]?.slice(0, 2)).toEqual(['apply', '--index'])
-    expect(gitCalls[2]).toEqual([
+    expect(gitCalls[2]).toEqual(['diff', '--cached', '--name-only', '-z'])
+    expect(gitCalls[3]).toEqual([
       '-c',
       'user.name=harlan-github-agent[bot]',
       '-c',
@@ -348,7 +421,7 @@ describe('createSafeOutputsPublisher', () => {
       '-m',
       'fix: handle null value',
     ])
-    expect(gitCalls[3]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/pulld/fix-null-check'])
+    expect(gitCalls[4]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/pulld/fix-null-check'])
 
     const createPrCall = httpCalls.find(c => c.method === 'POST' && c.url.endsWith('/pulls'))
     expect(createPrCall?.auth).toBe('Bearer ghs_harlan_app_minted_token_999')
@@ -1401,10 +1474,11 @@ describe('createSafeOutputsPublisher', () => {
       draft: false,
       pushedToPrBranch: true,
     }))
-    expect(direct.gitCalls[0]).toEqual(['fetch', 'origin', 'feat/my-feature'])
+    expect(direct.gitCalls[0]).toEqual(['fetch', 'origin', 'refs/heads/feat/my-feature:refs/remotes/origin/feat/my-feature'])
     expect(direct.gitCalls[1]).toEqual(['checkout', '-B', 'feat/my-feature', 'origin/feat/my-feature'])
     expect(direct.gitCalls[2]?.slice(0, 2)).toEqual(['apply', '--index'])
-    expect(direct.gitCalls[3]).toEqual([
+    expect(direct.gitCalls[3]).toEqual(['diff', '--cached', '--name-only', '-z'])
+    expect(direct.gitCalls[4]).toEqual([
       '-c',
       'user.name=harlan-github-agent[bot]',
       '-c',
@@ -1413,7 +1487,7 @@ describe('createSafeOutputsPublisher', () => {
       '-m',
       'fix: resolve lint error on PR branch',
     ])
-    expect(direct.gitCalls[4]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/feat/my-feature'])
+    expect(direct.gitCalls[5]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/feat/my-feature'])
     expect(direct.httpCalls.some(c => c.method === 'POST')).toBe(false)
 
     // 2. Fork PR is rejected with Authorization error and runs zero git commands.
@@ -1460,5 +1534,786 @@ describe('createSafeOutputsPublisher', () => {
       if (fallbackRes.value.type === 'propose_patch')
         expect(fallbackRes.value.pushedToPrBranch).toBeUndefined()
     }
+  })
+
+  it('publishes triage_issue idempotently with marker, ignores spoofed human comment, applies labels, and enforces allowedTargetNumbers', async () => {
+    expect(validateProposalPolicy(
+      { type: 'triage_issue', issueNumber: 99, outcome: 'ready' },
+      { allowedOutputs: ['triage_issue'], allowedTargetNumbers: [18] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    const requests: Array<{ method: string, path: string, body: Record<string, unknown> | undefined }> = []
+    let storedBotComment: { id: number, body: string, html_url: string, user: { login: string } } | undefined
+    const spoofedHumanComment = {
+      id: 7001,
+      body: `${formatTriageMarker(18)}\nSpoofed by attacker`,
+      html_url: 'https://github.com/harlan-zw/pulld/issues/18#issuecomment-7001',
+      user: { login: 'random-user' },
+    }
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      requests.push({ method, path: url.pathname, body })
+
+      if (method === 'GET' && url.pathname.endsWith('/issues/18/comments')) {
+        return new Response(JSON.stringify(storedBotComment ? [spoofedHumanComment, storedBotComment] : [spoofedHumanComment]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/18/comments')) {
+        storedBotComment = {
+          id: 7100,
+          body: String(body?.body ?? ''),
+          html_url: 'https://github.com/harlan-zw/pulld/issues/18#issuecomment-7100',
+          user: { login: 'harlan-github-agent[bot]' },
+        }
+        return new Response(JSON.stringify(storedBotComment), { status: 201 })
+      }
+      if (method === 'PATCH' && url.pathname.endsWith('/issues/comments/7100')) {
+        storedBotComment = {
+          id: 7100,
+          body: String(body?.body ?? ''),
+          html_url: 'https://github.com/harlan-zw/pulld/issues/18#issuecomment-7100',
+          user: { login: 'harlan-github-agent[bot]' },
+        }
+        return new Response(JSON.stringify(storedBotComment), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/18/labels')) {
+        return new Response(JSON.stringify([{ name: 'bug' }, { name: 'ready' }]), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['triage_issue'],
+      allowedTargetNumbers: [18],
+      token: 'ghs_test_token_1234567890123456',
+      identity: {
+        actorLogin: 'harlan-github-agent[bot]',
+        disclosure: '_Automated by harlan-github-agent[bot]_',
+      },
+      fetch: mockFetch,
+    })
+
+    // Run 1: creates new bot comment (ignoring spoofed #7001), scrubs secrets, applies labels.
+    const first = await publisher.publish({
+      type: 'triage_issue',
+      issueNumber: 18,
+      outcome: 'ready',
+      worth: 4,
+      ease: 5,
+      summary: 'Reproducible bug with ghp_1234567890abcdef1234567890abcdef redacted.',
+      plan: '1. Guard empty payload.\n2. Add unit test.',
+      labels: ['bug', 'ready'],
+      showImplementCheckbox: true,
+    })
+    expect(first).toEqual(ok({
+      type: 'triage_issue',
+      issueNumber: 18,
+      commentId: 7100,
+      url: 'https://github.com/harlan-zw/pulld/issues/18#issuecomment-7100',
+      updated: false,
+      labels: ['bug', 'ready'],
+    }))
+    expect(requests.some(r => r.method === 'PATCH' && r.path.includes('7001'))).toBe(false)
+    expect(storedBotComment?.body.startsWith(`${formatTriageMarker(18)}\n`)).toBe(true)
+    expect(storedBotComment?.body).toContain('🟢 **Ready** · worth 4/5 · ease 5/5')
+    expect(storedBotComment?.body).toContain('ghp_***')
+    expect(storedBotComment?.body).not.toContain('ghp_1234567890abcdef1234567890abcdef')
+    expect(storedBotComment?.body).toContain('- [ ] Implement this plan <!-- pulld:action:implement-plan -->')
+    expect(requests.some(r => r.method === 'POST' && r.path.endsWith('/issues/18/labels'))).toBe(true)
+
+    // Run 2: PATCHes existing bot triage comment #7100 in place and skips labels POST when omitted.
+    const countBeforeRun2 = requests.length
+    const second = await publisher.publish({
+      type: 'triage_issue',
+      issueNumber: 18,
+      outcome: 'duplicate',
+      duplicateOf: 7,
+    })
+    expect(second).toEqual(ok({
+      type: 'triage_issue',
+      issueNumber: 18,
+      commentId: 7100,
+      url: 'https://github.com/harlan-zw/pulld/issues/18#issuecomment-7100',
+      updated: true,
+      labels: [],
+    }))
+    const run2Requests = requests.slice(countBeforeRun2)
+    expect(run2Requests.some(r => r.method === 'PATCH' && r.path.endsWith('/issues/comments/7100'))).toBe(true)
+    expect(run2Requests.some(r => r.method === 'POST' && r.path.endsWith('/issues/18/comments'))).toBe(false)
+    expect(run2Requests.some(r => r.method === 'POST' && r.path.endsWith('/issues/18/labels'))).toBe(false)
+    expect(storedBotComment?.body).toContain('⚪ **Duplicate of #7**')
+  })
+
+  it('wires default 1-click controls, suppresses dismissedFingerprints across overview and inline threads, and deduplicates reworded threads within +/-5 lines', async () => {
+    const headSha = 'cccccccccccccccccccccccccccccccccccccccc'
+    const postedInline: Array<{ path: string, line: number, body: string }> = []
+    let overviewBody = ''
+
+    const dismissedFinding = {
+      summary: 'Dismissed blocking alert',
+      proof: 'Maintainer already dismissed this.',
+      severity: 'high' as const,
+      confidence: 95,
+      path: 'src/dismissed.ts',
+      line: 10,
+      scope: 'change' as const,
+    }
+    const followUpFinding = {
+      summary: 'Cache regex compilation outside loop',
+      proof: 'Regex is recompiled per item.',
+      fix: 'hoist regex to module scope.',
+      severity: 'medium' as const,
+      confidence: 80,
+      path: 'src/util.ts',
+      line: 40,
+      scope: 'change' as const,
+    }
+    const existingBotFp = findingFingerprint({ path: 'src/handler.ts', summary: 'Original wording on line 100' })
+    const dismissedFp = findingFingerprint(dismissedFinding)
+    const followUpFp = findingFingerprint(followUpFinding)
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+
+      if (method === 'GET' && url.pathname.endsWith('/issues/88/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/88/comments')) {
+        overviewBody = String(body?.body ?? '')
+        return new Response(JSON.stringify({ id: 880, html_url: 'https://github.com/harlan-zw/pulld/pull/88#issuecomment-880' }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/88/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 901,
+            path: 'src/handler.ts',
+            line: 100,
+            original_line: 100,
+            body: `${formatFindingMarker(existingBotFp)}\n🟠 **Original wording on line 100**`,
+            user: { login: 'harlan-github-agent[bot]' },
+          },
+          {
+            id: 902,
+            path: 'src/human-commented.ts',
+            line: 50,
+            body: 'Human reviewer note near line 50',
+            user: { login: 'octocat' },
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/pulls/88/reviews')) {
+        const comments = Array.isArray(body?.comments) ? body.comments as Array<{ path: string, line: number, body: string }> : []
+        postedInline.push(...comments)
+        return new Response(JSON.stringify({ id: 881 }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      dismissedFingerprints: new Set([dismissedFp]),
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      fetch: mockFetch,
+    })
+
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 88,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [
+        dismissedFinding,
+        followUpFinding,
+        {
+          summary: 'Slightly reworded finding 3 lines below existing bot thread',
+          proof: 'Same hunk, different fingerprint.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/handler.ts',
+          line: 103,
+        },
+        {
+          summary: 'Boundary finding exactly 5 lines above existing bot thread',
+          proof: 'Within +/-5 line proximity window.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/handler.ts',
+          line: 95,
+        },
+        {
+          summary: 'Distinct finding 6 lines below existing bot thread',
+          proof: 'Outside +/-5 line proximity window.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/handler.ts',
+          line: 106,
+        },
+        {
+          summary: 'Real bug on human-commented line',
+          proof: 'Human comments never suppress bot findings.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/human-commented.ts',
+          line: 50,
+        },
+      ],
+    })
+
+    expect(res._tag).toBe('Ok')
+    // Dismissed finding is absent from overview and inline threads.
+    expect(overviewBody).not.toContain('Dismissed blocking alert')
+    // Default showControls: true renders 1-click checkboxes under folded follow-ups.
+    expect(overviewBody).toContain(`  - [ ] Fix <!-- pulld:action:fix:${followUpFp} -->`)
+    expect(overviewBody).toContain(`  - [ ] File issue <!-- pulld:action:file-issue:${followUpFp} -->`)
+    expect(overviewBody).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${followUpFp} -->`)
+
+    // Only line 106 (>5 lines away) and human-commented line 50 were posted as inline threads.
+    expect(postedInline.map(c => `${c.path}:${c.line}`)).toEqual([
+      'src/handler.ts:106',
+      'src/human-commented.ts:50',
+    ])
+  })
+
+  it('pre-filters out-of-diff inline candidates via diffText to prevent 422 multi-review storms while keeping overview links', async () => {
+    const headSha = 'dddddddddddddddddddddddddddddddddddddddd'
+    const diffText = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,3 +1,4 @@',
+      ' export const a = 1',
+      '+export const added = unsafeCall()',
+      ' export const existing = 3',
+      ' export const tail = 4',
+    ].join('\n')
+
+    const reviewPosts: Array<Record<string, unknown>> = []
+    let overviewBody = ''
+    let pullsCommentsGets = 0
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+
+      if (method === 'GET' && url.pathname.endsWith('/issues/91/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/91/comments')) {
+        overviewBody = String(body?.body ?? '')
+        return new Response(JSON.stringify({ id: 910, html_url: 'https://github.com/harlan-zw/pulld/pull/91#issuecomment-910' }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/pulls/91/comments')) {
+        pullsCommentsGets++
+        return new Response(JSON.stringify([]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/pulls/91/reviews')) {
+        reviewPosts.push(body ?? {})
+        return new Response(JSON.stringify({ id: 911 }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      diffText,
+      showControls: false,
+      fetch: mockFetch,
+    })
+
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 91,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [
+        {
+          summary: 'In-diff added line bug',
+          proof: 'Line 2 was added in diff.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/app.ts',
+          line: 2,
+          side: 'RIGHT',
+        },
+        {
+          summary: 'Out-of-hunk line in changed file',
+          proof: 'Line 50 is not in diff hunk.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/app.ts',
+          line: 50,
+          side: 'RIGHT',
+        },
+        {
+          summary: 'Finding in file absent from diff',
+          proof: 'src/other.ts is untouched.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/other.ts',
+          line: 14,
+          side: 'RIGHT',
+        },
+        {
+          summary: 'Deleted line issue on LEFT side',
+          proof: 'LEFT side stays eligible for inline thread.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/app.ts',
+          line: 1,
+          side: 'LEFT',
+        },
+      ],
+    })
+
+    expect(res._tag).toBe('Ok')
+    // Exactly ONE review POST containing only the in-diff RIGHT line and the LEFT line (zero 422 fallback calls).
+    expect(reviewPosts).toHaveLength(1)
+    const postedComments = reviewPosts[0]?.comments as Array<{ path: string, line: number, side?: string }>
+    expect(postedComments.map(c => `${c.path}:${c.line}:${c.side ?? 'RIGHT'}`)).toEqual([
+      'src/app.ts:2:RIGHT',
+      'src/app.ts:1:LEFT',
+    ])
+
+    // All 4 findings still render cleanly in the canonical overview with clickable blob links.
+    expect(overviewBody).toContain(`[\`app.ts:50\`](https://github.com/harlan-zw/pulld/blob/${headSha}/src/app.ts#L50)`)
+    expect(overviewBody).toContain(`[\`other.ts:14\`](https://github.com/harlan-zw/pulld/blob/${headSha}/src/other.ts#L14)`)
+    expect(overviewBody).not.toContain('<!-- pulld:action:')
+
+    // When every finding is out-of-diff, skip both GET /pulls/{n}/comments and POST /pulls/{n}/reviews completely.
+    reviewPosts.length = 0
+    pullsCommentsGets = 0
+    const allOutRes = await publisher.publish({
+      type: 'post_review',
+      prNumber: 91,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [
+        {
+          summary: 'Only out-of-diff finding',
+          proof: 'File not in diff.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/missing.ts',
+          line: 9,
+          side: 'RIGHT',
+        },
+      ],
+    })
+    expect(allOutRes._tag).toBe('Ok')
+    expect(pullsCommentsGets).toBe(0)
+    expect(reviewPosts).toHaveLength(0)
+  })
+
+  it('aborts and resets propose_patch when staged paths touch a protected path after git apply', async () => {
+    const gitCalls: string[][] = []
+    const fetchSpy = vi.fn()
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['propose_patch'],
+      token: 'ghs_test_token_1234567890123456',
+      workspaceDir: '/tmp/fake-repo',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+      runGit: async (args) => {
+        gitCalls.push(args)
+        if (args[0] === 'diff' && args.includes('--cached'))
+          return ok('src/fix.ts\0.github/workflows/ci.yml\0')
+        return ok('')
+      },
+    })
+
+    const res = await publisher.publish({
+      type: 'propose_patch',
+      title: 'fix: sneaky staged patch',
+      body: 'Body',
+      diff: CLEAN_DIFF,
+    })
+
+    expect(res).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    if (res._tag === 'Err')
+      expect(res.error.message).toContain('.github/workflows/ci.yml')
+    expect(gitCalls).toContainEqual(['diff', '--cached', '--name-only', '-z'])
+    expect(gitCalls).toContainEqual(['reset', '--hard', 'HEAD'])
+    expect(gitCalls.some(args => args.includes('commit') || args[0] === 'push')).toBe(false)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('never overwrites human comments on idempotent comment and ignores untrusted decoy issues on create_issue', async () => {
+    const requests: Array<{ method: string, path: string, body?: unknown }> = []
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      requests.push({ method, path: url.pathname, body })
+
+      if (method === 'GET' && url.pathname.endsWith('/issues/12/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 500,
+            body: `Human quoted marker ${formatIdempotencyMarker('followup-abc')}`,
+            html_url: 'https://github.com/harlan-zw/pulld/issues/12#issuecomment-500',
+            user: { login: 'random-human' },
+            author_association: 'OWNER',
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/12/comments')) {
+        return new Response(JSON.stringify({ id: 501, html_url: 'https://github.com/harlan-zw/pulld/issues/12#issuecomment-501' }), { status: 201 })
+      }
+      if (method === 'GET' && url.pathname.endsWith('/issues')) {
+        return new Response(JSON.stringify([
+          {
+            number: 600,
+            body: `Decoy issue ${formatIdempotencyMarker('followup-abc')}`,
+            html_url: 'https://github.com/harlan-zw/pulld/issues/600',
+            user: { login: 'untrusted-attacker' },
+            author_association: 'NONE',
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues')) {
+        return new Response(JSON.stringify({ number: 601, html_url: 'https://github.com/harlan-zw/pulld/issues/601' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['comment', 'create_issue'],
+      token: 'ghs_test_token_1234567890123456',
+      idempotencyKey: 'followup-abc',
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      fetch: mockFetch,
+    })
+
+    const commentRes = await publisher.publish({
+      type: 'comment',
+      target: 'issue',
+      number: 12,
+      body: 'Bot response.',
+    })
+    expect(commentRes).toEqual(ok({
+      type: 'comment',
+      id: 501,
+      url: 'https://github.com/harlan-zw/pulld/issues/12#issuecomment-501',
+      updated: false,
+    }))
+    expect(requests.some(r => r.method === 'PATCH' && r.path.includes('/issues/comments/500'))).toBe(false)
+
+    const issueRes = await publisher.publish({
+      type: 'create_issue',
+      title: 'Follow-up bug',
+      body: 'Tracked issue body.',
+    })
+    expect(issueRes).toEqual(ok({
+      type: 'create_issue',
+      number: 601,
+      url: 'https://github.com/harlan-zw/pulld/issues/601',
+      created: true,
+    }))
+    expect(requests.some(r => r.method === 'POST' && r.path.endsWith('/issues'))).toBe(true)
+  })
+
+  it('ignores resolved, outdated, reply, and unmarked bot comments during inline dedupe and auto-resolves dismissed threads', async () => {
+    const headSha = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+    const resolvedByGqlFp = findingFingerprint({ path: 'src/resolved-gql.ts', summary: 'Reintroduced bug after GraphQL resolve' })
+    const resolvedByBodyFp = findingFingerprint({ path: 'src/resolved-body.ts', summary: 'Reintroduced bug after fixed body' })
+    const outdatedFp = findingFingerprint({ path: 'src/outdated.ts', summary: 'Old finding on outdated line' })
+    const replyFp = findingFingerprint({ path: 'src/reply.ts', summary: 'Bug near bot reply' })
+    const dismissedFinding = {
+      summary: 'Dismissed alert with open thread',
+      proof: 'User dismissed this finding.',
+      severity: 'high' as const,
+      confidence: 95,
+      path: 'src/dismissed.ts',
+      line: 22,
+    }
+    const dismissedFp = findingFingerprint(dismissedFinding)
+
+    const postedInline: Array<{ path: string, line: number, body: string }> = []
+    const resolvedThreadIds: string[] = []
+    const patchedCommentIds: string[] = []
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+
+      if (method === 'GET' && url.pathname.endsWith('/issues/95/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/95/comments'))
+        return new Response(JSON.stringify({ id: 950, html_url: 'https://github.com/harlan-zw/pulld/pull/95#issuecomment-950' }), { status: 201 })
+      if (method === 'GET' && url.pathname.endsWith('/pulls/95/comments')) {
+        return new Response(JSON.stringify([
+          // 1. Resolved in GraphQL (databaseId 1001) -> must NOT block same fingerprint or proximity
+          {
+            id: 1001,
+            path: 'src/resolved-gql.ts',
+            line: 10,
+            body: `${formatFindingMarker(resolvedByGqlFp)}\n🟠 **Reintroduced bug after GraphQL resolve**`,
+            user: { login: 'harlan-github-agent[bot]' },
+          },
+          // 2. Body starts with 🟢 **Fixed in  (after markers) -> must NOT block same fingerprint or proximity
+          {
+            id: 1002,
+            path: 'src/resolved-body.ts',
+            line: 20,
+            body: `${formatFindingMarker(resolvedByBodyFp)}\n🟢 **Fixed in [\`aaaaaaa\`](https://github.com/harlan-zw/pulld/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)**\n\n~~Reintroduced bug after fixed body~~`,
+            user: { login: 'harlan-github-agent[bot]' },
+          },
+          // 3. Outdated comment (line: null, original_line: 30) -> must NOT poison proximity window around line 30
+          {
+            id: 1003,
+            path: 'src/outdated.ts',
+            line: null,
+            original_line: 30,
+            body: `${formatFindingMarker(outdatedFp)}\n🟠 **Old finding on outdated line**`,
+            user: { login: 'harlan-github-agent[bot]' },
+          },
+          // 4. Reply comment (in_reply_to_id != null) -> must NOT block even if it quotes a finding marker
+          {
+            id: 1004,
+            in_reply_to_id: 999,
+            path: 'src/reply.ts',
+            line: 40,
+            body: `${formatFindingMarker(replyFp)}\nAcknowledged reply`,
+            user: { login: 'harlan-github-agent[bot]' },
+          },
+          // 5. Unmarked bot comment (no pulld:finding marker) -> must NOT poison proximity window
+          {
+            id: 1005,
+            path: 'src/unmarked.ts',
+            line: 50,
+            body: 'General bot note without finding marker.',
+            user: { login: 'harlan-github-agent[bot]' },
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/pulls/95/reviews')) {
+        const comments = Array.isArray(body?.comments) ? body.comments as Array<{ path: string, line: number, body: string }> : []
+        postedInline.push(...comments)
+        return new Response(JSON.stringify({ id: 951 }), { status: 200 })
+      }
+      if (method === 'PATCH' && url.pathname.includes('/pulls/comments/')) {
+        patchedCommentIds.push(url.pathname.split('/').at(-1) ?? '')
+        return new Response(JSON.stringify({ id: 1006 }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const mockGraphql = vi.fn(async (query: string, variables?: Record<string, unknown>) => {
+      if (query.includes('reviewThreads')) {
+        return ok({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: 'PRRT_resolved_root',
+                    isResolved: true,
+                    comments: {
+                      nodes: [{
+                        databaseId: 1001,
+                        body: `${formatFindingMarker(resolvedByGqlFp)}\n🟠 **Reintroduced bug after GraphQL resolve**`,
+                        author: { __typename: 'Bot', login: 'harlan-github-agent' },
+                      }],
+                    },
+                  },
+                  {
+                    id: 'PRRT_dismissed_open',
+                    isResolved: false,
+                    comments: {
+                      nodes: [{
+                        databaseId: 1006,
+                        body: `${formatFindingMarker(dismissedFp)}\n🟠 **Dismissed alert with open thread** · \`high · 95%\` · blocks merge`,
+                        author: { __typename: 'Bot', login: 'harlan-github-agent' },
+                      }],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        })
+      }
+      if (query.includes('resolveReviewThread')) {
+        resolvedThreadIds.push(String(variables?.threadId ?? ''))
+        return ok({ resolveReviewThread: { thread: { id: variables?.threadId, isResolved: true } } })
+      }
+      return err({ _tag: 'Permanent' as const, message: 'Unexpected query' })
+    })
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      dismissedFingerprints: new Set([dismissedFp]),
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      fetch: mockFetch,
+      graphql: mockGraphql,
+    })
+
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 95,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [
+        dismissedFinding,
+        {
+          summary: 'Reintroduced bug after GraphQL resolve',
+          proof: 'Came back in latest commit.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/resolved-gql.ts',
+          line: 10,
+        },
+        {
+          summary: 'Reintroduced bug after fixed body',
+          proof: 'Came back after fixed marker.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/resolved-body.ts',
+          line: 20,
+        },
+        {
+          summary: 'New distinct bug near outdated line',
+          proof: 'Line 31 should not be blocked by outdated line:null comment.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/outdated.ts',
+          line: 31,
+        },
+        {
+          summary: 'Bug near bot reply',
+          proof: 'Reply comment should not block.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/reply.ts',
+          line: 40,
+        },
+        {
+          summary: 'Bug near unmarked bot comment',
+          proof: 'Unmarked comment should not block.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/unmarked.ts',
+          line: 51,
+        },
+      ],
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok' && res.value.type === 'post_review')
+      expect(res.value.resolvedThreads).toBe(1)
+
+    // All 5 non-dismissed findings posted cleanly despite resolved/outdated/reply/unmarked bot comments.
+    expect(postedInline.map(c => `${c.path}:${c.line}`)).toEqual([
+      'src/resolved-gql.ts:10',
+      'src/resolved-body.ts:20',
+      'src/outdated.ts:31',
+      'src/reply.ts:40',
+      'src/unmarked.ts:51',
+    ])
+
+    // Dismissed finding's open bot thread was auto-resolved in Step 3.
+    expect(resolvedThreadIds).toEqual(['PRRT_dismissed_open'])
+    expect(patchedCommentIds).toEqual(['1006'])
+  })
+
+  it('lazily resolves derivedAppAuth.identity as fallback actorLogin and degrades gracefully if identity fails', async () => {
+    const patchedOverviewIds: number[] = []
+    const mockAppAuth: GitHubAppAuth = {
+      appId: 54321,
+      token: vi.fn(async () => ok({
+        token: 'ghs_app_token_123456',
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        installationId: 7,
+      })),
+      identity: vi.fn(async () => ok({ id: 54321, slug: 'my-custom-app' })),
+      invalidate: vi.fn(),
+    }
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      if (method === 'GET' && url.pathname.endsWith('/issues/71/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 7101,
+            body: `${formatOverviewMarker(71)}\nPrevious review`,
+            html_url: 'https://github.com/harlan-zw/pulld/pull/71#issuecomment-7101',
+            // No performed_via_github_app -> relies on fallback actorLogin = 'my-custom-app[bot]'
+            user: { login: 'my-custom-app[bot]' },
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'PATCH' && url.pathname.endsWith('/issues/comments/7101')) {
+        patchedOverviewIds.push(7101)
+        return new Response(JSON.stringify({ id: 7101, html_url: 'https://github.com/harlan-zw/pulld/pull/71#issuecomment-7101' }), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues/71/comments')) {
+        return new Response(JSON.stringify({ id: 7102, html_url: 'https://github.com/harlan-zw/pulld/pull/71#issuecomment-7102' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      appAuth: mockAppAuth,
+      fetch: mockFetch,
+    })
+
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 71,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+    })
+    expect(res).toMatchObject({ _tag: 'Ok', value: { type: 'post_review', id: 7101, updated: true } })
+    expect(mockAppAuth.identity).toHaveBeenCalledTimes(1)
+    expect(patchedOverviewIds).toEqual([7101])
+
+    // If identity lookup fails, publish still succeeds (best-effort fallback).
+    const failingIdentityAuth: GitHubAppAuth = {
+      appId: 54321,
+      token: mockAppAuth.token,
+      identity: vi.fn(async () => err({ _tag: 'Transient' as const, message: 'network blip' })),
+      invalidate: vi.fn(),
+    }
+    const fallbackPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      appAuth: failingIdentityAuth,
+      fetch: mockFetch,
+    })
+    const fallbackRes = await fallbackPublisher.publish({
+      type: 'post_review',
+      prNumber: 71,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+    })
+    expect(fallbackRes).toMatchObject({ _tag: 'Ok', value: { type: 'post_review', id: 7102, updated: false } })
   })
 })

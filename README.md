@@ -101,7 +101,7 @@ Every reusable workflow treats `relay-url` as optional and falls back to `vars.P
 | `harlan-zw/pulld/.github/workflows/pulld.yml@v0` | Universal zero-touch workflow for pull request reviews, commands, review threads, and issues. | [pulld.yml](examples/workflows/pulld.yml) |
 | `harlan-zw/pulld/.github/workflows/run.yml@v0` | Same-repo pull request reviews, commands, and verified patch jobs with queue `priority` and optional `allow-push-to-pr-branch`. | [pulld-review.yml](examples/workflows/pulld-review.yml), [pulld-repair.yml](examples/workflows/pulld-repair.yml) |
 | `harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0` | Zero-checkout fork pull request review clamped to `trust-tier: untrusted` and `post_review,comment`. | [pulld-commands.yml](examples/workflows/pulld-commands.yml) |
-| `harlan-zw/pulld/.github/workflows/schedule.yml@v0` | Scheduled repository maintenance (`routine`, `verify`, low `priority`) on `schedule` and `workflow_dispatch`. | [pulld-scheduled-routine.yml](examples/workflows/pulld-scheduled-routine.yml) |
+| `harlan-zw/pulld/.github/workflows/automations.yml@v0` | Repository automations (`routine`, codemode `script`, `verify`, low `priority`) on `schedule` and `workflow_dispatch`. | [pulld-automations.yml](examples/workflows/pulld-automations.yml) |
 | `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` | Post-release smoke checks on published releases. Wakes the daemon to diagnose failures or propose verified hotfixes. | [pulld-verify-release.yml](examples/workflows/pulld-verify-release.yml) |
 
 ### Companion Fleet Workflows
@@ -110,7 +110,7 @@ Copy these zero-LLM helper workflows into a central control repository or any in
 
 | Example workflow | Purpose |
 | --- | --- |
-| [pulld-fleet-schedule.yml](examples/workflows/pulld-fleet-schedule.yml) | Central clock that dispatches `workflow_dispatch` across repositories so GitHub never pauses scheduled runs after 60 days of inactivity. |
+| [pulld-fleet-automations.yml](examples/workflows/pulld-fleet-automations.yml) | Central clock that dispatches `workflow_dispatch` across repositories so GitHub never pauses automation runs after 60 days of inactivity. |
 | [pulld-fleet-digest.yml](examples/workflows/pulld-fleet-digest.yml) | Daily cross-repo "Needs you" digest written to one pinned GitHub state issue (`<!-- pulld:state:fleet-digest -->`). |
 | [pulld-stack-retarget.yml](examples/workflows/pulld-stack-retarget.yml) | Retargets open stacked pull requests back to the parent base branch when their parent pull request merges. |
 | [pulld-repair.yml](examples/workflows/pulld-repair.yml) | Opt-in pull request branch repair workflow using `allow-push-to-pr-branch: true` and in-runner `verify`. |
@@ -120,7 +120,15 @@ Copy these zero-LLM helper workflows into a central control repository or any in
 Pass `state-key` to persist cross-run state in a single open GitHub issue instead of opening duplicate issues.
 Before a run starts, Pulld finds the open issue marked with `<!-- pulld:state:<key> -->` and loads its body and recent comments into `.pulld-context.json` (`stateIssue`).
 Trusted jobs with `upsert_issue` in `allowed-outputs` update that issue in place, create it only when actionable findings remain, or close it with `state: "closed"` once findings clear.
-Scheduled runs in `schedule.yml` default `state-key` to the `routine` input value. Set `state-key: none` to disable issue state loading.
+Automation runs in `automations.yml` default `state-key` to the `script` basename (without extension) or the `routine` input value. Set `state-key: none` to disable issue state loading.
+
+### Codemode Automations
+
+Pass a repository-relative TypeScript or JavaScript file via `script` (for example `script: examples/automations/ci-watch.ts`) to run deterministic checks in GitHub Actions before waking an agent:
+
+- Return `null` to exit neutrally and spend zero tokens.
+- Return `{ closeStateIssue: true }` to close the open tracking issue with zero tokens.
+- Return `{ prompt, context }` to dispatch the daemon with a focused prompt and structured context.
 
 ## Presets (`pulld/presets`)
 

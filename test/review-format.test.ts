@@ -4,16 +4,20 @@ import { parseActionCheckboxes } from '../src/interactive-controls.ts'
 import {
   commitLink,
   extractBlockingSummaries,
+  extractDismissedFingerprints,
   extractFindingFingerprints,
+  extractFindingSummaryByFingerprint,
   extractReviewedSha,
   extractStatusHeadline,
   findingFingerprint,
   findingLocation,
   FOLLOW_UP_CONFIDENCE_FLOOR,
+  formatDismissedMarker,
   formatFindingMarker,
   formatOverviewMarker,
   formatReviewedShaMarker,
   formatReviewFooter,
+  formatTriageMarker,
   GITHUB_BODY_LIMIT,
   isListedFollowUpFinding,
   plural,
@@ -32,7 +36,7 @@ const SHA = '186f9b7c4d2e8a9b0c1d2e3f4a5b6c7d8e9f0a1b'
 function assertNoForbiddenDashes(rendered: string): void {
   expect(rendered).not.toContain('\u2014')
   expect(rendered).not.toContain('\u2013')
-  expect(rendered).not.toMatch(/ - /)
+  expect(rendered).not.toMatch(/\S - /)
 }
 
 describe('review-format helpers', () => {
@@ -694,5 +698,136 @@ describe('renderIssueTriageComment', () => {
     })
     expect(duplicate).toContain('⚪ **Duplicate of #42**')
     assertNoForbiddenDashes(duplicate)
+  })
+})
+
+describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint lookup', () => {
+  it('formats triage and dismissed markers and extracts dismissed fingerprints across bodies', () => {
+    const fp1 = findingFingerprint({ path: 'src/a.ts', summary: 'First finding' })
+    const fp2 = findingFingerprint({ path: 'src/b.ts', summary: 'Second finding' })
+
+    expect(formatTriageMarker(42)).toBe('<!-- pulld:triage:issue-42 -->')
+    expect(formatDismissedMarker(fp1.toUpperCase())).toBe(`<!-- pulld:dismissed:${fp1} -->`)
+
+    const extracted = extractDismissedFingerprints([
+      `Dismissed by maintainer.\n${formatDismissedMarker(fp1)}`,
+      `Also dismissed <!-- pulld:dismissed:${fp2.toUpperCase()} --> and invalid <!-- pulld:dismissed:not-a-sha -->`,
+      `Duplicate mention ${formatDismissedMarker(fp1)}`,
+    ])
+    expect([...extracted].sort()).toEqual([fp1, fp2].sort())
+  })
+
+  it('suppresses dismissed findings before classification and renders 1-click follow-up controls within budget', () => {
+    const blockingFinding: ReviewFindingProposal = {
+      summary: 'Dismissed blocking issue',
+      proof: 'Would block unless dismissed.',
+      fix: 'guard input.',
+      severity: 'critical',
+      confidence: 95,
+      path: 'src/auth.ts',
+      line: 12,
+      scope: 'change',
+    }
+    const followUp1: ReviewFindingProposal = {
+      summary: 'Preserve maintainer-added labels on upsert.',
+      proof: 'PATCH overwrites labels if omitted.',
+      fix: 'merge existing labels before `PATCH`.',
+      severity: 'medium',
+      confidence: 75,
+      path: 'src/publisher.ts',
+      line: 688,
+      scope: 'change',
+    }
+    const followUp2: ReviewFindingProposal = {
+      summary: 'Consider documenting retry cap',
+      proof: 'Not obvious without reading the source.',
+      severity: 'medium',
+      confidence: 65,
+      scope: 'unknown',
+    }
+    const baseFollowUp: ReviewFindingProposal = {
+      summary: 'Legacy parser guard',
+      proof: 'Base line guard.',
+      fix: '# keep null guard on base line.',
+      severity: 'medium',
+      confidence: 70,
+      path: 'src/old.ts',
+      line: 18,
+      side: 'LEFT',
+      scope: 'existing',
+    }
+
+    const blockingFp = findingFingerprint(blockingFinding)
+    const fp1 = findingFingerprint(followUp1)
+    const fp2 = findingFingerprint(followUp2)
+    const fpBase = findingFingerprint(baseFollowUp)
+
+    const rendered = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      baseRef: 'main',
+      prNumber: 47,
+      findings: [blockingFinding, followUp1, followUp2, baseFollowUp],
+      dismissedFingerprints: new Set([blockingFp]),
+      showControls: true,
+      backend: 'claude',
+    })
+
+    // Dismissed blocking finding is excluded before status classification.
+    expect(rendered).toContain('🟢 **Ready** · 3 follow-ups')
+    expect(rendered).not.toContain('🟠 **Blocked**')
+    expect(rendered).not.toContain('Dismissed blocking issue')
+
+    // 1-click checkboxes render inside folded <details> and parse cleanly.
+    expect(rendered).toContain(`  - [ ] Fix <!-- pulld:action:fix:${fp1} -->`)
+    expect(rendered).toContain(`  - [ ] File issue <!-- pulld:action:file-issue:${fp1} -->`)
+    expect(rendered).toContain(`  - [ ] Dismiss <!-- pulld:action:dismiss:${fp1} -->`)
+    expect(parseActionCheckboxes(rendered)).toHaveLength(9)
+    assertNoForbiddenDashes(rendered)
+
+    // Simulate maintainer ticking "File issue" on followUp1 and reading finding details by fingerprint.
+    const checkedBody = rendered.replace(
+      `- [ ] File issue <!-- pulld:action:file-issue:${fp1} -->`,
+      `- [x] File issue <!-- pulld:action:file-issue:${fp1} -->`,
+    )
+    expect(extractFindingSummaryByFingerprint(checkedBody, fp1)).toEqual({
+      summary: 'Preserve maintainer-added labels on upsert',
+      location: `[\`publisher.ts:688\`](https://github.com/harlan-zw/pulld/blob/${SHA}/src/publisher.ts#L688)`,
+      fix: 'merge existing labels before `PATCH`.',
+    })
+    expect(extractFindingSummaryByFingerprint(checkedBody, fp2)).toEqual({
+      summary: 'Consider documenting retry cap',
+      fix: 'Not obvious without reading the source.',
+    })
+    expect(extractFindingSummaryByFingerprint(checkedBody, fpBase)).toEqual({
+      summary: 'Legacy parser guard',
+      location: '`old.ts:18` (base)',
+      fix: '# keep null guard on base line.',
+    })
+    expect(extractFindingSummaryByFingerprint(checkedBody, blockingFp)).toBeNull()
+    expect(extractFindingSummaryByFingerprint(`\`\`\`md\n  - [x] File issue <!-- pulld:action:file-issue:${fp1} -->\n\`\`\``, fp1)).toBeNull()
+
+    // Large follow-up lists with showControls: true still stay strictly under GitHub's 65,536-char body limit.
+    const manyFindings: ReviewFindingProposal[] = Array.from({ length: 100 }, (_, i) => ({
+      summary: `Follow-up control finding ${i + 1}`,
+      proof: 'P'.repeat(600),
+      fix: `Apply fix ${'x'.repeat(500)}`,
+      severity: 'medium' as const,
+      confidence: 70,
+      path: `src/mod-${i}.ts`,
+      line: i + 1,
+      scope: 'change' as const,
+    }))
+    const largeWithControls = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      baseRef: 'main',
+      prNumber: 47,
+      findings: manyFindings,
+      showControls: true,
+    })
+    expect(largeWithControls.length).toBeLessThan(GITHUB_BODY_LIMIT)
+    expect(largeWithControls).toContain('<!-- pulld:action:file-issue:')
+    assertNoForbiddenDashes(largeWithControls)
   })
 })

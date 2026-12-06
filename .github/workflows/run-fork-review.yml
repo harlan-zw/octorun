@@ -62,7 +62,7 @@ jobs:
       issues: write
     steps:
       - name: Run fork-safe Pulld review (zero checkout, OIDC only)
-        uses: harlan-zw/pulld@main
+        uses: harlan-zw/pulld@v0
         with:
           relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           prompt: ${{ inputs.prompt }}

@@ -6,6 +6,7 @@ import type {
   ReviewWorthTier,
 } from './protocol.ts'
 import { createHash } from 'node:crypto'
+import { formatActionCheckbox } from './interactive-controls.ts'
 import {
   hasAdvisoryFindingRisk,
   isBlockingFinding,
@@ -42,7 +43,15 @@ const OPTIONAL_FOLLOW_UP_PREFIX = /^(?:(?:optional follow-up[.:]|as an optional 
 const REPOSITORY_PATTERN = /^[\w.-]+\/[\w.-]+$/
 const SHA_PATTERN = /^[a-f\d]{6,64}$/i
 const FINDING_MARKER_REGEX = /<!--\s*pulld:finding:([a-f\d]{64})\s*-->/gi
+const DISMISSED_MARKER_REGEX = /<!--\s*pulld:dismissed:([a-f\d]{64})\s*-->/gi
 const REVIEWED_SHA_MARKER_REGEX = /<!--\s*pulld:reviewed-sha:([0-9a-f]{7,40})\s*-->/i
+const ACTION_FINGERPRINT_LINE_REGEX = /<!--\s*pulld:action:(?:fix|file-issue|dismiss):([\w.-]{1,128})\s*-->/i
+const ACTION_MARKER_ANY_REGEX = /<!--\s*pulld:action:/i
+const INDENTED_CHECKBOX_PREFIX_REGEX = /^\s*[-*]\s+\[[ x]\]\s/i
+const FOLLOW_UP_HEAD_REGEX = /^-\s+`(?:critical|high|medium|low)\s*·\s*\d+%`\s+(\S.*)$/
+const FOLLOW_UP_LOCATION_SUFFIX_REGEX = /\s+·\s+(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))$/
+const BLOCKING_HEAD_REGEX = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/
+const BLOCKING_LOCATION_PREFIX_REGEX = /^(\[`[^`]+`\]\(https:\/\/github\.com\/[^)]+\)|`[^`]+`\s+\(base\))(?:\s+·\s+(\S.*))?$/
 const STATUS_HEADLINE_REGEX = /^[⚪🟢🟠🟣]\s+\*\*/u
 const LEADING_PULLD_MARKER_REGEX = /^<!--\s*pulld:[^>]+-->$/
 const RESOLVED_HEADER_LINE_REGEX = /^🟢\s+\*\*Fixed in\b/u
@@ -94,6 +103,8 @@ export interface CanonicalReviewInput {
   model?: string
   disclosure?: string
   previousFixedSummaries?: readonly string[]
+  showControls?: boolean
+  dismissedFingerprints?: ReadonlySet<string>
 }
 
 export interface LegacyReviewInput {
@@ -152,6 +163,12 @@ function escapeBlockStart(text: string): string {
   return text
     .replace(/^(\d{1,9})([.)]\s)/, '$1\\$2')
     .replace(/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|`{3}|~{3}|<[a-z/!?])/i, '\\$&')
+}
+
+function unescapeBlockStart(text: string): string {
+  return text
+    .replace(/^(\d{1,9})\\([.)]\s)/, '$1$2')
+    .replace(/^\\(#{1,6}(?:\s|$)|>|[-+*]\s|`{3}|~{3}|<[a-z/!?])/i, '$1')
 }
 
 function validRepository(repository: string | undefined): repository is string {
@@ -244,6 +261,123 @@ export function formatFindingMarker(fingerprint: string): string {
 
 export function formatReviewedShaMarker(headSha: string): string {
   return `<!-- pulld:reviewed-sha:${headSha} -->`
+}
+
+export function formatTriageMarker(issueNumber: number): string {
+  return `<!-- pulld:triage:issue-${issueNumber} -->`
+}
+
+export function formatDismissedMarker(fingerprint: string): string {
+  return `<!-- pulld:dismissed:${fingerprint.toLowerCase()} -->`
+}
+
+/** Extracts all dismissed finding fingerprints embedded across comment bodies. */
+export function extractDismissedFingerprints(bodies: readonly string[]): Set<string> {
+  const dismissed = new Set<string>()
+  for (const body of bodies) {
+    DISMISSED_MARKER_REGEX.lastIndex = 0
+    let match = DISMISSED_MARKER_REGEX.exec(body)
+    while (match !== null) {
+      if (match[1])
+        dismissed.add(match[1].toLowerCase())
+      match = DISMISSED_MARKER_REGEX.exec(body)
+    }
+  }
+  return dismissed
+}
+
+/** Reads the summary, optional location, and optional detail for a finding referenced by an action checkbox fingerprint. */
+export function extractFindingSummaryByFingerprint(
+  overviewBody: string,
+  fingerprint: string,
+): { summary: string, location?: string, fix?: string } | null {
+  const targetFp = fingerprint.trim().toLowerCase()
+  if (!targetFp || !/^[\w.-]{1,128}$/.test(targetFp))
+    return null
+
+  const lines = overviewBody.replaceAll('\r\n', '\n').split('\n')
+  let inFence = false
+  let markerIdx = -1
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim()
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence)
+      continue
+    const match = ACTION_FINGERPRINT_LINE_REGEX.exec(lines[i]!)
+    if (match?.[1]?.toLowerCase() === targetFp) {
+      markerIdx = i
+      break
+    }
+  }
+  if (markerIdx === -1)
+    return null
+
+  let detailLine: string | undefined
+  for (let i = markerIdx - 1; i >= 0; i--) {
+    const line = lines[i]!
+    const trimmed = line.trim()
+    if (trimmed === '')
+      return null
+    if (INDENTED_CHECKBOX_PREFIX_REGEX.test(line) && ACTION_MARKER_ANY_REGEX.test(line))
+      continue
+
+    const followUpMatch = FOLLOW_UP_HEAD_REGEX.exec(line)
+    if (followUpMatch?.[1]) {
+      const rawHead = followUpMatch[1].trim()
+      const locMatch = FOLLOW_UP_LOCATION_SUFFIX_REGEX.exec(rawHead)
+      const location = locMatch?.[1]
+      const summary = (location ? rawHead.slice(0, locMatch.index) : rawHead).trim()
+      if (!summary)
+        return null
+      const cleanedDetail = detailLine ? unescapeBlockStart(detailLine).replace(/^Fix:\s*/i, '').trim() : ''
+      return {
+        summary,
+        ...(location ? { location } : {}),
+        ...(cleanedDetail ? { fix: cleanedDetail } : {}),
+      }
+    }
+
+    const blockingMatch = BLOCKING_HEAD_REGEX.exec(line)
+    if (blockingMatch?.[1]) {
+      const summary = blockingMatch[1].trim()
+      if (!summary)
+        return null
+      let location: string | undefined
+      let fix: string | undefined
+      if (detailLine) {
+        const unescaped = unescapeBlockStart(detailLine)
+        const locPrefix = BLOCKING_LOCATION_PREFIX_REGEX.exec(unescaped)
+        if (locPrefix?.[1]) {
+          location = locPrefix[1]
+          const rest = (locPrefix[2] ?? '').replace(/^Fix:\s*/i, '').trim()
+          if (rest)
+            fix = rest
+        }
+        else {
+          const cleaned = unescaped.replace(/^Fix:\s*/i, '').trim()
+          if (cleaned)
+            fix = cleaned
+        }
+      }
+      return {
+        summary,
+        ...(location ? { location } : {}),
+        ...(fix ? { fix } : {}),
+      }
+    }
+
+    if (/^\s+/.test(line)) {
+      if (detailLine === undefined)
+        detailLine = trimmed
+      continue
+    }
+
+    return null
+  }
+  return null
 }
 
 /** Extracts the reviewed commit SHA embedded in a canonical overview or thread comment. */
@@ -394,13 +528,16 @@ interface FollowUpEntry {
   finding: ReviewFindingProposal
   head: string
   detail: string
+  controls: readonly string[]
   showDetail: boolean
 }
 
 function formatFollowUpEntryLines(entry: FollowUpEntry): string[] {
-  if (!entry.showDetail || entry.detail === '')
-    return [entry.head]
-  return [entry.head, `  ${escapeBlockStart(entry.detail)}`]
+  return [
+    entry.head,
+    ...(entry.showDetail && entry.detail !== '' ? [`  ${escapeBlockStart(entry.detail)}`] : []),
+    ...entry.controls,
+  ]
 }
 
 function buildFollowUpSection(
@@ -410,6 +547,7 @@ function buildFollowUpSection(
   hiddenCount: number,
   baseRef: string | undefined,
   budget: number,
+  showControls: boolean,
 ): string[] {
   const ordered = FOLLOW_UP_GROUPS.flatMap(group => listed.filter(f => followUpScope(f) === group))
   let room = budget - SECTION_OVERHEAD - FIT_NOTES_RESERVE
@@ -420,7 +558,15 @@ function buildFollowUpSection(
     const head = `- ${formatFindingBadge(finding)} ${cleanFindingSummary(finding.summary)}${location ? ` · ${location}` : ''}`
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
-    const entry: FollowUpEntry = { finding, head, detail, showDetail: false }
+    const fp = findingFingerprint(finding)
+    const controls = showControls
+      ? [
+          `  ${formatActionCheckbox({ kind: 'fix', fingerprint: fp }, 'Fix')}`,
+          `  ${formatActionCheckbox({ kind: 'file-issue', fingerprint: fp }, 'File issue')}`,
+          `  ${formatActionCheckbox({ kind: 'dismiss', fingerprint: fp }, 'Dismiss')}`,
+        ]
+      : []
+    const entry: FollowUpEntry = { finding, head, detail, controls, showDetail: false }
     const cost = lineSize(formatFollowUpEntryLines(entry))
     if (cost > room)
       break
@@ -472,11 +618,15 @@ function buildFollowUpSection(
 
 /** Renders the single canonical PR overview comment from structured review findings. */
 export function renderCanonicalReviewComment(input: CanonicalReviewInput): string {
-  const blocking = sortFindings(input.findings.filter(isBlockingFinding))
-  const nonBlocking = input.findings.filter(f => !isBlockingFinding(f))
+  const dismissed = input.dismissedFingerprints
+  const activeFindings = dismissed && dismissed.size > 0
+    ? input.findings.filter(f => !dismissed.has(findingFingerprint(f)))
+    : input.findings
+  const blocking = sortFindings(activeFindings.filter(isBlockingFinding))
+  const nonBlocking = activeFindings.filter(f => !isBlockingFinding(f))
   const listedFollowUps = sortFindings(nonBlocking.filter(isListedFollowUpFinding))
   const hiddenCount = nonBlocking.length - listedFollowUps.length
-  const advisoryRisk = hasAdvisoryFindingRisk(input.findings)
+  const advisoryRisk = hasAdvisoryFindingRisk(activeFindings)
 
   const isHardReject = input.worth === 0 || input.visionFit === 'Misaligned' || input.scopeFit === 'WrongPremise'
   const valueBadge = input.worth !== undefined
@@ -571,6 +721,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     hiddenCount,
     input.baseRef,
     remainingBudget,
+    input.showControls === true,
   )
 
   return [...above, ...followUpLines, ...below].join('\n')

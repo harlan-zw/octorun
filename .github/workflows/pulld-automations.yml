@@ -1,4 +1,4 @@
-name: Pulld Scheduled
+name: Pulld Automations
 
 on:
   schedule:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       routine:
-        description: Scheduled maintenance routine to run.
+        description: Automation routine to run.
         required: false
         default: ci-review
         type: choice
@@ -16,7 +16,7 @@ on:
           - stale-prs
 
 concurrency:
-  group: pulld-scheduled-${{ inputs.routine || 'ci-review' }}
+  group: pulld-automations-${{ inputs.routine || 'ci-review' }}
   cancel-in-progress: false
 
 permissions:
@@ -27,9 +27,9 @@ permissions:
   actions: read
 
 jobs:
-  scheduled:
+  automation:
     if: ${{ vars.PULLD_RELAY_URL != '' }}
-    uses: ./.github/workflows/schedule.yml
+    uses: ./.github/workflows/automations.yml
     with:
       relay-url: ${{ vars.PULLD_RELAY_URL }}
       routine: ${{ inputs.routine || 'ci-review' }}

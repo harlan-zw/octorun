@@ -887,4 +887,37 @@ describe('cloudflare DO Relay v1', () => {
       event: { type: 'job.completed', status: 'failed', message: 'Daemon disconnected.' },
     })
   })
+
+  it('authenticates daemon connections and HTTP callers with PULLD_DAEMON_TOKEN', async () => {
+    const daemonToken = 'daemon-token-v09-secret'
+    const h = await createRelayHarness({
+      PULLD_BRIDGE_SECRET: undefined,
+      PULLD_DAEMON_TOKEN: `  ${daemonToken}  `,
+    })
+
+    const badDaemon = await h.connectDaemon({
+      daemonId: 'daemon-bad',
+      token: 'wrong-token',
+    })
+    expect(badDaemon.frames()).toEqual([
+      { _tag: 'RelayError', message: 'Invalid bridge secret.' },
+    ])
+    expect(badDaemon.client.readyState).toBe(WebSocket.CLOSED)
+
+    const goodDaemon = await h.connectDaemon({
+      daemonId: 'daemon-token-1',
+      token: daemonToken,
+    })
+    expect(goodDaemon.frames()).toEqual([
+      { _tag: 'RelayWelcome', version: 1, daemonId: 'daemon-token-1', pool: 'default' },
+    ])
+
+    const psRes = await h.fetch('/v1/ps', {
+      headers: { authorization: `Bearer ${daemonToken}` },
+    })
+    expect(psRes.status).toBe(200)
+    const ps = await psRes.json() as { ok: boolean, daemons: DaemonStatus[] }
+    expect(ps.ok).toBe(true)
+    expect(ps.daemons.map(d => d.daemonId)).toEqual(['daemon-token-1'])
+  })
 })

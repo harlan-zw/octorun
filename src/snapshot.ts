@@ -194,7 +194,9 @@ function isValidGitRef(ref: string): boolean {
 async function resolveGitRef(workspaceDir: string, baseRef: string): Promise<Result<string, TaskFailure>> {
   if (!isValidGitRef(baseRef))
     return err({ _tag: 'Configuration', message: `Invalid baseRef for trusted rules: ${baseRef}.` })
-  const candidates = baseRef.includes('/') ? [baseRef] : [baseRef, `origin/${baseRef}`]
+  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+    ? [baseRef]
+    : [baseRef, `origin/${baseRef}`]
   for (const candidate of candidates) {
     const resolved = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
       cwd: workspaceDir,

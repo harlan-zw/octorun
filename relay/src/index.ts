@@ -51,6 +51,7 @@ export type { JsonObject, JsonValue, Result } from '../../src/types.ts'
 export interface Env {
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
   SNAPSHOTS?: R2Bucket
+  PULLD_DAEMON_TOKEN?: string
   PULLD_BRIDGE_SECRET?: string
   PULLD_OIDC_ALLOWED_OWNERS?: string
   PULLD_OIDC_ALLOWED_REPOS?: string
@@ -202,6 +203,10 @@ function parseBearerToken(header: string | null): string | null {
     return null
   const match = /^Bearer\s+(\S+)$/i.exec(header.trim())
   return match?.[1] ?? null
+}
+
+function daemonSecret(env: Env): string {
+  return env.PULLD_DAEMON_TOKEN?.trim() || env.PULLD_BRIDGE_SECRET?.trim() || ''
 }
 
 async function timingSafeTokenEqual(provided: string, expected: string): Promise<boolean> {
@@ -716,7 +721,7 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!token)
       return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
 
-    const secret = this.env.PULLD_BRIDGE_SECRET ?? ''
+    const secret = daemonSecret(this.env)
     if (secret && await timingSafeTokenEqual(token, secret))
       return ok({ _tag: 'BridgeSecret' })
 
@@ -1232,7 +1237,7 @@ export class BridgeRelay extends DurableObject<Env> {
       }
 
       const hello = frameResult.value
-      const secret = this.env.PULLD_BRIDGE_SECRET ?? ''
+      const secret = daemonSecret(this.env)
       const valid = await timingSafeTokenEqual(hello.token, secret)
       if (!valid) {
         sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid bridge secret.' })
@@ -1276,7 +1281,7 @@ export class BridgeRelay extends DurableObject<Env> {
       case 'DaemonPong':
         return
       case 'DaemonHello': {
-        const secret = this.env.PULLD_BRIDGE_SECRET ?? ''
+        const secret = daemonSecret(this.env)
         if (!(await timingSafeTokenEqual(frame.token, secret))) {
           sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid bridge secret.' })
           return

@@ -515,4 +515,56 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     expect(sentFrame._tag).toBe('JobAssign')
     expect(sentFrame.job.id).toBe('job_valid_oidc')
   })
+
+  it('rejects @refs/pull/ suffixes on trailing-@ workflow ref allowlist rules while allowing heads, tags, and 40-char SHAs', async () => {
+    const key = await createRsaTestKey('wf-ref-key')
+    const mockFetch: typeof globalThis.fetch = async () => new Response(JSON.stringify({ keys: [key.jwk] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+    const cache = new Map()
+    const nowMs = Date.now()
+    const policy = buildOidcPolicy({
+      allowedRepos: 'harlan-zw/pulld',
+      allowedWorkflowRefs: 'harlan-zw/pulld/.github/workflows/pulld.yml@',
+      requestOrigin: RELAY_ORIGIN,
+    })!
+
+    const verifyRef = async (jobWorkflowRef: string) => {
+      const token = await signJwt(
+        key.privateKey,
+        { alg: 'RS256', typ: 'JWT', kid: key.kid },
+        makeClaims({ job_workflow_ref: jobWorkflowRef }),
+      )
+      return verifyGitHubOidcJwt({
+        token,
+        policy,
+        fetch: mockFetch,
+        nowMs: () => nowMs,
+        cache,
+      })
+    }
+
+    const pullMerge = await verifyRef('harlan-zw/pulld/.github/workflows/pulld.yml@refs/pull/42/merge')
+    expect(pullMerge._tag).toBe('Err')
+    if (pullMerge._tag === 'Err')
+      expect(pullMerge.error._tag).toBe('Forbidden')
+
+    const pullHead = await verifyRef('harlan-zw/pulld/.github/workflows/pulld.yml@refs/pull/42/head')
+    expect(pullHead._tag).toBe('Err')
+    if (pullHead._tag === 'Err')
+      expect(pullHead.error._tag).toBe('Forbidden')
+
+    const shortSha = await verifyRef('harlan-zw/pulld/.github/workflows/pulld.yml@deadbeef')
+    expect(shortSha._tag).toBe('Err')
+
+    const headsMain = await verifyRef('harlan-zw/pulld/.github/workflows/pulld.yml@refs/heads/main')
+    expect(headsMain._tag).toBe('Ok')
+
+    const tagsV0 = await verifyRef('harlan-zw/pulld/.github/workflows/pulld.yml@refs/tags/v0')
+    expect(tagsV0._tag).toBe('Ok')
+
+    const fullSha = await verifyRef(`harlan-zw/pulld/.github/workflows/pulld.yml@${'0123456789abcdef'.repeat(2)}deadbeef`)
+    expect(fullSha._tag).toBe('Ok')
+  })
 })

@@ -116,27 +116,32 @@ repoMcps: {}
 `
 }
 
-function buildWorkflowTemplate(relayUrl: string): string {
-  return `name: Pulld Review
+function buildWorkflowTemplate(): string {
+  return `# Zero-touch Pulld workflow.
+# Set PULLD_RELAY_URL once as an organization or repository variable.
+# Customize review behavior in .pulld.yaml without editing this file.
+
+name: Pulld
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened, labeled]
 
 permissions:
   id-token: write
-  contents: read
+  contents: write
   pull-requests: write
   issues: write
 
 jobs:
   pulld:
-    uses: harlan-zw/pulld/.github/workflows/run.yml@main
-    with:
-      relay-url: ${relayUrl}
-      agent: auto
-      allowed-outputs: comment,post_review
-      prompt: Review this pull request for correctness, security issues, and missing tests.
+    uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
 `
 }
 
@@ -314,7 +319,6 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const statuses = await probeAllDrivers(drivers)
       const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
       const workflowPath = resolve(cwd, command.workflowPath ?? join('.github', 'workflows', 'pulld.yml'))
-      const relayUrl = command.relayUrl?.trim() || env.PULLD_RELAY_URL?.trim() || 'https://pulld-relay.example.workers.dev'
 
       const written: string[] = []
       const skipped: string[] = []
@@ -330,7 +334,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
 
       if (command.force || !existsSync(workflowPath)) {
         await mkdir(dirname(workflowPath), { recursive: true })
-        await writeFile(workflowPath, buildWorkflowTemplate(relayUrl), 'utf8')
+        await writeFile(workflowPath, buildWorkflowTemplate(), 'utf8')
         written.push(workflowPath)
       }
       else {
@@ -596,7 +600,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       if (relayRes._tag === 'Err')
         return emitError(relayRes.error, command.json)
 
-      const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? '').trim()
+      const token = (command.token ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? env.PULLD_CLIENT_TOKEN ?? '').trim()
       const watched = await watchJobStream({
         relayUrl: relayRes.value,
         jobId: command.jobId,

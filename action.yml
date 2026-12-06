@@ -27,7 +27,7 @@ inputs:
     required: false
     default: ''
   allowed-outputs:
-    description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue,reply_review_comment,enable_auto_merge). Leave empty for event defaults.
+    description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue,triage_issue,reply_review_comment,enable_auto_merge). Leave empty for event defaults.
     required: false
     default: ''
   trust-tier:
@@ -106,6 +106,14 @@ inputs:
     description: Show a live Reviewing status placeholder on pull request reviews while running.
     required: false
     default: 'true'
+  automation-script:
+    description: Repo-relative TS/JS codemode automation script that can skip with zero tokens, close state issue, or return a prompt.
+    required: false
+    default: ''
+  routine:
+    description: Built-in automation routine name (ci-review, dependency-updates, stale-prs, custom) for zero-token gating.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -143,6 +151,8 @@ runs:
         INPUT_INLINE_FOLLOW_UPS: ${{ inputs.inline-follow-ups }}
         INPUT_ALLOW_PUSH_TO_PR_BRANCH: ${{ inputs.allow-push-to-pr-branch }}
         INPUT_POST_WORKING_COMMENT: ${{ inputs.post-working-comment }}
+        INPUT_AUTOMATION_SCRIPT: ${{ inputs.automation-script }}
+        INPUT_ROUTINE: ${{ inputs.routine }}
       run: |
         set -euo pipefail
         node "${ACTION_PATH}/dist/action.mjs"

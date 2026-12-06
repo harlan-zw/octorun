@@ -14,7 +14,7 @@ export const MAX_PROMPT_CHARS = 200_000
 export const MAX_VERIFY_OUTPUT_CHARS = 32_000
 
 export type TrustTier = 'untrusted' | 'trusted'
-export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge'
+export type SafeOutputType = 'comment' | 'post_review' | 'reply_review_comment' | 'set_labels' | 'propose_patch' | 'create_issue' | 'upsert_issue' | 'enable_auto_merge' | 'triage_issue'
 export type JobTrigger = 'pr_review' | 'issue_comment' | 'review_comment' | 'issue_opened' | 'ci_failure' | 'repair' | 'schedule' | 'post_release' | 'manual'
 export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
 export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
@@ -22,7 +22,7 @@ export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
 export type JobState = 'queued' | 'running' | JobTerminalStatus
 
 export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
-export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge'])
+export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'reply_review_comment', 'set_labels', 'propose_patch', 'create_issue', 'upsert_issue', 'enable_auto_merge', 'triage_issue'])
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'review_comment', 'issue_opened', 'ci_failure', 'repair', 'schedule', 'post_release', 'manual'])
 export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
 export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
@@ -30,7 +30,7 @@ export const VALID_FINDING_SEVERITIES = new Set<ReviewFindingSeverity>(['critica
 export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconsider', 'Misaligned'])
 export const VALID_SCOPE_FITS = new Set<ReviewScopeFit>(['Focused', 'BatchedFollowUp', 'ScopeCreep', 'WrongPremise'])
 
-export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review', 'reply_review_comment']
+export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review', 'reply_review_comment', 'triage_issue']
 export const STATE_KEY_PATTERN = /^[a-z0-9][\w.:-]{0,63}$/i
 
 export function normalizeStateKey(value: string): string {
@@ -150,6 +150,19 @@ export type SafeOutputProposal
     type: 'enable_auto_merge'
     prNumber: number
     mergeMethod?: 'SQUASH' | 'MERGE' | 'REBASE'
+  }
+  | {
+    type: 'triage_issue'
+    issueNumber: number
+    outcome: 'ready' | 'needs_info' | 'needs_spec' | 'duplicate'
+    duplicateOf?: number
+    worth?: ReviewWorthTier
+    ease?: ReviewWorthTier
+    summary?: string
+    questions?: string[]
+    plan?: string
+    labels?: string[]
+    showImplementCheckbox?: boolean
   }
 
 export type JobEventPayload
@@ -601,6 +614,69 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         type: 'enable_auto_merge',
         prNumber: raw.prNumber,
         ...(raw.mergeMethod !== undefined ? { mergeMethod: raw.mergeMethod } : {}),
+      })
+    }
+    case 'triage_issue': {
+      if (!isPositiveInt(raw.issueNumber))
+        return err({ _tag: 'Configuration', message: 'triage_issue requires a positive issueNumber.' })
+      if (raw.outcome !== 'ready' && raw.outcome !== 'needs_info' && raw.outcome !== 'needs_spec' && raw.outcome !== 'duplicate')
+        return err({ _tag: 'Configuration', message: 'triage_issue outcome must be ready, needs_info, needs_spec, or duplicate.' })
+      if (raw.duplicateOf !== undefined && !isPositiveInt(raw.duplicateOf))
+        return err({ _tag: 'Configuration', message: 'triage_issue duplicateOf must be a positive integer.' })
+      let worth: ReviewWorthTier | undefined
+      if (raw.worth !== undefined) {
+        if (typeof raw.worth !== 'number' || !Number.isSafeInteger(raw.worth) || raw.worth < 0 || raw.worth > 5)
+          return err({ _tag: 'Configuration', message: 'triage_issue worth must be an integer between 0 and 5.' })
+        worth = raw.worth as ReviewWorthTier
+      }
+      let ease: ReviewWorthTier | undefined
+      if (raw.ease !== undefined) {
+        if (typeof raw.ease !== 'number' || !Number.isSafeInteger(raw.ease) || raw.ease < 0 || raw.ease > 5)
+          return err({ _tag: 'Configuration', message: 'triage_issue ease must be an integer between 0 and 5.' })
+        ease = raw.ease as ReviewWorthTier
+      }
+      let summary: string | undefined
+      if (raw.summary !== undefined) {
+        if (typeof raw.summary !== 'string' || raw.summary.length > 500)
+          return err({ _tag: 'Configuration', message: 'triage_issue summary must be a string up to 500 chars.' })
+        const trimmed = raw.summary.trim()
+        if (trimmed.length > 0)
+          summary = trimmed
+      }
+      let questions: string[] | undefined
+      if (raw.questions !== undefined) {
+        if (!Array.isArray(raw.questions) || raw.questions.length > 10 || raw.questions.some(x => !isNonEmptyString(x, 300)))
+          return err({ _tag: 'Configuration', message: 'triage_issue questions must be an array of at most 10 non-empty strings up to 300 chars.' })
+        questions = raw.questions.map(x => (x as string).trim())
+      }
+      let plan: string | undefined
+      if (raw.plan !== undefined) {
+        if (typeof raw.plan !== 'string' || raw.plan.length > 8_000)
+          return err({ _tag: 'Configuration', message: 'triage_issue plan must be a string up to 8000 chars.' })
+        const trimmed = raw.plan.trim()
+        if (trimmed.length > 0)
+          plan = trimmed
+      }
+      let labels: string[] | undefined
+      if (raw.labels !== undefined) {
+        if (!Array.isArray(raw.labels) || raw.labels.length > 20 || raw.labels.some(x => !isNonEmptyString(x, 64)))
+          return err({ _tag: 'Configuration', message: 'triage_issue labels must be an array of at most 20 non-empty strings up to 64 chars.' })
+        labels = raw.labels.map(x => (x as string).trim())
+      }
+      if (raw.showImplementCheckbox !== undefined && typeof raw.showImplementCheckbox !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'triage_issue showImplementCheckbox must be boolean.' })
+      return ok({
+        type: 'triage_issue',
+        issueNumber: raw.issueNumber,
+        outcome: raw.outcome,
+        ...(raw.duplicateOf !== undefined ? { duplicateOf: raw.duplicateOf } : {}),
+        ...(worth !== undefined ? { worth } : {}),
+        ...(ease !== undefined ? { ease } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+        ...(questions !== undefined ? { questions } : {}),
+        ...(plan !== undefined ? { plan } : {}),
+        ...(labels !== undefined ? { labels } : {}),
+        ...(raw.showImplementCheckbox !== undefined ? { showImplementCheckbox: raw.showImplementCheckbox } : {}),
       })
     }
     default:

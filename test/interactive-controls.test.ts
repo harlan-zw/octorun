@@ -124,7 +124,7 @@ describe('detectCheckedControls', () => {
 })
 
 describe('renderWorkingReviewComment', () => {
-  it('renders complete working comment with run link, previous headline, and markers', () => {
+  it('renders complete working comment without advancing reviewed-sha when lastReviewedSha is omitted', () => {
     const rendered = renderWorkingReviewComment({
       repository: REPO,
       headSha: SHA,
@@ -135,7 +135,6 @@ describe('renderWorkingReviewComment', () => {
 
     expect(rendered).toBe([
       formatOverviewMarker(47),
-      formatReviewedShaMarker(SHA),
       `⚪ **Reviewing** [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}) · [view run](https://github.com/harlan-zw/pulld/actions/runs/123456)`,
       '',
       '<sub>Previous: Blocked · 1 issue to fix before merge</sub>',
@@ -143,8 +142,31 @@ describe('renderWorkingReviewComment', () => {
       '<sub>pulld automated review</sub>',
     ].join('\n'))
 
-    expect(extractReviewedSha(rendered)).toBe(SHA)
+    expect(extractReviewedSha(rendered)).toBeUndefined()
     expect(extractStatusHeadline(rendered)).toBe('Reviewing 186f9b7 · view run')
+    assertNoForbiddenDashes(rendered)
+  })
+
+  it('preserves lastReviewedSha marker instead of headSha when lastReviewedSha is supplied', () => {
+    const prevSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const rendered = renderWorkingReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      lastReviewedSha: prevSha,
+      prNumber: 47,
+      runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456',
+    })
+
+    expect(rendered).toBe([
+      formatOverviewMarker(47),
+      formatReviewedShaMarker(prevSha),
+      `⚪ **Reviewing** [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}) · [view run](https://github.com/harlan-zw/pulld/actions/runs/123456)`,
+      '',
+      '<sub>pulld automated review</sub>',
+    ].join('\n'))
+
+    expect(extractReviewedSha(rendered)).toBe(prevSha)
+    expect(rendered).not.toContain(formatReviewedShaMarker(SHA))
     assertNoForbiddenDashes(rendered)
   })
 
@@ -155,11 +177,11 @@ describe('renderWorkingReviewComment', () => {
     })
     expect(minimal).toBe([
       formatOverviewMarker(12),
-      formatReviewedShaMarker(SHA),
       '⚪ **Reviewing** `186f9b7`',
       '',
       '<sub>pulld automated review</sub>',
     ].join('\n'))
+    expect(extractReviewedSha(minimal)).toBeUndefined()
     assertNoForbiddenDashes(minimal)
 
     const unsafeUrl = renderWorkingReviewComment({

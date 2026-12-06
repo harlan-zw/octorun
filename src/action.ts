@@ -22,6 +22,7 @@ import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { evaluateBuiltInRoutineGate, runAutomationScript } from './automation.ts'
 import { detectRevertTarget } from './finding-scope.ts'
 import {
   createGitHubAppAuth,
@@ -62,8 +63,13 @@ import {
   resolveZeroTouchDefaults,
 } from './repo-policy.ts'
 import {
+  extractDismissedFingerprints,
+  extractFindingFingerprints,
+  extractFindingSummaryByFingerprint,
   extractReviewedSha,
   extractStatusHeadline,
+  findingFingerprint,
+  formatDismissedMarker,
   formatOverviewMarker,
   formatReviewedShaMarker,
   formatReviewFooter,
@@ -128,6 +134,8 @@ export interface RunActionOptions {
   eventName?: string
   eventPayload?: JsonObject
   runUrl?: string
+  automationScript?: string
+  routine?: string
   protectedPaths?: readonly string[]
   privateDetails?: readonly string[]
   relayToken?: string
@@ -740,6 +748,11 @@ export function formatActionSummaryMarkdown(result: ActionRunResult): string {
         case 'enable_auto_merge':
           lines.push(`- Auto-merge on PR #${item.prNumber} (\`${item.mergeMethod}\`, ${item.enabled ? 'enabled' : 'disabled'})`)
           break
+        case 'triage_issue': {
+          const labelsPart = item.labels.length > 0 ? `, labels: ${item.labels.join(', ')}` : ''
+          lines.push(`- Issue triage on #${item.issueNumber} (${item.updated ? 'updated' : 'created'}${labelsPart})${item.url ? `: ${item.url}` : ''}`)
+          break
+        }
       }
     }
   }
@@ -794,15 +807,16 @@ function extractEffectivePreviousHeadline(overviewBody: string): string | undefi
   const headline = extractStatusHeadline(overviewBody)
   if (!headline)
     return undefined
-  if (/^(?:Reviewing|Waiting)\b/i.test(headline)) {
+  if (/^(?:Reviewing|Waiting|Skipped|Error)\b/i.test(headline)) {
     const prevMatch = PREVIOUS_HEADLINE_SUB_REGEX.exec(overviewBody)
     return prevMatch?.[1]?.trim() || undefined
   }
   return headline
 }
 
-function renderWaitingReviewComment(input: {
+function renderWorkingStatusComment(input: {
   prNumber: number
+  statusText: string
   lastReviewedSha?: string
   previousHeadline?: string
   disclosure?: string
@@ -810,7 +824,7 @@ function renderWaitingReviewComment(input: {
   const lines: string[] = [
     formatOverviewMarker(input.prNumber),
     ...(input.lastReviewedSha ? [formatReviewedShaMarker(input.lastReviewedSha)] : []),
-    '⚪ **Waiting** · no Pulld daemon online',
+    input.statusText,
   ]
   if (input.previousHeadline)
     lines.push('', `<sub>Previous: ${input.previousHeadline}</sub>`)
@@ -880,7 +894,9 @@ function renderDeterministicCommandReply(
 async function capturePullRequestDiffText(workspaceDir: string, baseRef: string | undefined): Promise<string | undefined> {
   if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
     return undefined
-  const candidates = baseRef.includes('/') ? [baseRef] : [`origin/${baseRef}`, baseRef]
+  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+    ? [baseRef]
+    : [`origin/${baseRef}`, baseRef]
   for (const candidate of candidates) {
     const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`], {
       cwd: workspaceDir,
@@ -906,39 +922,118 @@ async function computeIncrementalReviewDiff(workspaceDir: string, sinceHeadSha: 
     cwd: workspaceDir,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
-  }).then(r => r.stdout.slice(0, 80_000), () => undefined)
+  }).then(r => r.stdout.trim().length > 0 ? r.stdout.slice(0, 80_000) : undefined, () => undefined)
 }
 
-async function findBotOverviewComment(
+const INLINE_FINDING_SUMMARY_REGEX = /^[🟠⚪]\s+\*\*([^*]+)\*\*/u
+
+interface PriorFindingEntry {
+  fingerprint: string
+  path?: string
+  line?: number
+  summary?: string
+}
+
+function extractInlineFindingSummary(body: string): string | undefined {
+  let inFence = false
+  for (const rawLine of body.replaceAll('\r\n', '\n').split('\n')) {
+    const trimmed = rawLine.trim()
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence)
+      continue
+    const match = INLINE_FINDING_SUMMARY_REGEX.exec(trimmed)
+    if (match?.[1]) {
+      const cleaned = match[1].trim()
+      if (cleaned.length > 0)
+        return cleaned
+    }
+  }
+  return extractStatusHeadline(body)
+}
+
+async function inspectBotPrComments(
   repoPath: string,
   prNumber: number,
   trustOptions: TrustedStateAuthorOptions,
   apiBase: string,
   githubRest: GitHubRestFn,
-): Promise<Result<{ id: number, body: string } | null, TaskFailure>> {
+): Promise<Result<{ overview: { id: number, body: string } | null, dismissedFingerprints: Set<string> }, TaskFailure>> {
   const overviewMarker = formatOverviewMarker(prNumber)
+  let overview: { id: number, body: string } | null = null
+  const botCommentBodies: string[] = []
   let nextPath: string | null = `${repoPath}/issues/${prNumber}/comments?per_page=100`
   for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
     const listed = await githubRest('comment', nextPath)
     if (listed._tag === 'Err')
       return listed
     if (Array.isArray(listed.value.data)) {
-      const match = listed.value.data
-        .map(githubObject)
-        .find(item =>
-          item !== null
-          && githubId(item.id)
-          && typeof item.body === 'string'
-          && item.body.trimStart().startsWith(overviewMarker)
-          && isTrustedBotAuthor(item, trustOptions),
-        )
-      if (match && githubId(match.id) && typeof match.body === 'string')
-        return ok({ id: match.id, body: match.body })
+      for (const rawItem of listed.value.data) {
+        const item = githubObject(rawItem)
+        if (!item || !githubId(item.id) || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
+          continue
+        botCommentBodies.push(item.body)
+        if (overview === null && item.body.trimStart().startsWith(overviewMarker))
+          overview = { id: item.id, body: item.body }
+      }
     }
     const links = parseGitHubLinkHeader(listed.value.linkHeader)
     nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
   }
-  return ok(null)
+  return ok({
+    overview,
+    dismissedFingerprints: extractDismissedFingerprints(botCommentBodies),
+  })
+}
+
+async function fetchOpenBotPriorFindings(
+  repoPath: string,
+  prNumber: number,
+  trustOptions: TrustedStateAuthorOptions,
+  dismissedFingerprints: ReadonlySet<string>,
+  apiBase: string,
+  githubRest: GitHubRestFn,
+): Promise<Result<PriorFindingEntry[], TaskFailure>> {
+  const findings: PriorFindingEntry[] = []
+  const seen = new Set<string>()
+  let nextPath: string | null = `${repoPath}/pulls/${prNumber}/comments?per_page=100`
+  for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
+    const listed = await githubRest('review', nextPath)
+    if (listed._tag === 'Err')
+      return listed
+    if (Array.isArray(listed.value.data)) {
+      for (const rawItem of listed.value.data) {
+        const item = githubObject(rawItem)
+        if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
+          continue
+        if (extractStatusHeadline(item.body)?.startsWith('Fixed in '))
+          continue
+        const fps = extractFindingFingerprints(item.body)
+        const fingerprint = fps[0]
+        if (!fingerprint || seen.has(fingerprint) || dismissedFingerprints.has(fingerprint))
+          continue
+        seen.add(fingerprint)
+        const path = typeof item.path === 'string' && item.path.trim().length > 0 ? item.path.trim() : undefined
+        const line = typeof item.line === 'number' && Number.isSafeInteger(item.line) && item.line > 0
+          ? item.line
+          : typeof item.original_line === 'number' && Number.isSafeInteger(item.original_line) && item.original_line > 0
+            ? item.original_line
+            : undefined
+        const summary = extractInlineFindingSummary(item.body)
+        findings.push({
+          fingerprint,
+          ...(path ? { path } : {}),
+          ...(line !== undefined ? { line } : {}),
+          ...(summary ? { summary } : {}),
+        })
+      }
+    }
+    const links = parseGitHubLinkHeader(listed.value.linkHeader)
+    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+  }
+  return ok(findings)
 }
 
 function isTrustedCommentAuthor(eventPayload: JsonObject | undefined, ownerLogin: string): boolean {
@@ -988,14 +1083,20 @@ async function isTrustedCheckboxEditor(
   return false
 }
 
-function hasBlockingReviewOutcome(proposals: readonly SafeOutputProposal[]): boolean {
+function hasBlockingReviewOutcome(
+  proposals: readonly SafeOutputProposal[],
+  dismissedFingerprints?: ReadonlySet<string>,
+): boolean {
   for (const proposal of proposals) {
     if (proposal.type !== 'post_review')
       continue
     if (proposal.worth === 0 || proposal.visionFit === 'Misaligned' || proposal.scopeFit === 'WrongPremise')
       return true
     if (proposal.findings !== undefined) {
-      if (proposal.findings.some(isBlockingFinding))
+      const active = dismissedFingerprints && dismissedFingerprints.size > 0
+        ? proposal.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+        : proposal.findings
+      if (active.some(isBlockingFinding))
         return true
     }
     else if (proposal.event === 'REQUEST_CHANGES') {
@@ -1106,13 +1207,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  const effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
+  let effectiveVerifyCommand = options.verifyCommand?.trim() || repoConfig.verify || undefined
   const effectiveInlineFollowUps = options.inlineFollowUps ?? repoConfig.inlineFollowUps ?? false
   const effectiveAllowPushToPrBranch = options.allowPushToPrBranch ?? repoConfig.allowPushToPrBranch ?? false
-  const effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
+  let effectiveAgent: AgentBackend = (options.agent && options.agent !== 'auto')
     ? options.agent
     : (repoConfig.agent ?? options.agent ?? 'auto')
-  const effectiveModel = options.model?.trim() || repoConfig.model || undefined
+  let effectiveModel = options.model?.trim() || repoConfig.model || undefined
   const mergedProtectedPaths = [...new Set([
     ...(options.protectedPaths ?? []),
     ...(repoConfig.protectedPaths ?? []),
@@ -1162,6 +1263,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (normalizedEventName === 'issue_comment' && effectivePrompt.length === 0) {
     const commentBody = typeof payloadComment?.body === 'string' ? payloadComment.body : ''
     if (eventAction === 'edited') {
+      if (!payloadComment || !isTrustedBotAuthor(payloadComment, trustOptions))
+        return returnNeutralNoOp('Ignoring edited comment not owned by Pulld bot. Exiting neutrally.')
+
       const changesObj = githubObject(eventPayload?.changes)
       const bodyChanges = githubObject(changesObj?.body)
       const beforeBody = typeof bodyChanges?.from === 'string' ? bodyChanges.from : ''
@@ -1208,12 +1312,114 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           interactiveControl: { kind: 'implement-plan' },
         }
       }
+      else if (control.kind === 'file-issue') {
+        const findingDetails = extractFindingSummaryByFingerprint(commentBody, control.fingerprint)
+        const issueTitle = findingDetails
+          ? `Follow-up: ${findingDetails.summary}`.slice(0, 256)
+          : `Follow-up finding (${control.fingerprint.slice(0, 12)})`
+        const issueBodyLines: string[] = [
+          ...(findingDetails?.summary ? [`**Finding:** ${findingDetails.summary}`] : []),
+          ...(findingDetails?.location ? [`**Location:** ${findingDetails.location}`] : []),
+          ...(findingDetails?.fix ? [`**Suggested fix:** ${findingDetails.fix}`] : []),
+          ...(effectivePrNumber !== undefined ? [`**Source:** PR #${effectivePrNumber}`] : []),
+          `**Fingerprint:** \`${control.fingerprint}\``,
+        ]
+        const publishedItems: PublishedOutput[] = []
+        if (hasGitHubAuth && !options.dryRun) {
+          const issuePublisher = createSafeOutputsPublisher({
+            repository: options.repository,
+            allowedOutputs: ['create_issue'],
+            ...(options.githubToken ? { token: options.githubToken } : {}),
+            ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+            ...(options.identity ? { identity: options.identity } : {}),
+            ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
+            idempotencyKey: `followup-${control.fingerprint}`,
+            fetch: fetchFn,
+            ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+          })
+          const createdRes = await issuePublisher.publish({
+            type: 'create_issue',
+            title: issueTitle,
+            body: issueBodyLines.join('\n\n'),
+          }, options.signal)
+          if (createdRes._tag === 'Err')
+            return createdRes
+          publishedItems.push(createdRes.value)
+          if (createdRes.value.type === 'create_issue' && commentTargetNumber !== undefined) {
+            const issueNum = createdRes.value.number
+            const issueUrl = createdRes.value.url
+            const filedLine = issueUrl
+              ? `🟣 **Filed** · #${issueNum} (${issueUrl})`
+              : `🟣 **Filed** · #${issueNum}`
+            const posted = await githubRest('comment', `${repoPath}/issues/${commentTargetNumber}/comments`, {
+              method: 'POST',
+              body: {
+                body: `${filedLine}\n\n${formatReviewFooter({ disclosure: options.identity?.disclosure ?? 'pulld interactive control', includeMergeNote: false })}`,
+              },
+            })
+            if (posted._tag === 'Ok') {
+              const obj = githubObject(posted.value.data)
+              const id = githubId(obj?.id) ? obj.id : 0
+              const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+              publishedItems.push({ type: 'comment', id, ...(url ? { url } : {}), updated: false })
+            }
+            else {
+              log(`[pulld] system: Warning: failed to post filed issue acknowledgement: ${posted.error.message}`)
+            }
+          }
+        }
+        const result: ActionRunResult = {
+          jobId,
+          status: 'succeeded',
+          message: `Filed follow-up issue for finding ${control.fingerprint} without LLM spend.`,
+          verifyRounds: [],
+          proposals: [],
+          published: publishedItems,
+          shouldFail: false,
+        }
+        log(`[pulld] system: ${result.message}`)
+        await writeSummaryIfConfigured(options.summaryPath, result)
+        return ok(result)
+      }
+      else if (control.kind === 'dismiss') {
+        const dismissedMarker = formatDismissedMarker(control.fingerprint)
+        const dismissBody = [
+          dismissedMarker,
+          '⚪ **Dismissed** · finding suppressed on future runs.',
+          '',
+          formatReviewFooter({ disclosure: options.identity?.disclosure ?? 'pulld interactive control', includeMergeNote: false }),
+        ].join('\n')
+        const publishedItems: PublishedOutput[] = []
+        if (hasGitHubAuth && commentTargetNumber !== undefined && !options.dryRun) {
+          const posted = await githubRest('comment', `${repoPath}/issues/${commentTargetNumber}/comments`, {
+            method: 'POST',
+            body: { body: dismissBody },
+          })
+          if (posted._tag === 'Ok') {
+            const obj = githubObject(posted.value.data)
+            const id = githubId(obj?.id) ? obj.id : 0
+            const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+            publishedItems.push({ type: 'comment', id, ...(url ? { url } : {}), updated: false })
+          }
+          else {
+            log(`[pulld] system: Warning: failed to post dismissed finding marker: ${posted.error.message}`)
+          }
+        }
+        const result: ActionRunResult = {
+          jobId,
+          status: 'succeeded',
+          message: `Dismissed finding ${control.fingerprint} without LLM spend.`,
+          verifyRounds: [],
+          proposals: [],
+          published: publishedItems,
+          shouldFail: false,
+        }
+        log(`[pulld] system: ${result.message}`)
+        await writeSummaryIfConfigured(options.summaryPath, result)
+        return ok(result)
+      }
       else {
-        const ackText = control.kind === 'dismiss'
-          ? `⚪ **Dismissed** · finding \`${control.fingerprint}\` marked dismissed.`
-          : control.kind === 'file-issue'
-            ? `⚪ **Follow-up noted** · issue tracking requested for finding \`${control.fingerprint}\`.`
-            : `⚪ **Release noted** · \`${control.bump}\` release checkbox recorded.`
+        const ackText = `⚪ **Release noted** · \`${control.bump}\` release checkbox recorded.`
         if (hasGitHubAuth && commentTargetNumber !== undefined && !options.dryRun) {
           const posted = await githubRest('comment', `${repoPath}/issues/${commentTargetNumber}/comments`, {
             method: 'POST',
@@ -1227,7 +1433,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return returnNeutralNoOp(`Handled interactive control "${control.kind}" deterministically without LLM spend.`)
       }
     }
-    else {
+    else if (!eventAction || eventAction === 'created') {
       const configuredHandle = options.identity?.actorLogin?.replace(/\[bot\]$/i, '').trim()
       let parsedCommand = parseGitHubCommand(commentBody, 'pulld')
       if (parsedCommand._tag === 'Ignored' && configuredHandle && configuredHandle.toLowerCase() !== 'pulld')
@@ -1338,11 +1544,45 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         }
       }
     }
+    else {
+      return returnNeutralNoOp(`Ignoring issue_comment "${eventAction}" event. Exiting neutrally.`)
+    }
   }
   else if (normalizedEventName && ZERO_TOUCH_EVENTS.has(normalizedEventName) && (effectivePrompt.length === 0 || resolvedOutputs === undefined)) {
     if (normalizedEventName === 'pull_request_review_comment' && effectivePrompt.length === 0) {
+      if (eventAction && eventAction !== 'created')
+        return returnNeutralNoOp(`Ignoring pull_request_review_comment "${eventAction}" event. Exiting neutrally.`)
+
+      const payloadSender = githubObject(eventPayload?.sender)
+      const senderType = typeof payloadSender?.type === 'string' ? payloadSender.type.trim().toLowerCase() : ''
+      if (senderType === 'bot')
+        return returnNeutralNoOp('Ignoring pull request review comment from bot actor. Exiting neutrally.')
+
       if (!isTrustedCommentAuthor(eventPayload, parsedRepo.value.owner))
         return returnNeutralNoOp('Ignoring pull request review comment from non-maintainer actor. Exiting neutrally.')
+
+      const reviewCommentBody = typeof payloadComment?.body === 'string' ? payloadComment.body : ''
+      const configuredHandle = options.identity?.actorLogin?.replace(/\[bot\]$/i, '').trim()
+      const escapedHandle = configuredHandle ? configuredHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : ''
+      const hasBotMention = parseGitHubCommand(reviewCommentBody, 'pulld')._tag !== 'Ignored'
+        || /@pulld\b/i.test(reviewCommentBody)
+        || (escapedHandle.length > 0 && new RegExp(`@${escapedHandle}\\b`, 'i').test(reviewCommentBody))
+
+      let isReplyToBotComment = false
+      if (!hasBotMention) {
+        const inReplyToId = githubId(payloadComment?.in_reply_to_id) ? payloadComment.in_reply_to_id : undefined
+        if (inReplyToId !== undefined && hasGitHubAuth) {
+          const parentRes = await githubRest('review', `${repoPath}/pulls/comments/${inReplyToId}`)
+          if (parentRes._tag === 'Ok') {
+            const parentObj = githubObject(parentRes.value.data)
+            if (parentObj && isTrustedBotAuthor(parentObj, trustOptions))
+              isReplyToBotComment = true
+          }
+        }
+      }
+
+      if (!hasBotMention && !isReplyToBotComment)
+        return returnNeutralNoOp('Ignoring human-to-human pull request review comment without @pulld mention or bot parent. Exiting neutrally.')
     }
     const labelObj = githubObject(eventPayload?.label)
     const labelName = typeof labelObj?.name === 'string' ? labelObj.name : undefined
@@ -1368,7 +1608,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  if (effectivePrompt.length === 0)
+  const automationScript = options.automationScript?.trim() || undefined
+  const routineName = options.routine?.trim() || undefined
+
+  if (effectivePrompt.length === 0 && !automationScript && !routineName)
     return err({ _tag: 'Configuration', message: 'prompt or prompt-file is required.' })
 
   // Enrich revert pull requests and inline review comment replies.
@@ -1428,14 +1671,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  const trustTier: TrustTier = options.trustTier ?? 'trusted'
-  const requestedOutputs = resolvedOutputs && resolvedOutputs.length > 0
-    ? resolvedOutputs
-    : (['comment', 'post_review'] as const)
-  const allowedOutputs = clampAllowedOutputsForTrustTier(requestedOutputs, trustTier)
-  if (allowedOutputs.length === 0)
-    return err({ _tag: 'Configuration', message: 'No permitted outputs remain for this trustTier.' })
-
+  let trustTier: TrustTier = options.trustTier ?? 'trusted'
+  const workflowAllowedOutputs: readonly SafeOutputType[] | undefined = options.allowedOutputs && options.allowedOutputs.length > 0
+    ? clampAllowedOutputsForTrustTier(options.allowedOutputs, trustTier)
+    : undefined
   const explicitTargetNumbers = [effectivePrNumber, effectiveIssueNumber].filter((n): n is number => n !== undefined)
   const allowedTargetNumbers: readonly number[] | undefined = explicitTargetNumbers.length > 0
     ? [...new Set(explicitTargetNumbers)]
@@ -1443,6 +1682,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ? []
       : undefined
 
+  let stateIssue: StateIssueContext | null = null
   if (stateKey) {
     const loadedState = await loadStateIssue({
       repository: options.repository,
@@ -1454,7 +1694,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       fetch: fetchFn,
       ...(options.signal ? { signal: options.signal } : {}),
     })
-    let stateIssue: StateIssueContext | null = null
     if (loadedState._tag === 'Err') {
       log(`[pulld] system: Warning: failed to load state issue for "${stateKey}": ${loadedState.error.message} Proceeding without prior state.`)
     }
@@ -1470,6 +1709,157 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(effectiveContextJson ?? {}),
       stateIssue: stateIssue ? toStateIssueJson(stateIssue) : { stateKey, number: null },
     }
+  }
+
+  const handleCloseStateIssueDecision = async (decision: {
+    reason?: string
+    title?: string
+    body?: string
+  }): Promise<Result<ActionRunResult, TaskFailure>> => {
+    if (workflowAllowedOutputs !== undefined && !workflowAllowedOutputs.includes('upsert_issue')) {
+      return err({
+        _tag: 'Authorization',
+        message: 'Closing state issue requires "upsert_issue" in workflow allowedOutputs.',
+      })
+    }
+    if (!stateKey || !stateIssue)
+      return returnNeutralNoOp(decision.reason ?? 'No open state issue exists to close. Exiting neutrally.')
+
+    const closedOutputs: PublishedOutput[] = []
+    if (!options.dryRun) {
+      const statePublisher = options.publisher ?? createSafeOutputsPublisher({
+        repository: options.repository,
+        allowedOutputs: ['upsert_issue'],
+        ...(options.githubToken ? { token: options.githubToken } : {}),
+        ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+        ...(options.identity ? { identity: options.identity } : {}),
+        ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
+        allowedStateKey: stateKey,
+        fetch: fetchFn,
+        ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+      })
+      const closedRes = await statePublisher.publish({
+        type: 'upsert_issue',
+        stateKey,
+        title: decision.title ?? stateIssue.title,
+        body: decision.body ?? 'All items resolved.',
+        state: 'closed',
+      }, options.signal)
+      if (closedRes._tag === 'Err')
+        return closedRes
+      closedOutputs.push(closedRes.value)
+    }
+
+    const result: ActionRunResult = {
+      jobId,
+      status: 'succeeded',
+      message: decision.reason ?? `Closed state issue #${stateIssue.number} for "${stateKey}" without LLM spend.`,
+      verifyRounds: [],
+      proposals: [],
+      published: closedOutputs,
+      shouldFail: false,
+    }
+    log(`[pulld] system: ${result.message}`)
+    await writeSummaryIfConfigured(options.summaryPath, result)
+    return ok(result)
+  }
+
+  // Codemode automation script or built-in zero-token routine gate.
+  if (automationScript) {
+    if (trustTier !== 'trusted')
+      return err({ _tag: 'Authorization', message: 'automationScript requires trustTier "trusted".' })
+    if (!options.workspaceDir)
+      return err({ _tag: 'Configuration', message: 'workspaceDir is required to execute automationScript.' })
+
+    let automationToken = options.githubToken?.trim() || undefined
+    if (!automationToken && derivedAppAuth) {
+      const cred = await derivedAppAuth.token(options.repository, 'read', options.signal)
+      if (cred._tag === 'Ok')
+        automationToken = cred.value.token
+    }
+
+    const scriptRes = await runAutomationScript({
+      workspaceDir: options.workspaceDir,
+      scriptPath: automationScript,
+      repository: options.repository,
+      headSha: options.headSha,
+      ...(stateKey ? { stateKey } : {}),
+      stateIssue,
+      ...(automationToken ? { githubToken: automationToken } : {}),
+      log: msg => log(`[pulld] automation: ${msg}`),
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    if (scriptRes._tag === 'Err')
+      return scriptRes
+
+    const decision = scriptRes.value
+    if (decision._tag === 'Skip')
+      return returnNeutralNoOp(decision.reason ? `Automation skipped: ${decision.reason}` : 'Automation script returned skip. Exiting neutrally.')
+    if (decision._tag === 'CloseStateIssue')
+      return handleCloseStateIssueDecision(decision)
+
+    effectivePrompt = decision.prompt
+    if (decision.context) {
+      effectiveContextJson = {
+        ...(effectiveContextJson ?? {}),
+        ...decision.context,
+      }
+    }
+    if (decision.allowedOutputs) {
+      if (workflowAllowedOutputs !== undefined) {
+        const disallowed = decision.allowedOutputs.filter(output => !workflowAllowedOutputs.includes(output))
+        const intersected = decision.allowedOutputs.filter(output => workflowAllowedOutputs.includes(output))
+        if (disallowed.length > 0 || intersected.length === 0) {
+          return err({
+            _tag: 'Authorization',
+            message: `automationScript requested disallowed output(s): ${disallowed.length > 0 ? disallowed.join(', ') : 'none'}.`,
+          })
+        }
+        resolvedOutputs = intersected
+      }
+      else {
+        resolvedOutputs = decision.allowedOutputs
+      }
+    }
+    if (decision.priority !== undefined)
+      effectivePriority = decision.priority
+    if (decision.agent)
+      effectiveAgent = decision.agent
+    if (decision.model)
+      effectiveModel = decision.model
+    if (decision.verify && !options.verifyCommand?.trim())
+      effectiveVerifyCommand = decision.verify
+  }
+  else if (routineName) {
+    const failedRuns = Array.isArray(effectiveContextJson?.failedRuns)
+      ? effectiveContextJson.failedRuns
+      : undefined
+    const openPullRequests = Array.isArray(effectiveContextJson?.openPullRequests)
+      ? effectiveContextJson.openPullRequests
+      : undefined
+    const gateDecision = evaluateBuiltInRoutineGate({
+      routine: routineName,
+      hasOpenStateIssue: stateIssue !== null,
+      ...(failedRuns !== undefined ? { failedRuns } : {}),
+      ...(openPullRequests !== undefined ? { openPullRequests } : {}),
+    })
+    if (gateDecision?._tag === 'Skip')
+      return returnNeutralNoOp(gateDecision.reason ? `Routine "${routineName}" skipped: ${gateDecision.reason}` : `Routine "${routineName}" skipped. Exiting neutrally.`)
+    if (gateDecision?._tag === 'CloseStateIssue')
+      return handleCloseStateIssueDecision(gateDecision)
+  }
+
+  if (effectivePrompt.length === 0)
+    return err({ _tag: 'Configuration', message: 'prompt or prompt-file is required.' })
+
+  const requestedOutputs = resolvedOutputs && resolvedOutputs.length > 0
+    ? resolvedOutputs
+    : (['comment', 'post_review'] as const)
+  let allowedOutputs = clampAllowedOutputsForTrustTier(requestedOutputs, trustTier)
+  if (allowedOutputs.length === 0)
+    return err({ _tag: 'Configuration', message: 'No permitted outputs remain for this trustTier.' })
+
+  if (stateKey) {
     effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatStatePromptInstructions(stateKey, stateIssue, allowedOutputs.includes('upsert_issue'))}`
   }
 
@@ -1478,20 +1868,48 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${STRUCTURED_REVIEW_PROMPT_ADDENDUM}`
   }
 
-  // PR review pre-flight: lookup prior overview, compute incremental diff, post live Reviewing placeholder, and start Check Run mirror.
+  // PR review pre-flight: lookup prior overview, dismissed fingerprints, open inline findings, incremental diff, live Reviewing placeholder, and Check Run mirror.
   let lastReviewedSha: string | undefined
   let previousHeadline: string | undefined
   let workingCommentId: number | undefined
   let checkRunId: number | undefined
+  let dismissedFingerprints: Set<string> = new Set()
 
   if (trigger === 'pr_review' && effectivePrNumber !== undefined && hasGitHubAuth) {
-    const existingOverviewRes = await findBotOverviewComment(repoPath, effectivePrNumber, trustOptions, apiBase, githubRest)
+    const inspectedRes = await inspectBotPrComments(repoPath, effectivePrNumber, trustOptions, apiBase, githubRest)
     let existingOverview: { id: number, body: string } | null = null
-    if (existingOverviewRes._tag === 'Ok') {
-      existingOverview = existingOverviewRes.value
+    if (inspectedRes._tag === 'Ok') {
+      existingOverview = inspectedRes.value.overview
+      dismissedFingerprints = inspectedRes.value.dismissedFingerprints
     }
     else {
-      log(`[pulld] system: Warning: failed to inspect prior review comment: ${existingOverviewRes.error.message}`)
+      log(`[pulld] system: Warning: failed to inspect prior review comments: ${inspectedRes.error.message}`)
+    }
+
+    const priorFindingsRes = await fetchOpenBotPriorFindings(
+      repoPath,
+      effectivePrNumber,
+      trustOptions,
+      dismissedFingerprints,
+      apiBase,
+      githubRest,
+    )
+    if (priorFindingsRes._tag === 'Ok') {
+      if (priorFindingsRes.value.length > 0) {
+        effectiveContextJson = {
+          ...(effectiveContextJson ?? {}),
+          priorFindings: priorFindingsRes.value.map(entry => ({
+            fingerprint: entry.fingerprint,
+            ...(entry.path ? { path: entry.path } : {}),
+            ...(entry.line !== undefined ? { line: entry.line } : {}),
+            ...(entry.summary ? { summary: entry.summary } : {}),
+          })),
+        }
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\nReuse the exact summary from priorFindings for any finding that is still open so threads do not duplicate.`
+      }
+    }
+    else {
+      log(`[pulld] system: Warning: failed to inspect prior inline review findings: ${priorFindingsRes.error.message}`)
     }
 
     if (existingOverview) {
@@ -1517,6 +1935,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const workingBody = renderWorkingReviewComment({
         repository: options.repository,
         headSha: options.headSha,
+        ...(lastReviewedSha ? { lastReviewedSha } : {}),
         prNumber: effectivePrNumber,
         ...(options.runUrl ? { runUrl: options.runUrl } : {}),
         ...(previousHeadline ? { previousHeadline } : {}),
@@ -1573,21 +1992,22 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
 
-  const updateWorkingCommentOffline = async (): Promise<void> => {
+  const updateWorkingCommentStatus = async (statusText: string): Promise<void> => {
     if (workingCommentId === undefined || effectivePrNumber === undefined)
       return
-    const waitingBody = renderWaitingReviewComment({
+    const statusBody = renderWorkingStatusComment({
       prNumber: effectivePrNumber,
+      statusText,
       ...(lastReviewedSha ? { lastReviewedSha } : {}),
       ...(previousHeadline ? { previousHeadline } : {}),
       ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
     })
     const patched = await githubRest('comment', `${repoPath}/issues/comments/${workingCommentId}`, {
       method: 'PATCH',
-      body: { body: waitingBody },
+      body: { body: statusBody },
     })
     if (patched._tag === 'Err')
-      log(`[pulld] system: Warning: failed to update Waiting status comment: ${patched.error.message}`)
+      log(`[pulld] system: Warning: failed to update status comment: ${patched.error.message}`)
   }
 
   const completeCheckRun = async (conclusion: 'success' | 'neutral', title: string, summary: string): Promise<void> => {
@@ -1607,6 +2027,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       log(`[pulld] system: Warning: failed to complete Check Run "pulld / review": ${patched.error.message}`)
   }
 
+  const cleanupPreFlightFailure = async (statusText: string, checkTitle: string, summary: string): Promise<void> => {
+    await updateWorkingCommentStatus(statusText)
+    await completeCheckRun('neutral', checkTitle, summary)
+  }
+
   const diffText = options.workspaceDir && options.baseRef && (trigger === 'pr_review' || allowedOutputs.includes('post_review'))
     ? await capturePullRequestDiffText(options.workspaceDir, options.baseRef)
     : undefined
@@ -1622,8 +2047,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       fetch: fetchFn,
       ...(options.signal ? { signal: options.signal } : {}),
     })
-    if (oidc._tag === 'Err')
+    if (oidc._tag === 'Err') {
+      await cleanupPreFlightFailure('⚪ **Error** · failed to authenticate with Pulld relay', 'Review failed', oidc.error.message)
       return oidc
+    }
     relayAuthToken = oidc.value
   }
 
@@ -1639,8 +2066,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(options.baseRef ? { baseRef: options.baseRef } : {}),
       ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
     })
-    if (built._tag === 'Err')
+    if (built._tag === 'Err') {
+      await cleanupPreFlightFailure('⚪ **Error** · failed to build repository snapshot', 'Review failed', built.error.message)
       return built
+    }
 
     const snapshotId = `snap-${jobId}`
     const uploadEndpoint = `${relayBase}/v1/snapshots/${encodeURIComponent(snapshotId)}`
@@ -1656,13 +2085,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       _tag: 'Transient',
       message: 'Failed to upload stripped snapshot to relay.',
     }))
-    if (uploadRes._tag === 'Err')
+    if (uploadRes._tag === 'Err') {
+      await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', uploadRes.error.message)
       return uploadRes
+    }
     if (!uploadRes.value.ok) {
-      return err({
+      const failure: TaskFailure = {
         _tag: uploadRes.value.status >= 500 ? 'Transient' : uploadRes.value.status === 401 || uploadRes.value.status === 403 ? 'Authorization' : 'Permanent',
         message: `Relay snapshot upload failed with HTTP ${uploadRes.value.status}.`,
-      })
+      }
+      await cleanupPreFlightFailure('⚪ **Error** · failed to upload repository snapshot', 'Review failed', failure.message)
+      return err(failure)
     }
     const uploadJson = await uploadRes.value.json().catch(() => null)
     if (isPlainObject(uploadJson) && typeof uploadJson.snapshotUrl === 'string')
@@ -1714,12 +2147,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     _tag: 'Transient',
     message: 'Failed to register job with relay.',
   }))
-  if (registerRes._tag === 'Err')
+  if (registerRes._tag === 'Err') {
+    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', registerRes.error.message)
     return registerRes
+  }
 
   if (registerRes.value.status === 503) {
-    await updateWorkingCommentOffline()
-    await completeCheckRun('neutral', 'Waiting for daemon', 'No Pulld daemon is currently connected to the relay.')
+    await cleanupPreFlightFailure('⚪ **Waiting** · no Pulld daemon online', 'Waiting for daemon', 'No Pulld daemon is currently connected to the relay.')
     const neutral: ActionRunResult = {
       jobId,
       status: 'neutral',
@@ -1736,13 +2170,29 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   if (!registerRes.value.ok) {
-    return err({
+    const failure: TaskFailure = {
       _tag: registerRes.value.status >= 500 ? 'Transient' : registerRes.value.status === 401 || registerRes.value.status === 403 ? 'Authorization' : 'Permanent',
       message: `Relay job registration failed with HTTP ${registerRes.value.status}.`,
-    })
+    }
+    await cleanupPreFlightFailure('⚪ **Error** · failed to register job with Pulld relay', 'Review failed', failure.message)
+    return err(failure)
   }
 
   const registerJson = await registerRes.value.json().catch(() => null)
+  const relayJob = isPlainObject(registerJson) && isPlainObject(registerJson.job) ? registerJson.job : registerJson
+  if (isPlainObject(relayJob)) {
+    if (relayJob.trustTier === 'untrusted' && trustTier !== 'untrusted') {
+      trustTier = 'untrusted'
+      allowedOutputs = clampAllowedOutputsForTrustTier(allowedOutputs, 'untrusted')
+      log('[pulld] system: Relay downgraded job trustTier to untrusted; clamped local allowedOutputs.')
+    }
+    if (Array.isArray(relayJob.allowedOutputs)) {
+      const relaySet = new Set(
+        relayJob.allowedOutputs.filter((item): item is SafeOutputType => typeof item === 'string' && VALID_SAFE_OUTPUTS.has(item as SafeOutputType)),
+      )
+      allowedOutputs = allowedOutputs.filter(output => relaySet.has(output))
+    }
+  }
   const effectiveJobId = isPlainObject(registerJson) && typeof registerJson.id === 'string'
     ? registerJson.id
     : isPlainObject(registerJson) && isPlainObject(registerJson.job) && typeof registerJson.job.id === 'string'
@@ -2037,13 +2487,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   await eventQueue
 
   if (streamResult._tag === 'Err') {
-    await completeCheckRun('neutral', 'Review incomplete', streamResult.error.message)
+    await cleanupPreFlightFailure('⚪ **Error** · lost connection to Pulld relay', 'Review incomplete', streamResult.error.message)
     return streamResult
   }
 
   if (neutralOffline) {
-    await updateWorkingCommentOffline()
-    await completeCheckRun('neutral', 'Waiting for daemon', `No Pulld daemon claimed job within ${options.waitForDaemonSec ?? 30}s.`)
+    await cleanupPreFlightFailure('⚪ **Waiting** · no Pulld daemon online', 'Waiting for daemon', `No Pulld daemon claimed job within ${options.waitForDaemonSec ?? 30}s.`)
     const neutral: ActionRunResult = {
       jobId: effectiveJobId,
       status: 'neutral',
@@ -2086,7 +2535,8 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       inlineFollowUps: effectiveInlineFollowUps,
       allowPushToPrBranch: effectiveAllowPushToPrBranch,
       ...(diffText ? { diffText } : {}),
-      ...(trigger === 'pr_review' ? { commands: ['@pulld review', '@pulld repair'] } : {}),
+      ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
+      ...(trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
       jobId: effectiveJobId,
       fetch: fetchFn,
       ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
@@ -2094,14 +2544,16 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
     const publishRes = await publisher.publishAll(finalProposals, options.signal)
     if (publishRes._tag === 'Err') {
-      await completeCheckRun('neutral', 'Publish failed', publishRes.error.message)
+      await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
       return publishRes
     }
     published.push(...publishRes.value)
   }
 
   if (finalStatus === 'succeeded') {
-    const blocked = hasBlockingReviewOutcome(finalProposals)
+    if (workingCommentId !== undefined && !published.some(item => item.type === 'post_review'))
+      await updateWorkingCommentStatus('⚪ **Skipped** · review produced no output')
+    const blocked = hasBlockingReviewOutcome(finalProposals, dismissedFingerprints)
     await completeCheckRun(
       blocked ? 'neutral' : 'success',
       blocked ? 'Changes needed' : 'Ready',
@@ -2109,7 +2561,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     )
   }
   else {
-    await completeCheckRun('neutral', 'Review incomplete', terminalMessage ?? `Job finished with status "${finalStatus}".`)
+    await cleanupPreFlightFailure(
+      '⚪ **Error** · review job did not complete',
+      'Review incomplete',
+      terminalMessage ?? `Job finished with status "${finalStatus}".`,
+    )
   }
 
   const result: ActionRunResult = {
@@ -2206,9 +2662,11 @@ function extractEventMetadata(parsed: JsonObject | undefined): {
   const issue = isPlainObject(parsed.issue) ? parsed.issue : null
   const comment = isPlainObject(parsed.comment) ? parsed.comment : null
   const repo = isPlainObject(parsed.repository) ? parsed.repository : null
+  const workflowRun = isPlainObject(parsed.workflow_run) ? parsed.workflow_run : null
   const prHead = pr && isPlainObject(pr.head) ? pr.head : null
   const prBase = pr && isPlainObject(pr.base) ? pr.base : null
   const prHeadRepo = prHead && isPlainObject(prHead.repo) ? prHead.repo : null
+  const wfHeadRepo = workflowRun && isPlainObject(workflowRun.head_repository) ? workflowRun.head_repository : null
 
   const prNumber = typeof pr?.number === 'number'
     ? pr.number
@@ -2220,9 +2678,18 @@ function extractEventMetadata(parsed: JsonObject | undefined): {
     : undefined
   const headSha = typeof prHead?.sha === 'string' ? prHead.sha : undefined
   const baseRef = typeof prBase?.ref === 'string' ? prBase.ref : undefined
-  const repoFull = typeof repo?.full_name === 'string' ? repo.full_name.toLowerCase() : undefined
-  const headRepoFull = typeof prHeadRepo?.full_name === 'string' ? prHeadRepo.full_name.toLowerCase() : undefined
-  const isFork = repoFull !== undefined && headRepoFull !== undefined && repoFull !== headRepoFull
+  const repoFull = typeof repo?.full_name === 'string' && repo.full_name.trim().length > 0
+    ? repo.full_name.trim().toLowerCase()
+    : undefined
+  const headRepoFull = typeof prHeadRepo?.full_name === 'string' && prHeadRepo.full_name.trim().length > 0
+    ? prHeadRepo.full_name.trim().toLowerCase()
+    : undefined
+  const wfHeadRepoFull = typeof wfHeadRepo?.full_name === 'string' && wfHeadRepo.full_name.trim().length > 0
+    ? wfHeadRepo.full_name.trim().toLowerCase()
+    : undefined
+  const isPrFork = pr !== null && (!repoFull || !headRepoFull || repoFull !== headRepoFull)
+  const isWorkflowRunFork = workflowRun !== null && (!repoFull || !wfHeadRepoFull || repoFull !== wfHeadRepoFull)
+  const isFork = isPrFork || isWorkflowRunFork
   const prTitle = typeof pr?.title === 'string' ? pr.title : undefined
   const prBody = typeof pr?.body === 'string' ? pr.body.slice(0, 16_000) : undefined
   const issueTitle = typeof issue?.title === 'string' ? issue.title : undefined
@@ -2246,7 +2713,9 @@ function extractEventMetadata(parsed: JsonObject | undefined): {
 async function buildPullRequestDiffContext(workspaceDir: string, baseRef: string | undefined): Promise<{ diffStat?: string, diff?: string }> {
   if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
     return {}
-  const candidates = baseRef.includes('/') ? [baseRef] : [`origin/${baseRef}`, baseRef]
+  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+    ? [baseRef]
+    : [`origin/${baseRef}`, baseRef]
   for (const candidate of candidates) {
     const stat = await execFileAsync('git', ['diff', '--stat', `${candidate}...HEAD`], {
       cwd: workspaceDir,
@@ -2316,8 +2785,10 @@ export async function runActionFromEnv(
       return fileRes
     prompt = fileRes.value
   }
+  const automationScript = overrides.automationScript ?? (env.INPUT_AUTOMATION_SCRIPT?.trim() || undefined)
+  const routine = overrides.routine ?? (env.INPUT_ROUTINE?.trim() || undefined)
   const normalizedEventName = eventName?.toLowerCase()
-  if (!prompt.trim() && (!normalizedEventName || !ZERO_TOUCH_EVENTS.has(normalizedEventName)))
+  if (!prompt.trim() && !automationScript && !routine && (!normalizedEventName || !ZERO_TOUCH_EVENTS.has(normalizedEventName)))
     return err({ _tag: 'Configuration', message: 'prompt or prompt-file is required.' })
 
   const explicitAgentInput = env.INPUT_AGENT?.trim()
@@ -2502,6 +2973,8 @@ export async function runActionFromEnv(
     ...(eventName ? { eventName } : {}),
     ...(eventPayload ? { eventPayload } : {}),
     ...(runUrl ? { runUrl } : {}),
+    ...(automationScript ? { automationScript } : {}),
+    ...(routine ? { routine } : {}),
     ...(baseRef ? { baseRef } : {}),
     ...(model ? { model } : {}),
     ...(verifyCommand ? { verifyCommand } : {}),

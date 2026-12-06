@@ -29,9 +29,11 @@ import {
   formatFindingMarker,
   formatOverviewMarker,
   formatReviewFooter,
+  formatTriageMarker,
   isListedFollowUpFinding,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
+  renderIssueTriageComment,
   renderLegacyReviewComment,
   renderResolvedThreadBody,
 } from './review-format.ts'
@@ -52,7 +54,7 @@ export interface SafePublisherOptions {
   privateDetails?: readonly string[]
   /** Required when publishing `upsert_issue`: binds the job to one normalized stateKey. */
   allowedStateKey?: string
-  /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, and enable_auto_merge proposals. */
+  /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, enable_auto_merge, and triage_issue proposals. */
   allowedTargetNumbers?: readonly number[]
   workspaceDir?: string
   baseRef?: string
@@ -69,6 +71,10 @@ export interface SafePublisherOptions {
   allowPushToPrBranch?: boolean
   /** Optional unified diff text used to deterministically classify finding.scope on post_review. */
   diffText?: string
+  /** Optional dismissed finding fingerprints suppressed from canonical review comments and inline threads. */
+  dismissedFingerprints?: ReadonlySet<string>
+  /** Whether structured PR overview comments render 1-click follow-up action checkboxes (default true). */
+  showControls?: boolean
   /** Optional accepted `@pulld` commands rendered in the review comment footer. */
   commands?: readonly string[]
   fetch?: typeof globalThis.fetch
@@ -86,6 +92,7 @@ export type PublishedOutput
     | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }
     | { type: 'propose_patch', branch: string, prNumber: number, url?: string, created: boolean, draft: boolean, pushedToPrBranch?: boolean }
     | { type: 'enable_auto_merge', prNumber: number, mergeMethod: 'SQUASH' | 'MERGE' | 'REBASE', enabled: boolean }
+    | { type: 'triage_issue', issueNumber: number, commentId: number, url?: string, updated: boolean, labels: string[] }
 
 export interface SafeOutputsPublisher {
   publish: (proposal: SafeOutputProposal, signal?: AbortSignal) => Promise<Result<PublishedOutput, TaskFailure>>
@@ -94,15 +101,78 @@ export interface SafeOutputsPublisher {
 
 function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim()
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+  if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"'))
     return trimmed
-      .slice(1, -1)
-      .replace(/\\"/g, '"')
-      .replace(/\\t/g, '\t')
-      .replace(/\\n/g, '\n')
-      .replace(/\\\\/g, '\\')
+
+  const inner = trimmed.slice(1, -1)
+  const bytes: number[] = []
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!
+    if (ch === '\\' && i + 1 < inner.length) {
+      const oct = inner.slice(i + 1, i + 4)
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(Number.parseInt(oct, 8) & 0xFF)
+        i += 3
+        continue
+      }
+      const next = inner[i + 1]!
+      switch (next) {
+        case 'a':
+          bytes.push(0x07)
+          i++
+          continue
+        case 'b':
+          bytes.push(0x08)
+          i++
+          continue
+        case 'f':
+          bytes.push(0x0C)
+          i++
+          continue
+        case 'n':
+          bytes.push(0x0A)
+          i++
+          continue
+        case 'r':
+          bytes.push(0x0D)
+          i++
+          continue
+        case 't':
+          bytes.push(0x09)
+          i++
+          continue
+        case 'v':
+          bytes.push(0x0B)
+          i++
+          continue
+        case '\\':
+          bytes.push(0x5C)
+          i++
+          continue
+        case '"':
+          bytes.push(0x22)
+          i++
+          continue
+        case '\'':
+          bytes.push(0x27)
+          i++
+          continue
+        default: {
+          for (const b of Buffer.from(next, 'utf8'))
+            bytes.push(b)
+          i++
+          continue
+        }
+      }
+    }
+    const code = inner.codePointAt(i)!
+    const charStr = code > 0xFFFF ? inner.slice(i, i + 2) : ch
+    if (code > 0xFFFF)
+      i++
+    for (const b of Buffer.from(charStr, 'utf8'))
+      bytes.push(b)
   }
-  return trimmed
+  return Buffer.from(bytes).toString('utf8')
 }
 
 function extractDiffCandidatePaths(rawPath: string, prefixes: readonly string[], allowP1Strip = true): string[] {
@@ -255,6 +325,19 @@ export function validateProposalPolicy(
   }
 
   if (proposal.type === 'propose_patch') {
+    const normalizedDiff = proposal.diff.replace(/\r\n/g, '\n')
+    if (/^GIT binary patch$/m.test(normalizedDiff)) {
+      return err({
+        _tag: 'Authorization',
+        message: 'Patch proposal cannot contain binary patches (GIT binary patch).',
+      })
+    }
+    if (/^new (?:file )?mode 120000$/m.test(normalizedDiff)) {
+      return err({
+        _tag: 'Authorization',
+        message: 'Patch proposal cannot create or modify symlinks (mode 120000).',
+      })
+    }
     const paths = extractPatchPaths(proposal.diff)
     if (paths.length === 0) {
       return err({
@@ -329,6 +412,12 @@ export function validateProposalPolicy(
       return err({
         _tag: 'Authorization',
         message: `propose_patch target #${proposal.targetPrNumber} is not permitted for this job.`,
+      })
+    }
+    if (proposal.type === 'triage_issue' && !options.allowedTargetNumbers.includes(proposal.issueNumber)) {
+      return err({
+        _tag: 'Authorization',
+        message: `triage_issue target #${proposal.issueNumber} is not permitted for this job.`,
       })
     }
   }
@@ -579,6 +668,29 @@ function normalizeBaseBranch(baseRef?: string): string {
     .replace(/^origin\//, '')
 }
 
+const LEADING_PULLD_MARKER_LINE = /^<!--\s*pulld:[^>]+-->$/
+const RESOLVED_FINDING_LINE = /^🟢\s+\*\*Fixed in /u
+
+function isResolvedFindingBody(body: string): boolean {
+  const lines = body.replaceAll('\r\n', '\n').split('\n')
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed === '' || LEADING_PULLD_MARKER_LINE.test(trimmed))
+      continue
+    return RESOLVED_FINDING_LINE.test(trimmed)
+  }
+  return false
+}
+
+function normalizeInlinePath(rawPath: string): string {
+  let normalized = rawPath.trim().replaceAll('\\', '/')
+  while (normalized.startsWith('./'))
+    normalized = normalized.slice(2)
+  while (normalized.startsWith('/'))
+    normalized = normalized.slice(1)
+  return normalized
+}
+
 function createDefaultGitRunner(authToken?: string): (args: string[], cwd: string) => Promise<Result<string, TaskFailure>> {
   return async (args, cwd) => {
     const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
@@ -625,6 +737,32 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
 
   const effectiveIdempotencyKey = options.idempotencyKey ?? (options.jobId ? `job-${options.jobId}` : undefined)
   const marker = effectiveIdempotencyKey ? formatIdempotencyMarker(effectiveIdempotencyKey) : undefined
+
+  let resolvedAppActorLogin: string | undefined
+  let appActorLoginAttempted = false
+
+  const resolveTrustOptions = async (signal?: AbortSignal): Promise<TrustedStateAuthorOptions> => {
+    const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
+    let actorLogin = options.identity?.actorLogin?.trim() || undefined
+    if (!actorLogin && derivedAppAuth) {
+      if (!appActorLoginAttempted) {
+        appActorLoginAttempted = true
+        const appIdentity = await derivedAppAuth.identity(signal).catch(() =>
+          err<TaskFailure>({ _tag: 'Transient', message: 'GitHub App identity lookup failed.' }),
+        )
+        if (appIdentity._tag === 'Ok') {
+          const slug = appIdentity.value.slug.trim()
+          if (slug.length > 0)
+            resolvedAppActorLogin = slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]`
+        }
+      }
+      actorLogin = resolvedAppActorLogin
+    }
+    return {
+      ...(actorLogin ? { actorLogin } : {}),
+      ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
+    }
+  }
 
   const resolveToken = async (access: GitHubAccess, signal?: AbortSignal): Promise<Result<string, TaskFailure>> => {
     if (derivedAppAuth) {
@@ -739,13 +877,20 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       case 'comment': {
         const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         if (marker) {
+          const trustOptions = await resolveTrustOptions(signal)
           const listed = await githubRequest('comment', `${repoPath}/issues/${scrubbed.number}/comments?per_page=100`, { signal })
           if (listed._tag === 'Err')
             return listed
           if (Array.isArray(listed.value.data)) {
             const existing = listed.value.data
               .map(githubObject)
-              .find(item => item !== null && githubId(item.id) && typeof item.body === 'string' && item.body.includes(marker))
+              .find(item =>
+                item !== null
+                && githubId(item.id)
+                && typeof item.body === 'string'
+                && item.body.includes(marker)
+                && isTrustedBotAuthor(item, trustOptions),
+              )
             if (existing && githubId(existing.id)) {
               const updated = await githubRequest('comment', `${repoPath}/issues/comments/${existing.id}`, {
                 method: 'PATCH',
@@ -774,25 +919,23 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       }
 
       case 'post_review': {
-        const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
-        const trustOptions: TrustedStateAuthorOptions = {
-          ...(options.identity?.actorLogin ? { actorLogin: options.identity.actorLogin } : {}),
-          ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
-        }
+        const trustOptions = await resolveTrustOptions(signal)
         const overviewMarker = formatOverviewMarker(scrubbed.prNumber)
         const baseBranch = options.baseRef ? normalizeBaseBranch(options.baseRef) : undefined
 
+        const addedLines = options.diffText ? parseAddedDiffLines(options.diffText) : undefined
         const scopedFindings = scrubbed.findings !== undefined
-          ? (options.diffText
-              ? (() => {
-                  const addedLines = parseAddedDiffLines(options.diffText)
-                  return scrubbed.findings.map(finding => ({
-                    ...finding,
-                    scope: classifyFindingScope(finding, addedLines),
-                  }))
-                })()
+          ? (addedLines
+              ? scrubbed.findings.map(finding => ({
+                  ...finding,
+                  scope: classifyFindingScope(finding, addedLines),
+                }))
               : scrubbed.findings)
           : undefined
+        const dismissed = options.dismissedFingerprints
+        const activeScopedFindings = scopedFindings !== undefined && dismissed && dismissed.size > 0
+          ? scopedFindings.filter(finding => !dismissed.has(findingFingerprint(finding)))
+          : scopedFindings
 
         // 1. Find existing bot-owned canonical PR overview comment (never overwrite a human comment).
         let existingOverview: Record<string, unknown> | undefined
@@ -819,11 +962,11 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
 
         let previousFixedSummaries: string[] | undefined
-        if (scopedFindings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
+        if (activeScopedFindings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
           const previousBlocking = extractBlockingSummaries(existingOverview.body)
           if (previousBlocking.length > 0) {
             const currentBlocking = new Set(
-              scopedFindings
+              activeScopedFindings
                 .filter(isBlockingFinding)
                 .map(f => cleanFindingSummary(f.summary).toLowerCase()),
             )
@@ -848,6 +991,8 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               ...(options.model ? { model: options.model } : {}),
               ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
               ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
+              showControls: options.showControls ?? true,
+              ...(dismissed ? { dismissedFingerprints: dismissed } : {}),
             })
           : renderLegacyReviewComment({
               repository: options.repository,
@@ -910,13 +1055,21 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
         const candidates: CandidateInlineComment[] = []
         const seenBatchFingerprints = new Set<string>()
-        if (scopedFindings !== undefined) {
-          for (const finding of scopedFindings) {
+        const isInDiffForInline = (path: string, line: number, side?: 'LEFT' | 'RIGHT'): boolean => {
+          if (addedLines === undefined || side === 'LEFT')
+            return true
+          const fileLines = addedLines.get(normalizeInlinePath(path))
+          return fileLines !== undefined && fileLines.has(line)
+        }
+        if (activeScopedFindings !== undefined) {
+          for (const finding of activeScopedFindings) {
             const shouldThread = isBlockingFinding(finding)
               || (options.inlineFollowUps === true && isListedFollowUpFinding(finding))
             if (!shouldThread)
               continue
             if (finding.path === undefined || finding.line === undefined)
+              continue
+            if (!isInDiffForInline(finding.path, finding.line, finding.side))
               continue
             const fp = findingFingerprint(finding)
             if (seenBatchFingerprints.has(fp))
@@ -937,6 +1090,8 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
         else {
           for (const comment of scrubbed.comments) {
+            if (!isInDiffForInline(comment.path, comment.line, comment.side))
+              continue
             const fp = findingFingerprint({ path: comment.path, summary: comment.body })
             if (seenBatchFingerprints.has(fp))
               continue
@@ -953,9 +1108,41 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           }
         }
 
+        const resolvedRootCommentIds = new Set<number>()
+        let reviewThreadNodes: unknown[] | undefined
+        if (candidates.length > 0 || (scopedFindings !== undefined && Boolean(options.headSha))) {
+          const threadsRes = await githubGraphql(
+            'review',
+            PR_REVIEW_THREADS_QUERY,
+            {
+              owner: parsedRepo.value.owner,
+              name: parsedRepo.value.name,
+              number: scrubbed.prNumber,
+            },
+            signal,
+          )
+          if (threadsRes._tag === 'Ok') {
+            const repoObj = githubObject(threadsRes.value?.repository)
+            const prObj = githubObject(repoObj?.pullRequest)
+            const reviewThreadsObj = githubObject(prObj?.reviewThreads)
+            reviewThreadNodes = Array.isArray(reviewThreadsObj?.nodes) ? reviewThreadsObj.nodes : []
+            for (const rawThread of reviewThreadNodes) {
+              const thread = githubObject(rawThread)
+              if (!thread || thread.isResolved !== true)
+                continue
+              const commentsObj = githubObject(thread.comments)
+              const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
+              if (firstComment && githubId(firstComment.databaseId))
+                resolvedRootCommentIds.add(firstComment.databaseId)
+            }
+          }
+          // Best-effort GraphQL query errors (e.g. insufficient scope or mocks without /graphql) must never block posting the verdict.
+        }
+
         let reviewId: number | undefined
         if (candidates.length > 0) {
           const existingFingerprints = new Set<string>()
+          const existingBotLocations: Array<{ path: string, line: number }> = []
           let nextCommentsPath: string | null = `${repoPath}/pulls/${scrubbed.prNumber}/comments?per_page=100`
           for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextCommentsPath; page++) {
             const listed = await githubRequest('review', nextCommentsPath, { signal })
@@ -966,8 +1153,22 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
                 const item = githubObject(rawItem)
                 if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
                   continue
-                for (const fp of extractFindingFingerprints(item.body))
+                if (item.in_reply_to_id != null)
+                  continue
+                if (githubId(item.id) && resolvedRootCommentIds.has(item.id))
+                  continue
+                if (isResolvedFindingBody(item.body))
+                  continue
+                const fingerprints = extractFindingFingerprints(item.body)
+                if (fingerprints.length === 0)
+                  continue
+                for (const fp of fingerprints)
                   existingFingerprints.add(fp)
+                const activeLine = typeof item.line === 'number' && Number.isSafeInteger(item.line) && item.line > 0
+                  ? item.line
+                  : undefined
+                if (typeof item.path === 'string' && item.path.trim().length > 0 && activeLine !== undefined)
+                  existingBotLocations.push({ path: normalizeInlinePath(item.path), line: activeLine })
               }
             }
             const links = parseGitHubLinkHeader(listed.value.linkHeader)
@@ -975,7 +1176,14 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           }
 
           const toPost = candidates
-            .filter(candidate => !existingFingerprints.has(candidate.fingerprint))
+            .filter((candidate) => {
+              if (existingFingerprints.has(candidate.fingerprint))
+                return false
+              const candidatePath = normalizeInlinePath(candidate.path)
+              return !existingBotLocations.some(
+                existing => existing.path === candidatePath && Math.abs(existing.line - candidate.line) <= 5,
+              )
+            })
             .map(({ path, line, side, body }) => ({
               path,
               line,
@@ -1031,75 +1239,58 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           }
         }
 
-        // 3. Best-effort GraphQL auto-resolve of fixed bot-owned inline threads.
+        // 3. Best-effort GraphQL auto-resolve of fixed or dismissed bot-owned inline threads.
         let resolvedThreads = 0
-        if (scopedFindings !== undefined && options.headSha) {
+        if (activeScopedFindings !== undefined && options.headSha && reviewThreadNodes !== undefined) {
           const activeFingerprints = new Set<string>(
-            scopedFindings
+            activeScopedFindings
               .filter(finding => isBlockingFinding(finding) || isListedFollowUpFinding(finding))
               .map(finding => findingFingerprint(finding)),
           )
-          const threadsRes = await githubGraphql(
-            'review',
-            PR_REVIEW_THREADS_QUERY,
-            {
-              owner: parsedRepo.value.owner,
-              name: parsedRepo.value.name,
-              number: scrubbed.prNumber,
-            },
-            signal,
-          )
-          if (threadsRes._tag === 'Ok') {
-            const repoObj = githubObject(threadsRes.value?.repository)
-            const prObj = githubObject(repoObj?.pullRequest)
-            const reviewThreadsObj = githubObject(prObj?.reviewThreads)
-            const threadNodes = Array.isArray(reviewThreadsObj?.nodes) ? reviewThreadsObj.nodes : []
-            for (const rawThread of threadNodes) {
-              const thread = githubObject(rawThread)
-              if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
-                continue
-              const commentsObj = githubObject(thread.comments)
-              const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
-              if (!firstComment || typeof firstComment.body !== 'string')
-                continue
-              const authorLogin = normalizeGraphqlAuthorLogin(githubObject(firstComment.author))
-              if (!authorLogin || !isTrustedBotAuthor({ user: { login: authorLogin } }, trustOptions))
-                continue
-              const threadFingerprints = extractFindingFingerprints(firstComment.body)
-              if (threadFingerprints.length === 0 || threadFingerprints.some(fp => activeFingerprints.has(fp)))
-                continue
+          for (const rawThread of reviewThreadNodes) {
+            const thread = githubObject(rawThread)
+            if (!thread || thread.isResolved === true || typeof thread.id !== 'string' || thread.id.trim().length === 0)
+              continue
+            const commentsObj = githubObject(thread.comments)
+            const firstComment = Array.isArray(commentsObj?.nodes) ? githubObject(commentsObj.nodes[0]) : null
+            if (!firstComment || typeof firstComment.body !== 'string')
+              continue
+            const authorLogin = normalizeGraphqlAuthorLogin(githubObject(firstComment.author))
+            if (!authorLogin || !isTrustedBotAuthor({ user: { login: authorLogin } }, trustOptions))
+              continue
+            const threadFingerprints = extractFindingFingerprints(firstComment.body)
+            if (threadFingerprints.length === 0 || threadFingerprints.some(fp => activeFingerprints.has(fp)))
+              continue
 
-              if (githubId(firstComment.databaseId)) {
-                const resolvedBody = renderResolvedThreadBody(firstComment.body, options.headSha, options.repository)
-                if (resolvedBody !== firstComment.body) {
-                  const patched = await githubRequest('review', `${repoPath}/pulls/comments/${firstComment.databaseId}`, {
-                    method: 'PATCH',
-                    body: { body: resolvedBody },
-                    signal,
-                  })
-                  if (patched._tag === 'Err') {
-                    // Best-effort thread body update must never block publishing the review verdict.
-                  }
+            if (githubId(firstComment.databaseId)) {
+              const resolvedBody = renderResolvedThreadBody(firstComment.body, options.headSha, options.repository)
+              if (resolvedBody !== firstComment.body) {
+                const patched = await githubRequest('review', `${repoPath}/pulls/comments/${firstComment.databaseId}`, {
+                  method: 'PATCH',
+                  body: { body: resolvedBody },
+                  signal,
+                })
+                if (patched._tag === 'Err') {
+                  // Best-effort thread body update must never block publishing the review verdict.
                 }
               }
-
-              const resolved = await githubGraphql(
-                'review',
-                RESOLVE_REVIEW_THREAD_MUTATION,
-                { threadId: thread.id },
-                signal,
-              )
-              if (resolved._tag === 'Ok') {
-                resolvedThreads++
-              }
-              // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication.
             }
+
+            const resolved = await githubGraphql(
+              'review',
+              RESOLVE_REVIEW_THREAD_MUTATION,
+              { threadId: thread.id },
+              signal,
+            )
+            if (resolved._tag === 'Ok') {
+              resolvedThreads++
+            }
+            // Best-effort thread resolution errors (e.g. insufficient scope) must never fail review publication.
           }
-          // Best-effort GraphQL query errors (e.g. insufficient scope or mocks without /graphql) must never block posting the verdict.
         }
 
         // 4. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings or hard rejections remain.
-        const hasBlockingFindings = scopedFindings?.some(isBlockingFinding) === true
+        const hasBlockingFindings = activeScopedFindings?.some(isBlockingFinding) === true
         const hasHardReject = scrubbed.worth === 0 || scrubbed.visionFit === 'Misaligned' || scrubbed.scopeFit === 'WrongPremise'
         if (options.allowApprove === true && scrubbed.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
           const approveRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
@@ -1246,6 +1437,99 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         })
       }
 
+      case 'triage_issue': {
+        const trustOptions = await resolveTrustOptions(signal)
+        const triageMarker = formatTriageMarker(scrubbed.issueNumber)
+        const rendered = renderIssueTriageComment({
+          outcome: scrubbed.outcome,
+          ...(scrubbed.duplicateOf !== undefined ? { duplicateOf: scrubbed.duplicateOf } : {}),
+          ...(scrubbed.worth !== undefined ? { worth: scrubbed.worth } : {}),
+          ...(scrubbed.ease !== undefined ? { ease: scrubbed.ease } : {}),
+          ...(scrubbed.summary !== undefined ? { summary: scrubbed.summary } : {}),
+          ...(scrubbed.questions !== undefined ? { questions: scrubbed.questions } : {}),
+          ...(scrubbed.plan !== undefined ? { plan: scrubbed.plan } : {}),
+          ...(scrubbed.showImplementCheckbox !== undefined ? { showImplementCheckbox: scrubbed.showImplementCheckbox } : {}),
+          ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+        })
+        const body = `${triageMarker}\n${rendered}`
+
+        let existingTriage: Record<string, unknown> | undefined
+        let nextTriagePath: string | null = `${repoPath}/issues/${scrubbed.issueNumber}/comments?per_page=100`
+        for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextTriagePath; page++) {
+          const listed = await githubRequest('comment', nextTriagePath, { signal })
+          if (listed._tag === 'Err')
+            return listed
+          if (Array.isArray(listed.value.data)) {
+            existingTriage = listed.value.data
+              .map(githubObject)
+              .find(item =>
+                item !== null
+                && githubId(item.id)
+                && typeof item.body === 'string'
+                && item.body.trimStart().startsWith(triageMarker)
+                && isTrustedBotAuthor(item, trustOptions),
+              ) ?? undefined
+          }
+          if (existingTriage)
+            break
+          const links = parseGitHubLinkHeader(listed.value.linkHeader)
+          nextTriagePath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+        }
+
+        let commentId = 0
+        let url: string | undefined
+        let updated = false
+        if (existingTriage && githubId(existingTriage.id)) {
+          const patched = await githubRequest('comment', `${repoPath}/issues/comments/${existingTriage.id}`, {
+            method: 'PATCH',
+            body: { body },
+            signal,
+          })
+          if (patched._tag === 'Err')
+            return patched
+          const obj = githubObject(patched.value.data)
+          commentId = existingTriage.id
+          url = typeof obj?.html_url === 'string'
+            ? obj.html_url
+            : typeof existingTriage.html_url === 'string'
+              ? existingTriage.html_url
+              : undefined
+          updated = true
+        }
+        else {
+          const created = await githubRequest('comment', `${repoPath}/issues/${scrubbed.issueNumber}/comments`, {
+            method: 'POST',
+            body: { body },
+            signal,
+          })
+          if (created._tag === 'Err')
+            return created
+          const obj = githubObject(created.value.data)
+          commentId = githubId(obj?.id) ? obj.id : 0
+          url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        }
+
+        const labels = scrubbed.labels && scrubbed.labels.length > 0 ? [...scrubbed.labels] : []
+        if (labels.length > 0) {
+          const labelsRes = await githubRequest('comment', `${repoPath}/issues/${scrubbed.issueNumber}/labels`, {
+            method: 'POST',
+            body: { labels },
+            signal,
+          })
+          if (labelsRes._tag === 'Err')
+            return labelsRes
+        }
+
+        return ok({
+          type: 'triage_issue',
+          issueNumber: scrubbed.issueNumber,
+          commentId,
+          ...(url ? { url } : {}),
+          updated,
+          labels,
+        })
+      }
+
       case 'set_labels': {
         const added = scrubbed.add ?? []
         const removed = scrubbed.remove ?? []
@@ -1272,13 +1556,21 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       case 'create_issue': {
         const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         if (marker) {
+          const trustOptions = await resolveTrustOptions(signal)
           const listed = await githubRequest('comment', `${repoPath}/issues?state=open&per_page=100`, { signal })
           if (listed._tag === 'Err')
             return listed
           if (Array.isArray(listed.value.data)) {
             const existing = listed.value.data
               .map(githubObject)
-              .find(item => item !== null && !('pull_request' in item) && githubId(item.number) && typeof item.body === 'string' && item.body.includes(marker))
+              .find(item =>
+                item !== null
+                && !('pull_request' in item)
+                && githubId(item.number)
+                && typeof item.body === 'string'
+                && item.body.includes(marker)
+                && isTrustedStateAuthor(item, trustOptions),
+              )
             if (existing && githubId(existing.number)) {
               const url = typeof existing.html_url === 'string' ? existing.html_url : undefined
               return ok({ type: 'create_issue', number: existing.number, ...(url ? { url } : {}), created: false })
@@ -1312,11 +1604,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
         const stateMarker = formatStateMarker(stateKey)
         const body = decorateBody(scrubbed.body, [stateMarker, marker], options.identity?.disclosure)
-        const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
-        const trustOptions: TrustedStateAuthorOptions = {
-          ...(options.identity?.actorLogin ? { actorLogin: options.identity.actorLogin } : {}),
-          ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
-        }
+        const trustOptions = await resolveTrustOptions(signal)
 
         let existing: Record<string, unknown> | undefined
         let nextPath: string | null = `${repoPath}/issues?state=open&per_page=100`
@@ -1459,6 +1747,21 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             })
           }
 
+          const staged = await runGit(['diff', '--cached', '--name-only', '-z'], options.workspaceDir!)
+          if (staged._tag === 'Err') {
+            await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+            return staged
+          }
+          const stagedPaths = staged.value.split('\0').filter(path => path.length > 0)
+          const blockedStaged = stagedPaths.filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths))
+          if (blockedStaged.length > 0) {
+            await runGit(['reset', '--hard', 'HEAD'], options.workspaceDir!)
+            return err({
+              _tag: 'Authorization',
+              message: `Staged patch touches protected path(s): ${blockedStaged.join(', ')}.`,
+            })
+          }
+
           const committed = await runGit(
             ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', scrubbed.title],
             options.workspaceDir!,
@@ -1523,7 +1826,10 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             })
           }
 
-          const fetched = await runGit(['fetch', 'origin', headRef], options.workspaceDir)
+          const fetched = await runGit(
+            ['fetch', 'origin', `refs/heads/${headRef}:refs/remotes/origin/${headRef}`],
+            options.workspaceDir,
+          )
           if (fetched._tag === 'Err')
             return fetched
 
