@@ -3649,4 +3649,103 @@ describe('pulld action v1', () => {
     expect(directMd).toContain('<details><summary>Agent trace (1 step)</summary>')
     expect(directMd).toContain('[tool] Read src/publisher.ts')
   })
+
+  it('populates collapsed Score breakdown in posted PR review overview from proposal, mergeRiskFloor, preset, and runUrl', async () => {
+    const postedReviewBodies: string[] = []
+    const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/96001122'
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (url.includes('/check-runs'))
+        return new Response(JSON.stringify({ id: 9601 }), { status: method === 'POST' ? 201 : 200 })
+      if (method === 'GET' && url.includes('/pulls/96/files')) {
+        return new Response(JSON.stringify([
+          { filename: '.github/workflows/pulld.yml', status: 'modified', additions: 4, deletions: 1 },
+        ]), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/issues/96/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/96/comments')) {
+        postedReviewBodies.push(String(body.body ?? ''))
+        return new Response(JSON.stringify({ id: 9602, html_url: 'https://github.com/harlan-zw/pulld/pull/96#issuecomment-9602' }), { status: 201 })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/9602')) {
+        postedReviewBodies.push(String(body.body ?? ''))
+        return new Response(JSON.stringify({ id: 9602, html_url: 'https://github.com/harlan-zw/pulld/pull/96#issuecomment-9602' }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/96/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.endsWith('/graphql'))
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-breakdown') }), { status: 201 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const mockAppAuth = {
+      appId: 42,
+      token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
+      identity: vi.fn(async () => ok({ id: 42, slug: 'pulld-bot' })),
+      invalidate: vi.fn(),
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'pull_request',
+      eventPayload: {
+        action: 'opened',
+        pull_request: { number: 96, title: 'feat: workflow update', body: 'Updates workflow.' },
+      },
+      runUrl,
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-breakdown'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude', model: 'claude-opus-5-5' } })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'post_review',
+                prNumber: 96,
+                event: 'COMMENT',
+                body: '',
+                comments: [],
+                findings: [],
+                worth: 4,
+                visionFit: 'Aligned',
+                scopeFit: 'Focused',
+              },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    const finalOverview = postedReviewBodies.at(-1) ?? ''
+    expect(finalOverview).toContain('⚪ **Delicate** · protected path · V80')
+    expect(finalOverview).toContain('<details><summary>Score breakdown</summary>')
+    expect(finalOverview).toContain('- **Value:** `V80` (worth 4/5 · vision Aligned · scope Focused)')
+    expect(finalOverview).toContain('- **Risk floor:** `Sensitive` · ease 2/5 (`.github/workflows/pulld.yml` is a protected path)')
+    expect(finalOverview).toContain('- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)')
+    expect(finalOverview).toContain(`- **Logs:** [View CI run](${runUrl})`)
+  })
 })

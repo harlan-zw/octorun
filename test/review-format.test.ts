@@ -976,4 +976,152 @@ describe('triage/dismissed markers, 1-click follow-up controls, and fingerprint 
       assertNoForbiddenDashes(rendered)
     }
   })
+
+  it('renders folded Score breakdown above footer when meaningful fields are present', () => {
+    const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/555666777'
+    const rendered = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      baseRef: 'main',
+      prNumber: 59,
+      findings: [
+        {
+          summary: 'Clarify fallback branch',
+          proof: 'Implicit return is easy to miss.',
+          severity: 'medium',
+          confidence: 70,
+          path: 'src/review-format.ts',
+          line: 120,
+          scope: 'change',
+        },
+        {
+          summary: 'Minor nit',
+          proof: 'Style.',
+          severity: 'low',
+          confidence: 90,
+          scope: 'change',
+        },
+      ],
+      worth: 4,
+      visionFit: 'Aligned',
+      scopeFit: 'Focused',
+      riskFlag: {
+        kind: 'delicate',
+        label: 'protected path',
+        reason: '`.github/workflows/pulld.yml` is a protected path.',
+      },
+      scoreBreakdown: {
+        worth: 4,
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        easeFloor: 2,
+        risk: 'Sensitive',
+        riskReasons: ['`.github/workflows/pulld.yml` is a protected path.'],
+        preset: 'balanced',
+        backend: 'claude',
+        model: 'claude-opus-5-5',
+        runUrl,
+      },
+      backend: 'claude',
+      model: 'claude-opus-5-5',
+      runUrl,
+    })
+
+    const lines = rendered.split('\n')
+    expect(lines[2]).toBe('⚪ **Delicate** · protected path · 1 follow-up · V80')
+
+    const expectedBreakdown = [
+      '<details><summary>Score breakdown</summary>',
+      '',
+      '- **Value:** `V80` (worth 4/5 · vision Aligned · scope Focused)',
+      '- **Risk floor:** `Sensitive` · ease 2/5 (`.github/workflows/pulld.yml` is a protected path)',
+      '- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)',
+      `- **Logs:** [View CI run](${runUrl})`,
+      '',
+      '</details>',
+    ].join('\n')
+
+    expect(rendered).toContain(expectedBreakdown)
+
+    const followUpIdx = rendered.indexOf('<details><summary><b>1 follow-up</b>')
+    const lowPriorityIdx = rendered.indexOf('<sub>1 low-priority note not shown.</sub>')
+    const breakdownIdx = rendered.indexOf('<details><summary>Score breakdown</summary>')
+    const footerIdx = rendered.indexOf('<sub>pulld automated review')
+
+    expect(followUpIdx).toBeGreaterThan(-1)
+    expect(lowPriorityIdx).toBeGreaterThan(followUpIdx)
+    expect(breakdownIdx).toBeGreaterThan(lowPriorityIdx)
+    expect(footerIdx).toBeGreaterThan(breakdownIdx)
+    assertNoForbiddenDashes(rendered)
+  })
+
+  it('omits Score breakdown when no meaningful fields are set and drops absent bullets cleanly', () => {
+    const metadataOnly = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 59,
+      findings: [],
+      scoreBreakdown: {
+        backend: 'claude',
+        model: 'claude-sonnet-4-6',
+        runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/1',
+      },
+      backend: 'claude',
+    })
+    expect(metadataOnly).not.toContain('Score breakdown')
+    expect(metadataOnly).not.toContain('<details>')
+
+    const partial = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 59,
+      findings: [],
+      scoreBreakdown: {
+        worth: 3,
+        scopeFit: 'WrongPremise',
+        risk: 'Contained',
+        preset: 'strict',
+        backend: 'codex',
+        runUrl: 'javascript:alert(1)',
+      },
+    })
+    expect(partial).toContain('<details><summary>Score breakdown</summary>')
+    expect(partial).toContain('- **Value:** `V0` (worth 3/5 · scope WrongPremise)')
+    expect(partial).toContain('- **Risk floor:** `Contained`')
+    expect(partial).toContain('- **Config:** preset `strict` · `codex`')
+    expect(partial).not.toContain('- **Logs:**')
+    expect(partial).not.toContain('undefined')
+    expect(partial).not.toContain('()')
+    assertNoForbiddenDashes(partial)
+  })
+
+  it('sanitizes riskReasons and rejects unsafe runUrl values in Score breakdown', () => {
+    const rendered = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 59,
+      findings: [],
+      scoreBreakdown: {
+        risk: 'Reviewable',
+        easeFloor: 3,
+        riskReasons: [
+          '  ',
+          'Changes 12 files — exceeds limit </details> <!-- sneaky -->.',
+          'Changes 12 files — exceeds limit </details> <!-- sneaky -->.',
+          'Removed `src/old.ts` - needs check\nnext line.',
+          'Reason 3.',
+          'Reason 4 should be capped.',
+        ],
+        runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/1 (bad)',
+      },
+    })
+
+    const breakdownBlock = rendered.slice(rendered.indexOf('<details><summary>Score breakdown</summary>'))
+    expect(breakdownBlock).toContain('- **Risk floor:** `Reviewable` · ease 3/5 (Changes 12 files, exceeds limit /details sneaky; Removed `src/old.ts`, needs check next line; Reason 3)')
+    expect(breakdownBlock).not.toContain('<!--')
+    expect(breakdownBlock).not.toContain('Reason 4')
+    expect(breakdownBlock).not.toContain('- **Logs:**')
+    assertNoForbiddenDashes(rendered)
+  })
 })

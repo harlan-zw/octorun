@@ -2775,4 +2775,68 @@ describe('createSafeOutputsPublisher', () => {
     expect(postedBodies[1]).toContain(`[logs](${runUrl})`)
     expect(postedBodies[1]).toContain('`@pulld review`')
   })
+
+  it('forwards scoreBreakdown into canonical post_review comments while preserving footer commands', async () => {
+    const postedBodies: string[] = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.pathname.endsWith('/issues/79/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/79/comments')) {
+        postedBodies.push(String(body?.body ?? ''))
+        return new Response(JSON.stringify({ id: 7901, html_url: 'https://github.com/harlan-zw/pulld/pull/79#issuecomment-7901' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/987654321'
+    const pub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      backend: 'claude',
+      model: 'claude-opus-5-5',
+      runUrl,
+      commands: ['@pulld review', '@pulld repair'],
+      scoreBreakdown: {
+        worth: 4,
+        value: 80,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
+        easeFloor: 2,
+        risk: 'Sensitive',
+        riskReasons: ['`.github/workflows/pulld.yml` is a protected path.'],
+        preset: 'balanced',
+        backend: 'claude',
+        model: 'claude-opus-5-5',
+        runUrl,
+      },
+      fetch: mockFetch,
+    })
+
+    const res = await pub.publish({
+      type: 'post_review',
+      prNumber: 79,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+      worth: 4,
+      visionFit: 'Aligned',
+      scopeFit: 'Focused',
+    })
+    expect(res._tag).toBe('Ok')
+    expect(postedBodies).toHaveLength(1)
+    const body = postedBodies[0]!
+    expect(body).toContain('🟢 **Ready** · V80')
+    expect(body).toContain('<details><summary>Score breakdown</summary>')
+    expect(body).toContain('- **Value:** `V80` (worth 4/5 · vision Aligned · scope Focused)')
+    expect(body).toContain('- **Risk floor:** `Sensitive` · ease 2/5 (`.github/workflows/pulld.yml` is a protected path)')
+    expect(body).toContain('- **Config:** preset `balanced` · `claude` (`claude-opus-5-5`)')
+    expect(body).toContain(`- **Logs:** [View CI run](${runUrl})`)
+    expect(body).toContain(`<sub>pulld automated review · \`claude\` · \`claude-opus-5-5\` · [logs](${runUrl}) · \`@pulld review\` · \`@pulld repair\` · a person merges</sub>`)
+  })
 })

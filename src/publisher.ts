@@ -3,7 +3,7 @@ import type { MergeRiskPolicy, PullRequestFile } from './presets/merge-risk.ts'
 import type { ReviewPolicy } from './presets/policy.ts'
 import type { PublisherIdentity } from './profile.ts'
 import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
-import type { ReviewRiskFlag } from './review-format.ts'
+import type { ReviewRiskFlag, ReviewScoreBreakdown } from './review-format.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
@@ -87,6 +87,8 @@ export interface SafePublisherOptions {
   commands?: readonly string[]
   /** Optional risk flag displayed in canonical PR overview headlines when zero blocking findings exist. */
   riskFlag?: ReviewRiskFlag
+  /** Optional score breakdown rendered in a collapsed `<details>` block above the review comment footer. */
+  scoreBreakdown?: ReviewScoreBreakdown
   /** True when auto-merge is enabled for this pull request review. */
   autoMergeEnabled?: boolean
   /** Optional merge risk policy enforced on direct `enable_auto_merge` publication. */
@@ -1013,6 +1015,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               ...(scrubbed.visionFit !== undefined ? { visionFit: scrubbed.visionFit } : {}),
               ...(scrubbed.scopeFit !== undefined ? { scopeFit: scrubbed.scopeFit } : {}),
               ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+              ...(options.scoreBreakdown ? { scoreBreakdown: options.scoreBreakdown } : {}),
               ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
               ...(scrubbed.body.trim() ? { summaryNote: scrubbed.body.trim() } : {}),
               ...(options.backend ? { backend: options.backend } : {}),
