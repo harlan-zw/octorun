@@ -179,4 +179,36 @@ describe('buildStrippedSnapshot', () => {
     if (result._tag === 'Err')
       expect(result.error._tag).toBe('Capacity')
   })
+
+  it('skips binary media assets and oversized individual files while preserving code files', async () => {
+    const workspace = await makeTempDir('pulld-snap-media-')
+    await mkdir(join(workspace, 'assets', '3d'), { recursive: true })
+    await mkdir(join(workspace, 'src'), { recursive: true })
+
+    await writeFile(join(workspace, 'src', 'app.ts'), 'export const ok = true\n', 'utf8')
+    await writeFile(join(workspace, 'assets', '3d', 'model.glb'), Buffer.alloc(4096, 1))
+    await writeFile(join(workspace, 'assets', 'hero.png'), Buffer.alloc(2048, 2))
+    await writeFile(join(workspace, 'assets', 'demo.mp4'), Buffer.alloc(2048, 3))
+    await writeFile(join(workspace, 'assets', 'huge.txt'), 'a'.repeat(5000), 'utf8')
+
+    const result = await buildStrippedSnapshot({
+      workspaceDir: workspace,
+      maxFileBytes: 1024,
+    })
+
+    expect(result._tag).toBe('Ok')
+    if (result._tag !== 'Ok')
+      return
+
+    const entries = await listTarEntries(result.value.archive)
+    expect(entries).toContain('src/app.ts')
+    expect(entries).not.toContain('assets/3d/model.glb')
+    expect(entries).not.toContain('assets/hero.png')
+    expect(entries).not.toContain('assets/demo.mp4')
+    expect(entries).not.toContain('assets/huge.txt')
+    expect(result.value.strippedFiles).toContain('assets/3d/model.glb')
+    expect(result.value.strippedFiles).toContain('assets/hero.png')
+    expect(result.value.strippedFiles).toContain('assets/demo.mp4')
+    expect(result.value.strippedFiles).toContain('assets/huge.txt')
+  })
 })
