@@ -18,7 +18,7 @@ import {
   isTrustedStateAuthor,
   validateProposalPolicy,
 } from '../src/publisher.ts'
-import { ok } from '../src/types.ts'
+import { err, ok } from '../src/types.ts'
 
 const CLEAN_DIFF = `diff --git a/src/fix.ts b/src/fix.ts
 --- a/src/fix.ts
@@ -811,5 +811,654 @@ describe('createSafeOutputsPublisher', () => {
     expect(run2Requests.some(r => r.method === 'POST' && r.path.endsWith('/issues/47/comments'))).toBe(false)
     expect(run2Requests.some(r => r.method === 'POST' && r.path.endsWith('/pulls/47/reviews'))).toBe(false)
     expect(postedInlineComments).toHaveLength(1)
+  })
+
+  it('posts blocking-only inline threads by default and opts into medium follow-up threads with inlineFollowUps: true', async () => {
+    const headSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const makeMockFetch = () => {
+      const postedComments: Array<{ path: string, line: number, body: string }> = []
+      let overviewBody = ''
+      const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+        if (method === 'GET' && url.pathname.endsWith('/issues/15/comments'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.pathname.endsWith('/issues/15/comments')) {
+          overviewBody = String(body?.body ?? '')
+          return new Response(JSON.stringify({ id: 150, html_url: 'https://github.com/harlan-zw/pulld/pull/15#issuecomment-150' }), { status: 201 })
+        }
+        if (method === 'GET' && url.pathname.endsWith('/pulls/15/comments'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.pathname.endsWith('/pulls/15/reviews')) {
+          const comments = Array.isArray(body?.comments) ? body.comments as Array<{ path: string, line: number, body: string }> : []
+          postedComments.push(...comments)
+          return new Response(JSON.stringify({ id: 151 }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+      return { fetch, postedComments, getOverviewBody: () => overviewBody }
+    }
+
+    const proposal: SafeOutputProposal = {
+      type: 'post_review',
+      prNumber: 15,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [
+        {
+          summary: 'Null dereference crashes handler',
+          proof: 'user can be undefined here.',
+          fix: 'guard against undefined user.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/handler.ts',
+          line: 12,
+          side: 'RIGHT',
+          scope: 'change',
+        },
+        {
+          summary: 'Avoid redundant JSON parse in loop',
+          proof: 'Parsed once per item instead of hoisted.',
+          fix: 'parse outside loop.',
+          severity: 'medium',
+          confidence: 85,
+          path: 'src/handler.ts',
+          line: 25,
+          side: 'RIGHT',
+          scope: 'change',
+        },
+      ],
+    }
+
+    // Default (inlineFollowUps: false): only the blocking finding gets an inline thread; medium stays in overview.
+    const defaultMock = makeMockFetch()
+    const defaultPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      fetch: defaultMock.fetch,
+    })
+    const defaultRes = await defaultPublisher.publish(proposal)
+    expect(defaultRes._tag).toBe('Ok')
+    expect(defaultMock.postedComments).toHaveLength(1)
+    expect(defaultMock.postedComments[0]?.line).toBe(12)
+    expect(defaultMock.getOverviewBody()).toContain('Avoid redundant JSON parse in loop')
+
+    // Opt-in (inlineFollowUps: true): both blocking and listed medium follow-up get inline threads.
+    const optInMock = makeMockFetch()
+    const optInPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      inlineFollowUps: true,
+      fetch: optInMock.fetch,
+    })
+    const optInRes = await optInPublisher.publish(proposal)
+    expect(optInRes._tag).toBe('Ok')
+    expect(optInMock.postedComments).toHaveLength(2)
+    expect(optInMock.postedComments.map(c => c.line)).toEqual([12, 25])
+  })
+
+  it('deterministically classifies finding.scope via diffText and renders commands in review footer', async () => {
+    let overviewBody = ''
+    const diffText = [
+      'diff --git a/src/app.ts b/src/app.ts',
+      '--- a/src/app.ts',
+      '+++ b/src/app.ts',
+      '@@ -1,3 +1,4 @@',
+      ' export const a = 1',
+      '+export const added = 2',
+      ' export const existing = 3',
+      ' export const tail = 4',
+    ].join('\n')
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.pathname.endsWith('/issues/21/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/21/comments')) {
+        overviewBody = String(body?.body ?? '')
+        return new Response(JSON.stringify({ id: 210, html_url: 'https://github.com/harlan-zw/pulld/pull/21#issuecomment-210' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      baseRef: 'origin/main',
+      backend: 'claude',
+      diffText,
+      commands: ['@pulld review', '@pulld fix'],
+      identity: {
+        actorLogin: 'harlan-github-agent[bot]',
+        disclosure: '_Automated by harlan-github-agent[bot]_',
+      },
+      fetch: mockFetch,
+    })
+
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 21,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [
+        {
+          summary: 'Changed-line medium note',
+          proof: 'Line 2 was added in the diff.',
+          severity: 'medium',
+          confidence: 80,
+          path: 'src/app.ts',
+          line: 2,
+          scope: 'existing', // intentionally wrong; diffText must override to 'change'
+        },
+        {
+          summary: 'Pre-existing untouched line note',
+          proof: 'Line 3 was not added by this diff.',
+          severity: 'medium',
+          confidence: 80,
+          path: 'src/app.ts',
+          line: 3,
+          scope: 'change', // intentionally wrong; diffText must override to 'existing'
+        },
+        {
+          summary: 'Unrelated file note',
+          proof: 'File is not in diff.',
+          severity: 'medium',
+          confidence: 80,
+          path: 'src/other.ts',
+          line: 10,
+          scope: 'change', // intentionally wrong; diffText must override to 'unknown'
+        },
+      ],
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(overviewBody).toContain('**In this change.**\n\n- `medium · 80%` Changed-line medium note')
+    expect(overviewBody).toContain('**Already in `main`.**\n\n- `medium · 80%` Pre-existing untouched line note')
+    expect(overviewBody).toContain('**Not matched to the diff.**\n\n- `medium · 80%` Unrelated file note')
+    expect(overviewBody).toContain('<sub>Automated by harlan-github-agent[bot] · `claude` · `@pulld review` · `@pulld fix` · a person merges</sub>')
+  })
+
+  it('auto-resolves fixed bot-owned inline threads via GraphQL and ignores GraphQL errors cleanly', async () => {
+    const headSha = '1234567890abcdef1234567890abcdef12345678'
+    const fixedFp = findingFingerprint({ path: 'src/fixed.ts', summary: 'Fixed null crash' })
+    const botShortLoginFixedFp = findingFingerprint({ path: 'src/fixed2.ts', summary: 'Fixed race condition' })
+    const activeFp = findingFingerprint({ path: 'src/still-broken.ts', summary: 'Still broken validation' })
+    const humanFp = findingFingerprint({ path: 'src/human.ts', summary: 'Spoofed marker' })
+
+    const patchedComments: Array<{ id: string, body: string }> = []
+    const resolvedThreadIds: string[] = []
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.pathname.endsWith('/issues/33/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/33/comments'))
+        return new Response(JSON.stringify({ id: 330, html_url: 'https://github.com/harlan-zw/pulld/pull/33#issuecomment-330' }), { status: 201 })
+      if (method === 'GET' && url.pathname.endsWith('/pulls/33/comments')) {
+        return new Response(JSON.stringify([
+          {
+            id: 702,
+            body: `${formatFindingMarker(activeFp)}\n🟠 **Still broken validation** · \`high · 90%\` · blocks merge`,
+            user: { login: 'harlan-github-agent[bot]' },
+          },
+        ]), { status: 200 })
+      }
+      if (method === 'PATCH' && url.pathname.includes('/pulls/comments/')) {
+        const id = url.pathname.split('/').at(-1) ?? ''
+        patchedComments.push({ id, body: String(body?.body ?? '') })
+        return new Response(JSON.stringify({ id: Number(id), body: body?.body }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const mockGraphql = vi.fn(async (query: string, variables?: Record<string, unknown>) => {
+      if (query.includes('reviewThreads')) {
+        return ok({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: 'PRRT_fixed_1',
+                    isResolved: false,
+                    comments: {
+                      nodes: [{
+                        databaseId: 701,
+                        body: `${formatFindingMarker(fixedFp)}\n🟠 **Fixed null crash** · \`high · 90%\` · blocks merge\n\nProof text.`,
+                        author: { login: 'harlan-github-agent[bot]' },
+                      }],
+                    },
+                  },
+                  {
+                    id: 'PRRT_fixed_bot_short',
+                    isResolved: false,
+                    comments: {
+                      nodes: [{
+                        databaseId: 705,
+                        body: `${formatFindingMarker(botShortLoginFixedFp)}\n🟠 **Fixed race condition** · \`high · 85%\` · blocks merge\n\nProof 2.`,
+                        author: { __typename: 'Bot', login: 'harlan-github-agent' },
+                      }],
+                    },
+                  },
+                  {
+                    id: 'PRRT_still_active',
+                    isResolved: false,
+                    comments: {
+                      nodes: [{
+                        databaseId: 702,
+                        body: `${formatFindingMarker(activeFp)}\n🟠 **Still broken validation** · \`high · 90%\` · blocks merge`,
+                        author: { login: 'harlan-github-agent[bot]' },
+                      }],
+                    },
+                  },
+                  {
+                    id: 'PRRT_human_spoof',
+                    isResolved: false,
+                    comments: {
+                      nodes: [{
+                        databaseId: 703,
+                        body: `${formatFindingMarker(humanFp)}\n🟠 **Spoofed marker**`,
+                        author: { __typename: 'User', login: 'harlan-github-agent' },
+                      }],
+                    },
+                  },
+                  {
+                    id: 'PRRT_already_resolved',
+                    isResolved: true,
+                    comments: {
+                      nodes: [{
+                        databaseId: 704,
+                        body: `${formatFindingMarker(fixedFp)}\nAlready resolved`,
+                        author: { login: 'harlan-github-agent[bot]' },
+                      }],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        })
+      }
+      if (query.includes('resolveReviewThread')) {
+        resolvedThreadIds.push(String(variables?.threadId ?? ''))
+        return ok({ resolveReviewThread: { thread: { id: variables?.threadId, isResolved: true } } })
+      }
+      return err({ _tag: 'Permanent' as const, message: 'Unexpected query' })
+    })
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      identity: { actorLogin: 'harlan-github-agent[bot]' },
+      fetch: mockFetch,
+      graphql: mockGraphql,
+    })
+
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 33,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [
+        {
+          summary: 'Still broken validation',
+          proof: 'Still missing schema check.',
+          severity: 'high',
+          confidence: 90,
+          path: 'src/still-broken.ts',
+          line: 18,
+        },
+      ],
+    })
+
+    expect(res._tag).toBe('Ok')
+    if (res._tag === 'Ok')
+      expect(res.value).toMatchObject({ type: 'post_review', id: 330, resolvedThreads: 2 })
+
+    expect(resolvedThreadIds).toEqual(['PRRT_fixed_1', 'PRRT_fixed_bot_short'])
+    expect(patchedComments.map(c => c.id)).toEqual(['701', '705'])
+    expect(patchedComments[0]?.body).toContain('🟢 **Fixed in [`1234567`](https://github.com/harlan-zw/pulld/commit/1234567890abcdef1234567890abcdef12345678)**')
+    expect(patchedComments[0]?.body).toContain('~~Fixed null crash~~')
+    expect(patchedComments[0]?.body).not.toContain('blocks merge')
+
+    // GraphQL error must never fail review publication.
+    const failingGraphqlPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha,
+      fetch: mockFetch,
+      graphql: async () => err({ _tag: 'Authorization', message: 'Resource not accessible by integration' }),
+    })
+    const bestEffortRes = await failingGraphqlPublisher.publish({
+      type: 'post_review',
+      prNumber: 33,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+    })
+    expect(bestEffortRes._tag).toBe('Ok')
+    if (bestEffortRes._tag === 'Ok' && bestEffortRes.value.type === 'post_review')
+      expect(bestEffortRes.value.resolvedThreads).toBeUndefined()
+  })
+
+  it('publishes reply_review_comment and enforces allowedTargetNumbers', async () => {
+    const requests: Array<{ method: string, path: string, body: unknown }> = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      requests.push({ method, path: url.pathname, body })
+      if (method === 'POST' && url.pathname.endsWith('/pulls/44/comments/9001/replies')) {
+        return new Response(JSON.stringify({
+          id: 9002,
+          html_url: 'https://github.com/harlan-zw/pulld/pull/44#discussion_r9002',
+        }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // Policy check enforces allowedTargetNumbers.
+    expect(validateProposalPolicy(
+      { type: 'reply_review_comment', prNumber: 99, commentId: 9001, body: 'Wrong PR' },
+      { allowedOutputs: ['reply_review_comment'], allowedTargetNumbers: [44] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['reply_review_comment'],
+      allowedTargetNumbers: [44],
+      token: 'ghs_test_token_1234567890123456',
+      idempotencyKey: 'reply-9001',
+      identity: {
+        actorLogin: 'harlan-github-agent[bot]',
+        disclosure: '_Automated by harlan-github-agent[bot]_',
+      },
+      fetch: mockFetch,
+    })
+
+    const res = await publisher.publish({
+      type: 'reply_review_comment',
+      prNumber: 44,
+      commentId: 9001,
+      body: 'Fixed in latest commit; redacted ghp_1234567890abcdefghij',
+    })
+    expect(res).toEqual(ok({
+      type: 'reply_review_comment',
+      id: 9002,
+      prNumber: 44,
+      commentId: 9001,
+      url: 'https://github.com/harlan-zw/pulld/pull/44#discussion_r9002',
+    }))
+
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.method).toBe('POST')
+    expect(requests[0]?.path).toBe('/repos/harlan-zw/pulld/pulls/44/comments/9001/replies')
+    const postedBody = String((requests[0]?.body as { body?: string })?.body ?? '')
+    expect(postedBody).toContain('ghp_***')
+    expect(postedBody).not.toContain('ghp_1234567890abcdefghij')
+    expect(postedBody).toContain(formatIdempotencyMarker('reply-9001'))
+    expect(postedBody).toContain('_Automated by harlan-github-agent[bot]_')
+  })
+
+  it('enables auto-merge on clean same-repo PR and rejects forks, protected paths, and disallowed PR targets', async () => {
+    expect(validateProposalPolicy(
+      { type: 'enable_auto_merge', prNumber: 99, mergeMethod: 'SQUASH' },
+      { allowedOutputs: ['enable_auto_merge'], allowedTargetNumbers: [55] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    const makeFixture = (pr: Record<string, unknown>, files: Array<Record<string, unknown>>) => {
+      const gqlCalls: Array<{ query: string, variables?: Record<string, unknown> }> = []
+      const fetch = vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        if (url.pathname.endsWith('/pulls/55'))
+          return new Response(JSON.stringify(pr), { status: 200 })
+        if (url.pathname.endsWith('/pulls/55/files'))
+          return new Response(JSON.stringify(files), { status: 200 })
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+      const graphql = vi.fn(async (query: string, variables?: Record<string, unknown>) => {
+        gqlCalls.push({ query, ...(variables ? { variables } : {}) })
+        return ok({ enablePullRequestAutoMerge: { pullRequest: { id: pr.node_id, autoMergeRequest: { enabledAt: '2026-12-06T00:00:00Z' } } } })
+      })
+      return { fetch, graphql, gqlCalls }
+    }
+
+    // 1. Clean same-repo PR succeeds with default SQUASH and explicit REBASE.
+    const clean = makeFixture(
+      { number: 55, state: 'open', node_id: 'PR_kwDO_clean55', head: { ref: 'feat/clean', repo: { full_name: 'harlan-zw/pulld' } } },
+      [{ filename: 'src/utils.ts' }, { filename: 'test/utils.test.ts' }],
+    )
+    const cleanPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      allowedTargetNumbers: [55],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: clean.fetch,
+      graphql: clean.graphql,
+    })
+    const cleanRes = await cleanPublisher.publish({ type: 'enable_auto_merge', prNumber: 55 })
+    expect(cleanRes).toEqual(ok({
+      type: 'enable_auto_merge',
+      prNumber: 55,
+      mergeMethod: 'SQUASH',
+      enabled: true,
+    }))
+    expect(clean.gqlCalls).toHaveLength(1)
+    expect(clean.gqlCalls[0]?.query).toContain('enablePullRequestAutoMerge')
+    expect(clean.gqlCalls[0]?.variables).toEqual({ pullRequestId: 'PR_kwDO_clean55', mergeMethod: 'SQUASH' })
+
+    // 2. External fork PR is rejected with Authorization error and GraphQL is never called.
+    const fork = makeFixture(
+      { number: 55, state: 'open', node_id: 'PR_kwDO_fork55', head: { ref: 'feat/fork', repo: { full_name: 'contributor/pulld' } } },
+      [{ filename: 'src/utils.ts' }],
+    )
+    const forkPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: fork.fetch,
+      graphql: fork.graphql,
+    })
+    const forkRes = await forkPublisher.publish({ type: 'enable_auto_merge', prNumber: 55, mergeMethod: 'REBASE' })
+    expect(forkRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(fork.gqlCalls).toHaveLength(0)
+
+    // 3. PR touching a protected path is rejected with Authorization error and GraphQL is never called.
+    const protectedPr = makeFixture(
+      { number: 55, state: 'open', node_id: 'PR_kwDO_prot55', head: { ref: 'feat/ci', repo: { full_name: 'harlan-zw/pulld' } } },
+      [{ filename: 'src/utils.ts' }, { filename: '.github/workflows/ci.yml' }],
+    )
+    const protectedPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: protectedPr.fetch,
+      graphql: protectedPr.graphql,
+    })
+    const protectedRes = await protectedPublisher.publish({ type: 'enable_auto_merge', prNumber: 55 })
+    expect(protectedRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    if (protectedRes._tag === 'Err')
+      expect(protectedRes.error.message).toContain('.github/workflows/ci.yml')
+    expect(protectedPr.gqlCalls).toHaveLength(0)
+
+    // 4. Closed PR is rejected cleanly.
+    const closedPr = makeFixture(
+      { number: 55, state: 'closed', node_id: 'PR_kwDO_closed55', head: { ref: 'feat/done', repo: { full_name: 'harlan-zw/pulld' } } },
+      [{ filename: 'src/utils.ts' }],
+    )
+    const closedPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: closedPr.fetch,
+      graphql: closedPr.graphql,
+    })
+    const closedRes = await closedPublisher.publish({ type: 'enable_auto_merge', prNumber: 55 })
+    expect(closedRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent' } })
+    expect(closedPr.gqlCalls).toHaveLength(0)
+
+    // 5. Real HTTP /graphql transport parses GraphQL errors cleanly.
+    const gqlErrFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      if (url.pathname.endsWith('/pulls/55'))
+        return new Response(JSON.stringify({ number: 55, state: 'open', node_id: 'PR_kwDO_http55', head: { ref: 'feat/http', repo: { full_name: 'harlan-zw/pulld' } } }), { status: 200 })
+      if (url.pathname.endsWith('/pulls/55/files'))
+        return new Response(JSON.stringify([{ filename: 'src/utils.ts' }]), { status: 200 })
+      if ((init?.method ?? 'GET') === 'POST' && url.pathname.endsWith('/graphql'))
+        return new Response(JSON.stringify({ data: null, errors: [{ type: 'FORBIDDEN', message: 'Auto-merge is not enabled for this repository' }] }), { status: 200 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+    const gqlErrPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['enable_auto_merge'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: gqlErrFetch,
+    })
+    const gqlErrRes = await gqlErrPublisher.publish({ type: 'enable_auto_merge', prNumber: 55, mergeMethod: 'MERGE' })
+    expect(gqlErrRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+  })
+
+  it('pushes propose_patch directly to same-repo PR head branch when allowPushToPrBranch is true and rejects forks and main', async () => {
+    const makePrPushHarness = (prPayload: Record<string, unknown>, allowPushToPrBranch = true) => {
+      const gitCalls: string[][] = []
+      const httpCalls: Array<{ method: string, path: string }> = []
+      const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        httpCalls.push({ method, path: `${url.pathname}${url.search}` })
+        if (method === 'GET' && url.pathname.endsWith('/pulls/66'))
+          return new Response(JSON.stringify(prPayload), { status: 200 })
+        if (method === 'GET' && url.pathname.endsWith('/pulls'))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.pathname.endsWith('/pulls'))
+          return new Response(JSON.stringify({ number: 700, draft: true, html_url: 'https://github.com/harlan-zw/pulld/pull/700' }), { status: 201 })
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const publisher = createSafeOutputsPublisher({
+        repository: 'harlan-zw/pulld',
+        allowedOutputs: ['propose_patch'],
+        token: 'ghs_test_token_1234567890123456',
+        workspaceDir: '/tmp/fake-repo',
+        baseRef: 'origin/main',
+        allowPushToPrBranch,
+        identity: {
+          actorLogin: 'harlan-github-agent[bot]',
+          gitName: 'harlan-github-agent[bot]',
+          gitEmail: 'harlan-github-agent[bot]@users.noreply.github.com',
+        },
+        fetch,
+        runGit: async (args) => {
+          gitCalls.push(args)
+          return ok('')
+        },
+      })
+      return { publisher, gitCalls, httpCalls }
+    }
+
+    const patchProposal: SafeOutputProposal = {
+      type: 'propose_patch',
+      title: 'fix: resolve lint error on PR branch',
+      body: 'Applies lint fix.',
+      diff: CLEAN_DIFF,
+      targetPrNumber: 66,
+    }
+
+    // 1. Clean same-repo open PR pushes directly to head branch without opening a new PR.
+    const direct = makePrPushHarness({
+      number: 66,
+      state: 'open',
+      draft: false,
+      html_url: 'https://github.com/harlan-zw/pulld/pull/66',
+      base: { ref: 'main' },
+      head: { ref: 'feat/my-feature', repo: { full_name: 'harlan-zw/pulld' } },
+    })
+    const directRes = await direct.publisher.publish(patchProposal)
+    expect(directRes).toEqual(ok({
+      type: 'propose_patch',
+      branch: 'feat/my-feature',
+      prNumber: 66,
+      url: 'https://github.com/harlan-zw/pulld/pull/66',
+      created: false,
+      draft: false,
+      pushedToPrBranch: true,
+    }))
+    expect(direct.gitCalls[0]).toEqual(['fetch', 'origin', 'feat/my-feature'])
+    expect(direct.gitCalls[1]).toEqual(['checkout', '-B', 'feat/my-feature', 'origin/feat/my-feature'])
+    expect(direct.gitCalls[2]?.slice(0, 2)).toEqual(['apply', '--index'])
+    expect(direct.gitCalls[3]).toEqual([
+      '-c',
+      'user.name=harlan-github-agent[bot]',
+      '-c',
+      'user.email=harlan-github-agent[bot]@users.noreply.github.com',
+      'commit',
+      '-m',
+      'fix: resolve lint error on PR branch',
+    ])
+    expect(direct.gitCalls[4]).toEqual(['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/feat/my-feature'])
+    expect(direct.httpCalls.some(c => c.method === 'POST')).toBe(false)
+
+    // 2. Fork PR is rejected with Authorization error and runs zero git commands.
+    const fork = makePrPushHarness({
+      number: 66,
+      state: 'open',
+      draft: false,
+      base: { ref: 'main' },
+      head: { ref: 'feat/external', repo: { full_name: 'outsider/pulld' } },
+    })
+    const forkRes = await fork.publisher.publish(patchProposal)
+    expect(forkRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(fork.gitCalls).toHaveLength(0)
+
+    // 3. Default branch head ref (main) is rejected with Authorization error and runs zero git commands.
+    const mainHead = makePrPushHarness({
+      number: 66,
+      state: 'open',
+      draft: false,
+      base: { ref: 'release' },
+      head: { ref: 'main', repo: { full_name: 'harlan-zw/pulld' } },
+    })
+    const mainRes = await mainHead.publisher.publish(patchProposal)
+    expect(mainRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(mainHead.gitCalls).toHaveLength(0)
+
+    // 4. When allowPushToPrBranch is false, falls back to creating a new draft PR branch.
+    const fallback = makePrPushHarness({
+      number: 66,
+      state: 'open',
+      draft: false,
+      base: { ref: 'main' },
+      head: { ref: 'feat/my-feature', repo: { full_name: 'harlan-zw/pulld' } },
+    }, false)
+    const fallbackRes = await fallback.publisher.publish(patchProposal)
+    expect(fallbackRes._tag).toBe('Ok')
+    if (fallbackRes._tag === 'Ok') {
+      expect(fallbackRes.value).toMatchObject({
+        type: 'propose_patch',
+        prNumber: 700,
+        created: true,
+        draft: true,
+      })
+      if (fallbackRes.value.type === 'propose_patch')
+        expect(fallbackRes.value.pushedToPrBranch).toBeUndefined()
+    }
   })
 })

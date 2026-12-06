@@ -4,8 +4,9 @@ on:
   workflow_call:
     inputs:
       relay-url:
-        description: URL of the Pulld relay Worker.
-        required: true
+        description: Optional URL of the Pulld relay Worker (defaults to repository or organization variable PULLD_RELAY_URL).
+        required: false
+        default: ''
         type: string
       prompt:
         description: Inline task prompt for the agent.
@@ -28,9 +29,9 @@ on:
         default: ''
         type: string
       allowed-outputs:
-        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue).
+        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue,reply_review_comment,enable_auto_merge). Leave empty for event defaults.
         required: false
-        default: comment,post_review
+        default: ''
         type: string
       verify:
         description: Optional shell command run in-runner to verify agent patches before publishing.
@@ -87,6 +88,21 @@ on:
         required: false
         default: ''
         type: string
+      inline-follow-ups:
+        description: Post inline code threads for non-blocking follow-ups (default false so required thread resolution never blocks merge).
+        required: false
+        default: false
+        type: boolean
+      allow-push-to-pr-branch:
+        description: Allow propose_patch with targetPrNumber to push verified commits directly to same-repo PR head branches.
+        required: false
+        default: false
+        type: boolean
+      post-working-comment:
+        description: Show a live Reviewing status placeholder on pull request reviews while running.
+        required: false
+        default: true
+        type: boolean
     secrets:
       app-private-key:
         description: Optional GitHub App PEM private key for bot-attributed publishing.
@@ -120,7 +136,7 @@ jobs:
       - name: Run Pulld Action
         uses: harlan-zw/pulld@main
         with:
-          relay-url: ${{ inputs.relay-url }}
+          relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           prompt: ${{ inputs.prompt }}
           prompt-file: ${{ inputs.prompt-file }}
           agent: ${{ inputs.agent }}
@@ -138,4 +154,7 @@ jobs:
           oidc-audience: ${{ inputs.oidc-audience }}
           metadata-json: ${{ inputs.metadata-json }}
           state-key: ${{ inputs.state-key }}
+          inline-follow-ups: ${{ inputs.inline-follow-ups }}
+          allow-push-to-pr-branch: ${{ inputs.allow-push-to-pr-branch }}
+          post-working-comment: ${{ inputs.post-working-comment }}
           github-token: ${{ secrets.github-token || github.token }}

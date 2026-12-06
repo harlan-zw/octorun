@@ -1,0 +1,152 @@
+# Daily zero-LLM cross-repo digest for items that need human review.
+# Writes a single pinned GitHub state issue marked with <!-- pulld:state:fleet-digest -->.
+# Secret: FLEET_DIGEST_TOKEN (fine-grained PAT with Pull requests: read, Issues: write across target repos).
+
+name: Pulld Fleet Digest
+
+on:
+  schedule:
+    - cron: '0 8 * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: pulld-fleet-digest
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  digest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.FLEET_DIGEST_TOKEN || github.token }}
+      DIGEST_REPO: ${{ github.repository }}
+      FLEET_REPOS: |
+        your-org/repo-one
+        your-org/repo-two
+    steps:
+      - name: Update pinned fleet digest issue
+        shell: bash
+        run: |
+          node <<'EOF'
+          const { execFileSync } = require('node:child_process')
+
+          const MARKER = '<!-- pulld:state:fleet-digest -->'
+          const TITLE = 'Pulld Fleet Digest: Needs you'
+          const digestRepo = process.env.DIGEST_REPO
+          const repos = (process.env.FLEET_REPOS || '')
+            .split('\n')
+            .map(line => line.trim())
+            .filter(line => line.length > 0 && !line.startsWith('#'))
+
+          const ghJson = (args) => {
+            const raw = execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
+            return JSON.parse(raw)
+          }
+
+          const rows = []
+          const errors = []
+
+          for (const repo of repos) {
+            try {
+              const prs = ghJson([
+                'pr', 'list',
+                '--repo', repo,
+                '--state', 'open',
+                '--limit', '30',
+                '--json', 'number,title,url,isDraft,reviewDecision,mergeable,updatedAt,labels',
+              ])
+              for (const pr of prs) {
+                if (pr.isDraft)
+                  continue
+                const reasons = []
+                if (pr.mergeable === 'CONFLICTING')
+                  reasons.push('merge conflict')
+                if (pr.reviewDecision === 'CHANGES_REQUESTED')
+                  reasons.push('changes requested')
+                if (pr.reviewDecision === 'REVIEW_REQUIRED' || !pr.reviewDecision)
+                  reasons.push('needs review')
+                const labelNames = Array.isArray(pr.labels) ? pr.labels.map(l => l.name) : []
+                if (labelNames.includes('pulld:needs-human'))
+                  reasons.push('flagged for human')
+                if (reasons.length > 0) {
+                  rows.push({
+                    repo,
+                    kind: 'PR',
+                    ref: `[#${pr.number}](${pr.url})`,
+                    title: String(pr.title || '').replace(/\|/g, '\\|'),
+                    reason: reasons.join(', '),
+                    updated: String(pr.updatedAt || '').slice(0, 10),
+                  })
+                }
+              }
+
+              const issues = ghJson([
+                'issue', 'list',
+                '--repo', repo,
+                '--state', 'open',
+                '--limit', '30',
+                '--json', 'number,title,url,body,updatedAt',
+              ])
+              for (const issue of issues) {
+                if (typeof issue.body === 'string' && issue.body.includes('<!-- pulld:state:') && !issue.body.includes(MARKER)) {
+                  rows.push({
+                    repo,
+                    kind: 'State issue',
+                    ref: `[#${issue.number}](${issue.url})`,
+                    title: String(issue.title || '').replace(/\|/g, '\\|'),
+                    reason: 'open tracking issue',
+                    updated: String(issue.updatedAt || '').slice(0, 10),
+                  })
+                }
+              }
+            }
+            catch (error) {
+              errors.push(`- \`${repo}\`: ${error instanceof Error ? error.message.split('\n')[0] : 'query failed'}`)
+            }
+          }
+
+          const lines = [
+            MARKER,
+            `Updated: ${new Date().toISOString()}`,
+            '',
+            '## Needs you',
+            '',
+          ]
+
+          if (rows.length === 0) {
+            lines.push('No pull requests or tracking issues need attention across the configured repositories.')
+          }
+          else {
+            lines.push('| Repository | Type | Item | Title | Reason | Updated |')
+            lines.push('| --- | --- | --- | --- | --- | --- |')
+            for (const row of rows) {
+              lines.push(`| \`${row.repo}\` | ${row.kind} | ${row.ref} | ${row.title} | ${row.reason} | ${row.updated} |`)
+            }
+          }
+
+          if (errors.length > 0) {
+            lines.push('', '## Query warnings', '', ...errors)
+          }
+
+          const body = `${lines.join('\n')}\n`
+
+          const openDigestIssues = ghJson([
+            'issue', 'list',
+            '--repo', digestRepo,
+            '--state', 'open',
+            '--limit', '100',
+            '--json', 'number,body',
+          ])
+          const existing = openDigestIssues.find(item => typeof item.body === 'string' && item.body.includes(MARKER))
+
+          if (existing) {
+            execFileSync('gh', ['issue', 'edit', String(existing.number), '--repo', digestRepo, '--title', TITLE, '--body', body], { stdio: 'inherit' })
+          }
+          else {
+            execFileSync('gh', ['issue', 'create', '--repo', digestRepo, '--title', TITLE, '--body', body], { stdio: 'inherit' })
+          }
+          EOF

@@ -1,0 +1,63 @@
+# Retarget stacked pull requests back to the parent base branch when their parent PR merges.
+# Runs with zero LLM calls using GitHub CLI on pull_request closed events.
+
+name: Pulld Stack Retarget
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  retarget:
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      MERGED_PR_NUMBER: ${{ github.event.pull_request.number }}
+      MERGED_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      TARGET_BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - name: Retarget dependent pull requests
+        shell: bash
+        run: |
+          node <<'EOF'
+          const { execFileSync } = require('node:child_process')
+
+          const repo = process.env.GITHUB_REPOSITORY
+          const mergedPrNumber = process.env.MERGED_PR_NUMBER
+          const mergedHeadRef = process.env.MERGED_HEAD_REF
+          const targetBaseRef = process.env.TARGET_BASE_REF
+
+          if (!mergedHeadRef || !targetBaseRef || mergedHeadRef === targetBaseRef)
+            process.exit(0)
+
+          const raw = execFileSync('gh', [
+            'pr', 'list',
+            '--repo', repo,
+            '--state', 'open',
+            '--base', mergedHeadRef,
+            '--limit', '50',
+            '--json', 'number,title',
+          ], { encoding: 'utf8' })
+
+          const children = JSON.parse(raw)
+          for (const child of children) {
+            execFileSync('gh', [
+              'pr', 'edit', String(child.number),
+              '--repo', repo,
+              '--base', targetBaseRef,
+            ], { stdio: 'inherit' })
+
+            execFileSync('gh', [
+              'pr', 'comment', String(child.number),
+              '--repo', repo,
+              '--body', `Parent pull request #${mergedPrNumber} merged. Retargeted this pull request base branch from \`${mergedHeadRef}\` to \`${targetBaseRef}\`.`,
+            ], { stdio: 'inherit' })
+          }
+          EOF

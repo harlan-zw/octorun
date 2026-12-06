@@ -1,9 +1,12 @@
 import type { ReviewFindingProposal } from '../src/protocol.ts'
 import { describe, expect, it } from 'vitest'
+import { parseActionCheckboxes } from '../src/interactive-controls.ts'
 import {
   commitLink,
   extractBlockingSummaries,
   extractFindingFingerprints,
+  extractReviewedSha,
+  extractStatusHeadline,
   findingFingerprint,
   findingLocation,
   FOLLOW_UP_CONFIDENCE_FLOOR,
@@ -16,8 +19,10 @@ import {
   plural,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
+  renderIssueTriageComment,
   renderLegacyReviewComment,
   renderResolvedFindingHeader,
+  renderResolvedThreadBody,
   statusLine,
 } from '../src/review-format.ts'
 
@@ -81,6 +86,37 @@ describe('review-format helpers', () => {
       model: 'o3',
     })).toBe('<sub>Automated by harlan-github-agent[bot] · `codex` · `o3` · a person merges</sub>')
     expect(formatReviewFooter({ includeMergeNote: false })).toBe('<sub>pulld automated review</sub>')
+    expect(formatReviewFooter({
+      backend: 'claude',
+      commands: ['@pulld review', '@pulld repair'],
+    })).toBe('<sub>pulld automated review · `claude` · `@pulld review` · `@pulld repair` · a person merges</sub>')
+    expect(formatReviewFooter({
+      commands: ['  ', '`@pulld review`'],
+      includeMergeNote: false,
+    })).toBe('<sub>pulld automated review · `@pulld review`</sub>')
+  })
+
+  it('extracts reviewed SHA and concise plain status headline from overview comments', () => {
+    const blockedBody = [
+      formatOverviewMarker(47),
+      formatReviewedShaMarker(SHA.toUpperCase()),
+      '🟠 **Blocked** · 2 issues to fix before merge · V80',
+    ].join('\n')
+
+    expect(extractReviewedSha(blockedBody)).toBe(SHA)
+    expect(extractReviewedSha('<!-- pulld:reviewed-sha:186f9b7 -->')).toBe('186f9b7')
+    expect(extractReviewedSha('<!-- pulld:reviewed-sha:123456 -->')).toBeUndefined()
+    expect(extractReviewedSha('<!-- pulld:reviewed-sha:nothex123 -->')).toBeUndefined()
+    expect(extractReviewedSha('no marker here')).toBeUndefined()
+
+    expect(extractStatusHeadline(blockedBody)).toBe('Blocked · 2 issues to fix before merge · V80')
+    expect(extractStatusHeadline([
+      '```md',
+      '🟢 **Ignored inside fence**',
+      '```',
+      `🟠 **Changes needed** · [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA})`,
+    ].join('\n'))).toBe('Changes needed · 186f9b7')
+    expect(extractStatusHeadline('Plain comment without status line')).toBeUndefined()
   })
 
   it('classifies listed follow-ups vs hidden low-priority notes cleanly', () => {
@@ -564,5 +600,99 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
     expect(legacy).toContain('Please fix the null dereference in parser.')
     expect(legacy).toContain('<sub>pulld automated review · `claude` · a person merges</sub>')
     assertNoForbiddenDashes(legacy)
+  })
+
+  it('renders resolved thread body with fixed header, struck-through summary, and no blocks merge', () => {
+    const fixSha = '999aaaa1234567890abcdef1234567890abcdef1'
+    const blockingFinding: ReviewFindingProposal = {
+      summary: 'Restrict state comments to maintainers.',
+      proof: 'Untrusted bot comments are loaded into scheduled runs.',
+      fix: 'Check maintainer role first.',
+      severity: 'critical',
+      confidence: 90,
+      path: 'src/action.ts',
+      line: 292,
+    }
+
+    const original = renderInlineFindingComment(blockingFinding, { headSha: SHA })
+    const resolved = renderResolvedThreadBody(original, fixSha, REPO)
+
+    expect(resolved).toContain(formatFindingMarker(findingFingerprint(blockingFinding)))
+    expect(resolved).toContain(formatReviewedShaMarker(SHA))
+    expect(resolved).toContain(`🟢 **Fixed in [\`999aaaa\`](https://github.com/harlan-zw/pulld/commit/${fixSha})**`)
+    expect(resolved).toContain('~~Restrict state comments to maintainers~~ · `critical · 90%`')
+    expect(resolved).not.toContain('blocks merge')
+    expect(resolved).toContain('Untrusted bot comments are loaded into scheduled runs.')
+    assertNoForbiddenDashes(resolved)
+
+    // Re-resolving replaces the previous Fixed in header cleanly
+    const newerSha = 'aaaa111222333444555666777888999000aaabbb'
+    const reResolved = renderResolvedThreadBody(resolved, newerSha, REPO)
+    expect(reResolved.match(/Fixed in/g)).toHaveLength(1)
+    expect(reResolved).toContain(`🟢 **Fixed in [\`aaaa111\`](https://github.com/harlan-zw/pulld/commit/${newerSha})**`)
+    assertNoForbiddenDashes(reResolved)
+
+    // Plain body without markers works cleanly too
+    const rawResolved = renderResolvedThreadBody('🟠 **Missing null check** · `high · 85%` · blocks merge\n\nBody.', fixSha)
+    expect(rawResolved.startsWith('🟢 **Fixed in `999aaaa`**\n\n~~Missing null check~~ · `high · 85%`')).toBe(true)
+    assertNoForbiddenDashes(rawResolved)
+  })
+})
+
+describe('renderIssueTriageComment', () => {
+  it('renders ready triage with worth/ease, summary, collapsed plan, and implement checkbox', () => {
+    const rendered = renderIssueTriageComment({
+      outcome: 'ready',
+      worth: 4,
+      ease: 3,
+      summary: 'Scoped parser fix with clear test coverage.',
+      plan: '1. Update diff parser.\n2. Add regression test.',
+      showImplementCheckbox: true,
+    })
+
+    expect(rendered).toContain('🟢 **Ready** · worth 4/5 · ease 3/5')
+    expect(rendered).toContain('Scoped parser fix with clear test coverage.')
+    expect(rendered).toContain('<details><summary><b>Implementation plan</b></summary>')
+    expect(rendered).toContain('1. Update diff parser.\n2. Add regression test.')
+    expect(rendered).toContain('- [ ] Implement this plan <!-- pulld:action:implement-plan -->')
+    expect(rendered.endsWith('<sub>pulld automated review</sub>')).toBe(true)
+    expect(parseActionCheckboxes(rendered)).toEqual([
+      {
+        action: { kind: 'implement-plan' },
+        checked: false,
+        rawLine: '- [ ] Implement this plan <!-- pulld:action:implement-plan -->',
+      },
+    ])
+    assertNoForbiddenDashes(rendered)
+  })
+
+  it('renders needs_info, needs_spec, and duplicate outcomes cleanly without optional fields when omitted', () => {
+    const needsInfo = renderIssueTriageComment({
+      outcome: 'needs_info',
+      summary: 'Need reproduction details before coding.',
+      questions: ['Which Node version fails?', 'Can you share a minimal diff?'],
+      disclosure: '<sub>Custom bot</sub>',
+    })
+    expect(needsInfo).toContain('🟠 **Needs info**\n')
+    expect(needsInfo).toContain('- Which Node version fails?\n- Can you share a minimal diff?')
+    expect(needsInfo).not.toContain('worth')
+    expect(needsInfo).not.toContain('<details>')
+    expect(needsInfo.endsWith('<sub>Custom bot</sub>')).toBe(true)
+    assertNoForbiddenDashes(needsInfo)
+
+    const needsSpec = renderIssueTriageComment({
+      outcome: 'needs_spec',
+      worth: 5,
+    })
+    expect(needsSpec).toContain('⚪ **Needs spec** · worth 5/5')
+    expect(needsSpec).not.toContain('ease')
+    assertNoForbiddenDashes(needsSpec)
+
+    const duplicate = renderIssueTriageComment({
+      outcome: 'duplicate',
+      duplicateOf: 42,
+    })
+    expect(duplicate).toContain('⚪ **Duplicate of #42**')
+    assertNoForbiddenDashes(duplicate)
   })
 })

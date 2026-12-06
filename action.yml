@@ -7,8 +7,9 @@ branding:
 
 inputs:
   relay-url:
-    description: URL of the Pulld relay Worker.
-    required: true
+    description: URL of the Pulld relay Worker. Optional; falls back to PULLD_RELAY_URL and exits neutrally when unset.
+    required: false
+    default: ''
   prompt:
     description: Inline task prompt for the agent.
     required: false
@@ -26,9 +27,9 @@ inputs:
     required: false
     default: ''
   allowed-outputs:
-    description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue).
+    description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue,reply_review_comment,enable_auto_merge). Leave empty for event defaults.
     required: false
-    default: comment,post_review
+    default: ''
   trust-tier:
     description: Trust tier (trusted or untrusted). Fork PRs are always clamped to untrusted.
     required: false
@@ -82,7 +83,7 @@ inputs:
     required: false
     default: 'false'
   trigger:
-    description: Optional job trigger override (pr_review, issue_comment, issue_opened, ci_failure, schedule, post_release, or manual).
+    description: Optional job trigger override (pr_review, issue_comment, issue_opened, ci_failure, schedule, post_release, repair, review_comment, or manual).
     required: false
     default: ''
   context-file:
@@ -93,6 +94,18 @@ inputs:
     description: Optional GitHub Issue state key for cross-run memory (empty or none to disable).
     required: false
     default: ''
+  inline-follow-ups:
+    description: Post inline code threads for non-blocking follow-ups (default false so required thread resolution never blocks merge).
+    required: false
+    default: 'false'
+  allow-push-to-pr-branch:
+    description: Allow propose_patch with targetPrNumber to push verified commits directly to same-repo PR head branches.
+    required: false
+    default: 'false'
+  post-working-comment:
+    description: Show a live Reviewing status placeholder on pull request reviews while running.
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -127,6 +140,9 @@ runs:
         INPUT_TRIGGER: ${{ inputs.trigger }}
         INPUT_CONTEXT_FILE: ${{ inputs.context-file }}
         INPUT_STATE_KEY: ${{ inputs.state-key }}
+        INPUT_INLINE_FOLLOW_UPS: ${{ inputs.inline-follow-ups }}
+        INPUT_ALLOW_PUSH_TO_PR_BRANCH: ${{ inputs.allow-push-to-pr-branch }}
+        INPUT_POST_WORKING_COMMENT: ${{ inputs.post-working-comment }}
       run: |
         set -euo pipefail
         node "${ACTION_PATH}/dist/action.mjs"

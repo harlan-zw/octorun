@@ -4,8 +4,9 @@ on:
   workflow_call:
     inputs:
       relay-url:
-        description: URL of the Pulld relay Worker.
-        required: true
+        description: Optional URL of the Pulld relay Worker (defaults to repository or organization variable PULLD_RELAY_URL).
+        required: false
+        default: ''
         type: string
       routine:
         description: Built-in maintenance routine (ci-review, dependency-updates, stale-prs, or custom).
@@ -294,7 +295,7 @@ jobs:
       - name: Run Pulld Scheduled Action
         uses: harlan-zw/pulld@main
         with:
-          relay-url: ${{ inputs.relay-url }}
+          relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           trigger: schedule
           trust-tier: trusted
           priority: ${{ inputs.priority }}
