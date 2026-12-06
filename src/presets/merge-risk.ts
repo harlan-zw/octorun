@@ -49,7 +49,6 @@ export interface MergeRiskFloorResult {
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
 const LOCKFILE_PATH = /(?:^|\/)(?:pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|composer\.lock|Gemfile\.lock|poetry\.lock|uv\.lock)$/i
 const PROSE_FILE_PATTERN = /(?:^|\/)(?:[^/]+\.(?:md|mdx|txt)|LICENSE[^/]*|CHANGELOG[^/]*)$/i
-const PROSE_DIRECTORY_PATTERN = /^docs\//
 
 export function isTestFilePath(path: string): boolean {
   return TEST_PATH.test(path)
@@ -70,7 +69,7 @@ export function isPureLockfile(file: PullRequestFile): boolean {
 export function isProsePath(path: string, extraProtectedPaths: readonly string[] = []): boolean {
   if (isProtectedPath(path, extraProtectedPaths))
     return false
-  return PROSE_FILE_PATTERN.test(path) || PROSE_DIRECTORY_PATTERN.test(path)
+  return PROSE_FILE_PATTERN.test(path)
 }
 
 function touchedPaths(file: PullRequestFile): string[] {
@@ -133,8 +132,9 @@ export function evaluateMergeRiskFloor(
   const isProseOnly = touched.length > 0 && touched.every(path => isProsePath(path, extraProtected))
 
   const testDeletions = testFileEntries.reduce((total, file) => total + file.deletions, 0)
-  const testDeletionOnly = prodFileEntries.length === 0
-    && (testFileEntries.some(file => file.status === 'removed') || testDeletions > 20)
+  const removedAnyTest = testFileEntries.some(file => file.status === 'removed')
+  const testDeletionRisk = removedAnyTest || (prodFileEntries.length === 0 && testDeletions > 20)
+  const addedOrUpdatedTests = testFileEntries.filter(file => file.status !== 'removed' && file.additions > 0)
 
   let risk: MergeRisk = { _tag: 'Contained' }
   if (protectedPath !== undefined) {
@@ -172,12 +172,12 @@ export function evaluateMergeRiskFloor(
         reasons.push(reason)
       }
     }
-    if (risk._tag === 'Contained' && testDeletionOnly) {
+    if (risk._tag === 'Contained' && testDeletionRisk) {
       const reason = 'Removing test coverage requires human review.'
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
     }
-    if (risk._tag === 'Contained' && policy.requireTestChange && !isProseOnly && prodFileEntries.length > 0 && testFileEntries.length === 0) {
+    if (risk._tag === 'Contained' && policy.requireTestChange && !isProseOnly && prodFileEntries.length > 0 && addedOrUpdatedTests.length === 0) {
       const reason = 'No test changed beside the change.'
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)

@@ -25,6 +25,7 @@ import {
   sortReviewFindings,
   worthToValue,
 } from '../src/presets/index.ts'
+import { matchesGlob } from '../src/profile.ts'
 
 function prFile(path: string, overrides: Partial<PullRequestFile> = {}): PullRequestFile {
   return { additions: 5, deletions: 2, path, previousFilename: null, status: 'modified', ...overrides }
@@ -199,5 +200,57 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
       { kind: 'routine', id: 'r', value: 100, fleetPriority: 4 },
       { kind: 'pr_review_repair', id: 'p', value: 40, fleetPriority: 1, ease: 3 },
     ]).map(x => x.id)).toEqual(['p', 'r'])
+  })
+
+  it('fixes review edge cases: rapid respects Reviewable floor, test deletion fails requireTestChange, repoHasNoCi reaches Review, strict config parsing, and matchesGlob', () => {
+    // Rapid must never Fast-merge a Reviewable floor (e.g. removed file or outside containedPaths).
+    const rapidReviewable = assess({
+      policy: BUILTIN_REVIEW_POLICIES.rapid,
+      floor: floor({ risk: { _tag: 'Reviewable', reason: 'File removed' }, easeFloor: 3 }),
+    })
+    expect(rapidReviewable.verdict).toBe('Review')
+    expect(rapidReviewable.fastEligible).toBe(false)
+
+    // Deleting a test alongside prod edits must NOT satisfy requireTestChange.
+    const prodPlusRemovedTest = evaluateMergeRiskFloor([
+      prFile('src/app.ts', { additions: 5, deletions: 1 }),
+      prFile('test/app.test.ts', { status: 'removed', additions: 0, deletions: 20 }),
+    ], policy)
+    expect(prodPlusRemovedTest.risk._tag).toBe('Reviewable')
+
+    // docs/*.ts config files are not pure prose.
+    expect(evaluateMergeRiskFloor([prFile('docs/nuxt.config.ts')], policy).isProseOnly).toBe(false)
+
+    // repoHasNoCi routes cleanly to Review instead of dead-coding into Unproven.
+    const noCi = assess({ ciStatus: 'missing', repoHasNoCi: true, hasTargetedTest: true })
+    expect(noCi.verdict).toBe('Review')
+    expect(noCi.needsYou).toBe(true)
+
+    // Config validation rejects string booleans, invalid minEase, prototype keys, and keeps same-named built-in base.
+    expect(parseReviewPolicyYaml('preset: balanced\npolicy:\n  fastMerge:\n    allowSanityProof: "false"\n')._tag).toBe('Err')
+    expect(parseReviewPolicyYaml('preset: balanced\npolicy:\n  fastMerge:\n    minEase: 0\n')._tag).toBe('Err')
+    expect(parseReviewPolicyYaml('preset: constructor\npresets:\n  custom: {}\n')._tag).toBe('Err')
+
+    const customStrict = parseReviewPolicyYaml('preset: strict\npresets:\n  strict:\n    addReviewers: [perf]\n    delicateMaxEase: 3\n')
+    expect(customStrict._tag).toBe('Ok')
+    if (customStrict._tag === 'Ok') {
+      expect(customStrict.value.preset).toBe('strict')
+      expect(customStrict.value.reviewers).toContain('security')
+      expect(customStrict.value.reviewers).toContain('perf')
+    }
+
+    // Directory-level sensitive patterns work (src/auth/session.ts, docker-compose.yaml).
+    expect(evaluateMergeRiskFloor([prFile('src/auth/session.ts')], policy).risk._tag).toBe('Sensitive')
+    expect(evaluateMergeRiskFloor([prFile('docker-compose.prod.yaml')], policy).risk._tag).toBe('Sensitive')
+
+    // Direct matchesGlob contract checks.
+    expect(matchesGlob('src/auth/session.ts', '**/auth/**')).toBe(true)
+    expect(matchesGlob('auth/session.ts', '**/auth/**')).toBe(true)
+    expect(matchesGlob('a/b/c.ts', 'a/**')).toBe(true)
+    expect(matchesGlob('file.ts', '**/*.ts')).toBe(true)
+    expect(matchesGlob('src/a1.ts', 'src/a?.ts')).toBe(true)
+    expect(matchesGlob('src/a12.ts', 'src/a?.ts')).toBe(false)
+    expect(matchesGlob('src/a+b.ts', 'src/a+b.ts')).toBe(true)
+    expect(matchesGlob('src/indexXts', 'src/index.ts')).toBe(false)
   })
 })

@@ -125,8 +125,11 @@ export const BUILTIN_SENSITIVE_PATHS: readonly string[] = [
   '**/migrations/**',
   '**/*.sql',
   '**/.env*',
+  '**/auth/**',
   '**/*auth*',
+  '**/security/**',
   '**/*security*',
+  '**/permission*/**',
   '**/*permission*',
   '**/package.json',
   '**/.npmrc',
@@ -135,6 +138,7 @@ export const BUILTIN_SENSITIVE_PATHS: readonly string[] = [
   '**/wrangler.*',
   '**/Dockerfile*',
   '**/docker-compose*.yml',
+  '**/docker-compose*.yaml',
   '**/action.yml',
 ]
 
@@ -252,6 +256,7 @@ export const BUILTIN_REVIEW_POLICIES: Record<PresetBucket, ReviewPolicy> = {
 const VALID_BUCKETS = new Set<string>(['strict', 'balanced', 'frugal', 'rapid'])
 const VALID_ROLES = new Set<string>(['correctness', 'security', 'regression', 'perf'])
 const VALID_VERIFY_MODES = new Set<string>(['release-and-smoke', 'deploy-and-smoke', 'ci-only', 'light-smoke'])
+const VALID_MODEL_TIERS = new Set<string>(['flagship', 'standard', 'fast'])
 
 export function isPresetBucket(value: string): value is PresetBucket {
   return VALID_BUCKETS.has(value)
@@ -311,6 +316,51 @@ function parseLabels(raw: unknown): Result<Partial<GenericPresetLabels>, TaskFai
   return ok(out)
 }
 
+function parseFastMerge(raw: unknown, field: string): Result<Partial<ReviewPolicy['fastMerge']>, TaskFailure> {
+  if (!isPlainObject(raw))
+    return err(configError(`${field} must be an object.`))
+  const out: Partial<ReviewPolicy['fastMerge']> = {}
+  if (raw.minEase !== undefined) {
+    if (raw.minEase !== 3 && raw.minEase !== 4 && raw.minEase !== 5)
+      return err(configError(`${field}.minEase must be 3, 4, or 5.`))
+    out.minEase = raw.minEase
+  }
+  if (raw.minConfidence !== undefined) {
+    if (typeof raw.minConfidence !== 'number' || !Number.isFinite(raw.minConfidence) || raw.minConfidence < 0 || raw.minConfidence > 100)
+      return err(configError(`${field}.minConfidence must be a number between 0 and 100.`))
+    out.minConfidence = Math.round(raw.minConfidence)
+  }
+  for (const key of ['allowSanityProof', 'docsAndDepsOnly', 'requireTestChange'] as const) {
+    if (raw[key] !== undefined) {
+      if (typeof raw[key] !== 'boolean')
+        return err(configError(`${field}.${key} must be a boolean.`))
+      out[key] = raw[key]
+    }
+  }
+  return ok(out)
+}
+
+function parseModelTierOverrides(raw: unknown, field: string): Result<Partial<ReviewPolicy['modelTier']>, TaskFailure> {
+  if (!isPlainObject(raw))
+    return err(configError(`${field} must be an object.`))
+  const out: Partial<ReviewPolicy['modelTier']> = {}
+  for (const key of ['default', 'stage1', 'elevated'] as const) {
+    const value = raw[key]
+    if (value !== undefined) {
+      if (typeof value !== 'string' || !VALID_MODEL_TIERS.has(value))
+        return err(configError(`${field}.${key} must be flagship, standard, or fast.`))
+      out[key] = value as ModelTier
+    }
+  }
+  return ok(out)
+}
+
+function parseMaxEase(raw: unknown, field: string): Result<1 | 2 | 3, TaskFailure> {
+  if (raw !== 1 && raw !== 2 && raw !== 3)
+    return err(configError(`${field} must be 1, 2, or 3.`))
+  return ok(raw)
+}
+
 function parseVerifyAfterMerge(raw: unknown): Result<Partial<VerifyAfterMergePolicy>, TaskFailure> {
   if (!isPlainObject(raw))
     return err(configError('verifyAfterMerge must be an object.'))
@@ -320,12 +370,13 @@ function parseVerifyAfterMerge(raw: unknown): Result<Partial<VerifyAfterMergePol
       return err(configError('verifyAfterMerge.mode must be release-and-smoke, deploy-and-smoke, ci-only, or light-smoke.'))
     out.mode = raw.mode as VerifyAfterMergePolicy['mode']
   }
-  if (raw.skipRevisionOnSkippedDeploy !== undefined)
-    out.skipRevisionOnSkippedDeploy = Boolean(raw.skipRevisionOnSkippedDeploy)
-  if (raw.acceptSupersededDeploy !== undefined)
-    out.acceptSupersededDeploy = Boolean(raw.acceptSupersededDeploy)
-  if (raw.failLoudOnSkippedDeploy !== undefined)
-    out.failLoudOnSkippedDeploy = Boolean(raw.failLoudOnSkippedDeploy)
+  for (const key of ['skipRevisionOnSkippedDeploy', 'acceptSupersededDeploy', 'failLoudOnSkippedDeploy'] as const) {
+    if (raw[key] !== undefined) {
+      if (typeof raw[key] !== 'boolean')
+        return err(configError(`verifyAfterMerge.${key} must be a boolean.`))
+      out[key] = raw[key]
+    }
+  }
   return ok(out)
 }
 
@@ -393,14 +444,21 @@ export function parsePresetSelectionConfig(raw: unknown): Result<PresetSelection
     if (!isPlainObject(raw.policy))
       return err(configError('policy must be an object.'))
     config.policy = {}
-    if (isPlainObject(raw.policy.fastMerge))
-      config.policy.fastMerge = raw.policy.fastMerge as Partial<ReviewPolicy['fastMerge']>
+    if (raw.policy.fastMerge !== undefined) {
+      const fm = parseFastMerge(raw.policy.fastMerge, 'policy.fastMerge')
+      if (fm._tag === 'Err')
+        return fm
+      config.policy.fastMerge = fm.value
+    }
     if (isPlainObject(raw.policy.sensitivePaths) && Array.isArray(raw.policy.sensitivePaths.add))
       config.policy.sensitivePaths = { add: raw.policy.sensitivePaths.add.filter((x): x is string => typeof x === 'string') }
     if (Array.isArray(raw.policy.containedPaths))
       config.policy.containedPaths = raw.policy.containedPaths.filter((x): x is string => typeof x === 'string')
-    if (typeof raw.policy.repairMaxRounds === 'number' && Number.isInteger(raw.policy.repairMaxRounds) && raw.policy.repairMaxRounds >= 0)
+    if (raw.policy.repairMaxRounds !== undefined) {
+      if (typeof raw.policy.repairMaxRounds !== 'number' || !Number.isInteger(raw.policy.repairMaxRounds) || raw.policy.repairMaxRounds < 0)
+        return err(configError('policy.repairMaxRounds must be a non-negative integer.'))
       config.policy.repairMaxRounds = raw.policy.repairMaxRounds
+    }
   }
   if (raw.presets !== undefined) {
     if (!isPlainObject(raw.presets))
@@ -433,6 +491,24 @@ export function parsePresetSelectionConfig(raw: unknown): Result<PresetSelection
           return roles
         custom.addReviewers = roles.value
       }
+      if (entry.modelTier !== undefined) {
+        const tier = parseModelTierOverrides(entry.modelTier, `presets.${name}.modelTier`)
+        if (tier._tag === 'Err')
+          return tier
+        custom.modelTier = tier.value
+      }
+      if (entry.delicateMaxEase !== undefined) {
+        const parsed = parseMaxEase(entry.delicateMaxEase, `presets.${name}.delicateMaxEase`)
+        if (parsed._tag === 'Err')
+          return parsed
+        custom.delicateMaxEase = parsed.value
+      }
+      if (entry.issueSpecMaxEase !== undefined) {
+        const parsed = parseMaxEase(entry.issueSpecMaxEase, `presets.${name}.issueSpecMaxEase`)
+        if (parsed._tag === 'Err')
+          return parsed
+        custom.issueSpecMaxEase = parsed.value
+      }
       if (entry.labels !== undefined) {
         const parsed = parseLabels(entry.labels)
         if (parsed._tag === 'Err')
@@ -445,14 +521,21 @@ export function parsePresetSelectionConfig(raw: unknown): Result<PresetSelection
           return parsed
         custom.verifyAfterMerge = parsed.value
       }
-      if (isPlainObject(entry.fastMerge))
-        custom.fastMerge = entry.fastMerge as Partial<ReviewPolicy['fastMerge']>
+      if (entry.fastMerge !== undefined) {
+        const fm = parseFastMerge(entry.fastMerge, `presets.${name}.fastMerge`)
+        if (fm._tag === 'Err')
+          return fm
+        custom.fastMerge = fm.value
+      }
       if (Array.isArray(entry.sensitivePathsAdd))
         custom.sensitivePathsAdd = entry.sensitivePathsAdd.filter((x): x is string => typeof x === 'string')
       if (Array.isArray(entry.containedPaths))
         custom.containedPaths = entry.containedPaths.filter((x): x is string => typeof x === 'string')
-      if (typeof entry.repairMaxRounds === 'number' && Number.isInteger(entry.repairMaxRounds) && entry.repairMaxRounds >= 0)
+      if (entry.repairMaxRounds !== undefined) {
+        if (typeof entry.repairMaxRounds !== 'number' || !Number.isInteger(entry.repairMaxRounds) || entry.repairMaxRounds < 0)
+          return err(configError(`presets.${name}.repairMaxRounds must be a non-negative integer.`))
         custom.repairMaxRounds = entry.repairMaxRounds
+      }
       config.presets[name] = custom
     }
   }
@@ -496,7 +579,9 @@ export function resolveReviewPolicy(config: PresetSelectionConfig): Result<Revie
   let custom: CustomPresetConfig | undefined
 
   if (config.preset !== undefined) {
-    const customDef = config.presets?.[config.preset]
+    const customDef = config.presets !== undefined && Object.hasOwn(config.presets, config.preset)
+      ? config.presets[config.preset]
+      : undefined
     if (customDef !== undefined) {
       custom = customDef
       name = config.preset
@@ -510,6 +595,9 @@ export function resolveReviewPolicy(config: PresetSelectionConfig): Result<Revie
         if (!isPresetBucket(customDef.extends))
           return err(configError(`Unknown base preset: ${customDef.extends}.`))
         bucket = customDef.extends
+      }
+      else if (isPresetBucket(config.preset)) {
+        bucket = config.preset
       }
     }
     else if (isPresetBucket(config.preset)) {
