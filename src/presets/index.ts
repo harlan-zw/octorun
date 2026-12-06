@@ -1,3 +1,4 @@
+export type { ModelTier } from '../model-tier.ts'
 export {
   combineMergeRisk,
   evaluateMergeRiskFloor,

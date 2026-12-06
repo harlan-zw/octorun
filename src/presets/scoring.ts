@@ -104,7 +104,7 @@ export function sanitizeConfidence(value: number): number {
 }
 
 /** Maps `(worth, visionFit)` onto the strict 20-step Value grid (`0..100`). */
-export function worthToValue(worth: WorthTier, visionFit: VisionFit): number {
+export function worthToValue(worth: WorthTier, visionFit: VisionFit = 'Aligned'): number {
   if (visionFit === 'Misaligned' || worth === 0)
     return 0
   const raw = worth * 20
@@ -121,11 +121,13 @@ export function isBlockingFinding(finding: Pick<ScoringFindingInput, 'severity' 
   return false
 }
 
-/** Advisory risk: `high` at `60..79` or `>= 2` `medium` findings at `>= 80`. */
+/** Advisory risk: `critical` at `60..74`, `high` at `60..79`, or `>= 2` `medium` findings at `>= 80`. */
 export function hasAdvisoryFindingRisk(findings: ReadonlyArray<Pick<ScoringFindingInput, 'severity' | 'confidence'>>): boolean {
   let mediumHighConfidence = 0
   for (const finding of findings) {
     const confidence = sanitizeConfidence(finding.confidence)
+    if (finding.severity === 'critical' && confidence >= 60 && confidence < 75)
+      return true
     if (finding.severity === 'high' && confidence >= 60 && confidence < 80)
       return true
     if (finding.severity === 'medium' && confidence >= 80)

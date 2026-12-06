@@ -252,5 +252,20 @@ describe('pulld/presets merge-risk floor and W · C · E scoring', () => {
     expect(matchesGlob('src/a12.ts', 'src/a?.ts')).toBe(false)
     expect(matchesGlob('src/a+b.ts', 'src/a+b.ts')).toBe(true)
     expect(matchesGlob('src/indexXts', 'src/index.ts')).toBe(false)
+
+    // Parity guards: lockfile removal, containedPaths rename source, non-prose .txt, critical 60..74 advisory.
+    expect(evaluateMergeRiskFloor([prFile('pnpm-lock.yaml', { status: 'removed', additions: 0, deletions: 100 })], policy).risk._tag).toBe('Reviewable')
+    const renamedTestOutside = evaluateMergeRiskFloor(
+      [prFile('src/a.test.ts', { previousFilename: 'scripts/a.test.ts', status: 'renamed' })],
+      { ...policy, containedPaths: ['src/**'] },
+    )
+    expect(renamedTestOutside.risk).toEqual({
+      _tag: 'Reviewable',
+      reason: '`scripts/a.test.ts` is outside the paths this repository lets auto-merge cover.',
+    })
+    expect(evaluateMergeRiskFloor([prFile('requirements.txt')], policy).isProseOnly).toBe(false)
+    expect(evaluateMergeRiskFloor([prFile('CMakeLists.txt')], policy).isProseOnly).toBe(false)
+    expect(hasAdvisoryFindingRisk([{ severity: 'critical', confidence: 70 }])).toBe(true)
+    expect(worthToValue(3)).toBe(60)
   })
 })

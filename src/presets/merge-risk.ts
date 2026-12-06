@@ -49,6 +49,7 @@ export interface MergeRiskFloorResult {
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
 const LOCKFILE_PATH = /(?:^|\/)(?:pnpm-lock\.ya?ml|package-lock\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|composer\.lock|Gemfile\.lock|poetry\.lock|uv\.lock)$/i
 const PROSE_FILE_PATTERN = /(?:^|\/)(?:[^/]+\.(?:md|mdx|txt)|LICENSE[^/]*|CHANGELOG[^/]*)$/i
+const NON_PROSE_TXT_PATTERN = /(?:^|\/)(?:requirements[^/]*\.txt|constraints[^/]*\.txt|CMakeLists\.txt)$/i
 
 export function isTestFilePath(path: string): boolean {
   return TEST_PATH.test(path)
@@ -67,7 +68,7 @@ export function isPureLockfile(file: PullRequestFile): boolean {
 }
 
 export function isProsePath(path: string, extraProtectedPaths: readonly string[] = []): boolean {
-  if (isProtectedPath(path, extraProtectedPaths))
+  if (isProtectedPath(path, extraProtectedPaths) || NON_PROSE_TXT_PATTERN.test(path))
     return false
   return PROSE_FILE_PATTERN.test(path)
 }
@@ -131,6 +132,7 @@ export function evaluateMergeRiskFloor(
   const prodLines = prodFileEntries.reduce((total, file) => total + file.additions + file.deletions, 0)
   const isProseOnly = touched.length > 0 && touched.every(path => isProsePath(path, extraProtected))
 
+  const removedLockfile = lockFileEntries.find(file => file.status === 'removed')
   const testDeletions = testFileEntries.reduce((total, file) => total + file.deletions, 0)
   const removedAnyTest = testFileEntries.some(file => file.status === 'removed')
   const testDeletionRisk = removedAnyTest || (prodFileEntries.length === 0 && testDeletions > 20)
@@ -164,10 +166,15 @@ export function evaluateMergeRiskFloor(
       risk = { _tag: 'Reviewable', reason }
       reasons.push(reason)
     }
+    else if (removedLockfile !== undefined) {
+      const reason = `\`${removedLockfile.path}\` is removed, so dependency resolution requires human review.`
+      risk = { _tag: 'Reviewable', reason }
+      reasons.push(reason)
+    }
     else if (policy.containedPaths.length > 0) {
-      const outside = files.find(file => !policy.containedPaths.some(pattern => matchesGlob(file.path, pattern)))
-      if (outside !== undefined) {
-        const reason = `\`${outside.path}\` is outside the paths this repository lets auto-merge cover.`
+      const outsidePath = touched.find(path => !policy.containedPaths.some(pattern => matchesGlob(path, pattern)))
+      if (outsidePath !== undefined) {
+        const reason = `\`${outsidePath}\` is outside the paths this repository lets auto-merge cover.`
         risk = { _tag: 'Reviewable', reason }
         reasons.push(reason)
       }
