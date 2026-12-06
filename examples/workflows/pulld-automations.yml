@@ -36,7 +36,9 @@ permissions:
 jobs:
   automation:
     uses: harlan-zw/pulld/.github/workflows/automations.yml@v0
-    secrets: inherit
+    secrets:
+      PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+      PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
     with:
       routine: ${{ inputs.routine || 'ci-review' }}
       verify: pnpm test

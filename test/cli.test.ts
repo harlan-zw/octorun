@@ -25,7 +25,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 }
 
 describe('cli init and digest commands', () => {
-  it('writes a valid zero-touch workflow with secrets: inherit on pulld init', async () => {
+  it('writes a valid zero-touch workflow with explicit bot identity secrets on pulld init', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'pulld-cli-test-'))
     tempDirs.push(dir)
 
@@ -40,11 +40,14 @@ describe('cli init and digest commands', () => {
     const workflowPath = join(dir, '.github', 'workflows', 'pulld.yml')
     const workflowText = await readFile(workflowPath, 'utf8')
     expect(workflowText).toContain('uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0')
-    expect(workflowText).toContain('secrets: inherit')
+    expect(workflowText).not.toContain('secrets: inherit')
 
-    const parsed = parseYaml(workflowText) as { jobs?: { pulld?: { uses?: string, secrets?: string } } }
+    const parsed = parseYaml(workflowText) as { jobs?: { pulld?: { uses?: string, secrets?: Record<string, string> } } }
     expect(parsed.jobs?.pulld?.uses).toBe('harlan-zw/pulld/.github/workflows/pulld.yml@v0')
-    expect(parsed.jobs?.pulld?.secrets).toBe('inherit')
+    expect(parsed.jobs?.pulld?.secrets).toEqual({
+      PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
+      PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+    })
   })
 
   it('runs pulld digest --dry-run from env vars without mutating GitHub issues', async () => {
@@ -341,13 +344,18 @@ describe('cli onboard command', () => {
     expect(calls[3]?.options?.input).toBe(secretPem)
     expect(calls[4]?.options?.input).toBe(secretToken)
 
-    const pulldWorkflow = parseYaml(await readFile(join(dir, '.github', 'workflows', 'pulld.yml'), 'utf8')) as {
+    const pulldWorkflowText = await readFile(join(dir, '.github', 'workflows', 'pulld.yml'), 'utf8')
+    expect(pulldWorkflowText).not.toContain('secrets: inherit')
+    const pulldWorkflow = parseYaml(pulldWorkflowText) as {
       concurrency?: { group?: string }
-      jobs?: { pulld?: { if?: string, uses?: string, secrets?: string } }
+      jobs?: { pulld?: { if?: string, uses?: string, secrets?: Record<string, string> } }
     }
     expect(pulldWorkflow.concurrency?.group).toContain('pulld-')
     expect(pulldWorkflow.jobs?.pulld?.uses).toBe('harlan-zw/pulld/.github/workflows/pulld.yml@v0')
-    expect(pulldWorkflow.jobs?.pulld?.secrets).toBe('inherit')
+    expect(pulldWorkflow.jobs?.pulld?.secrets).toEqual({
+      PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
+      PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+    })
     expect(pulldWorkflow.jobs?.pulld?.if).toContain('!github.event.pull_request.draft')
 
     const commandsWorkflowText = await readFile(join(dir, '.github', 'workflows', 'pulld-commands.yml'), 'utf8')
@@ -361,11 +369,16 @@ describe('cli onboard command', () => {
       PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
     })
 
-    const automationsWorkflow = parseYaml(await readFile(join(dir, '.github', 'workflows', 'pulld-automations.yml'), 'utf8')) as {
-      jobs?: { automation?: { uses?: string, secrets?: string } }
+    const automationsWorkflowText = await readFile(join(dir, '.github', 'workflows', 'pulld-automations.yml'), 'utf8')
+    expect(automationsWorkflowText).not.toContain('secrets: inherit')
+    const automationsWorkflow = parseYaml(automationsWorkflowText) as {
+      jobs?: { automation?: { uses?: string, secrets?: Record<string, string> } }
     }
     expect(automationsWorkflow.jobs?.automation?.uses).toBe('harlan-zw/pulld/.github/workflows/automations.yml@v0')
-    expect(automationsWorkflow.jobs?.automation?.secrets).toBe('inherit')
+    expect(automationsWorkflow.jobs?.automation?.secrets).toEqual({
+      PULLD_APP_PRIVATE_KEY: `\${{ secrets.PULLD_APP_PRIVATE_KEY }}`,
+      PULLD_GITHUB_TOKEN: `\${{ secrets.PULLD_GITHUB_TOKEN }}`,
+    })
 
     const pulldConfigRaw = await readFile(join(dir, '.pulld.yaml'), 'utf8')
     const parsedConfig = parseRepoPulldConfigYaml(pulldConfigRaw)
