@@ -1,0 +1,13 @@
+# Balanced preset: single-agent flagship review with contained auto-merge and post-deploy smoke.
+# Best for production web applications and SaaS products.
+preset: balanced
+labels:
+  ready: ready
+  spec: needs-spec
+  needsInfo: needs-info
+  autoMerge: auto-merge
+  delicate: delicate
+verifyAfterMerge:
+  mode: deploy-and-smoke
+  skipRevisionOnSkippedDeploy: true
+  acceptSupersededDeploy: true

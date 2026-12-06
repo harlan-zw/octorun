@@ -1,0 +1,5 @@
+# Frugal preset: budget-aware standard/fast tiering, still elevating security and high-risk diffs to flagship.
+# Best for secondary packages, documentation sites, and maintenance repositories.
+preset: frugal
+verifyAfterMerge:
+  mode: ci-only
