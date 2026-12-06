@@ -26,8 +26,8 @@ import { err, ok } from './types.ts'
 
 const execFileAsync = promisify(execFile)
 
-export const MAX_SNAPSHOT_ENTRIES = 10_000
-export const MAX_SNAPSHOT_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+export const MAX_SNAPSHOT_ENTRIES = 25_000
+export const MAX_SNAPSHOT_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 
 export interface TarSafetyLimits {
   maxEntries?: number

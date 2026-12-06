@@ -137,10 +137,14 @@ function isStrippedFileName(name: string): boolean {
   return false
 }
 
+const DRIZZLE_MIGRATION_SNAPSHOT_PATTERN = /(?:^|\/)migrations\/(?:[^/]+\/snapshot\.json|meta\/[^/]+_snapshot\.json)$/i
+
 export function isStrippedSnapshotPath(relativePath: string): boolean {
   const normalized = toPosixPath(relativePath).replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '')
   if (normalized.length === 0)
     return false
+  if (DRIZZLE_MIGRATION_SNAPSHOT_PATTERN.test(normalized))
+    return true
   const segments = normalized.split('/')
   for (let i = 0; i < segments.length; i++) {
     const segment = segments[i]!
@@ -307,7 +311,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         if (!info.isFile())
           continue
 
-        if (isStrippedFileName(entry.name) || info.size > maxFileBytes) {
+        if (isStrippedFileName(entry.name) || DRIZZLE_MIGRATION_SNAPSHOT_PATTERN.test(relPath) || info.size > maxFileBytes) {
           strippedFiles.push(relPath)
           continue
         }

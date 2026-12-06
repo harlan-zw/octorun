@@ -313,8 +313,8 @@ describe('inspectTarArchiveSafety', () => {
         expect(res.value.entryCount).toBeGreaterThanOrEqual(3)
         expect(res.value.totalBytes).toBe('export const value = 42\n'.length + '# Widget\n'.length)
       }
-      expect(MAX_SNAPSHOT_ENTRIES).toBe(10_000)
-      expect(MAX_SNAPSHOT_UNCOMPRESSED_BYTES).toBe(100 * 1024 * 1024)
+      expect(MAX_SNAPSHOT_ENTRIES).toBe(25_000)
+      expect(MAX_SNAPSHOT_UNCOMPRESSED_BYTES).toBe(256 * 1024 * 1024)
     }
     finally {
       await rm(tempDir, { recursive: true, force: true })
