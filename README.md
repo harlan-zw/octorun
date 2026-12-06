@@ -188,6 +188,8 @@ if (resolved._tag === 'Ok')
 | Command | Purpose |
 | --- | --- |
 | `pulld init` | Probe local CLIs and scaffold `~/.config/pulld/profile.yaml` |
+| `pulld onboard <owner/repo>` | Set GitHub Actions variables and stdin-piped secrets via `gh`, and generate workflows plus `.pulld.yaml` |
+| `pulld digest` | Update the pinned cross-repo Needs You fleet digest issue |
 | `pulld start` | Connect the daemon to the relay and claim jobs |
 | `pulld ps` | List connected daemons and active jobs on the relay |
 | `pulld submit` | Enqueue a manual job from your terminal |
@@ -195,6 +197,20 @@ if (resolved._tag === 'Ok')
 | `pulld cancel <jobId>` | Cancel a queued or running job |
 | `pulld action` | Run the GitHub Actions job dispatcher and Safe Outputs Publisher |
 | `pulld auth` | Check local CLI driver readiness |
+
+Onboard a repository without exposing secrets on command-line arguments:
+
+```bash
+pulld onboard owner/repo \
+  --relay-url https://pulld-relay.example.workers.dev \
+  --app-id 123456 \
+  --app-private-key-file ~/.config/pulld/app.pem \
+  --ai-policy-url https://example.com/ai-policy \
+  --preset balanced \
+  --pr-conformance \
+  --dir ./repo \
+  --dry-run
+```
 
 ## Agent Providers
 
