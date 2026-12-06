@@ -1,0 +1,5 @@
+# Rapid preset: high-velocity auto-merge on green CI with lightweight smoke verification.
+# Best for personal sites, experiments, and internal tools.
+preset: rapid
+verifyAfterMerge:
+  mode: light-smoke

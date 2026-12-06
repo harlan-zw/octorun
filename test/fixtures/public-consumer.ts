@@ -1,6 +1,7 @@
 import type { PulldDaemonOptions } from 'pulld/daemon'
 import type { ClaudeAuthenticationOptions } from 'pulld/drivers'
 import type { GitHubClient } from 'pulld/github'
+import type { PulldPresetPlugin, ReviewPolicy } from 'pulld/presets'
 import type { PulldPlugin } from 'pulld/profile'
 import type { JobSpec } from 'pulld/protocol'
 import type { SafePublisherOptions } from 'pulld/publisher'
@@ -8,6 +9,7 @@ import { definePulldPlugin, ok } from 'pulld'
 import { startPulldDaemon } from 'pulld/daemon'
 import { checkClaudeAuthentication, createDefaultDrivers } from 'pulld/drivers'
 import { createGitHubClient } from 'pulld/github'
+import { assessPullRequest, createPresetPlugin, evaluateMergeRiskFloor, parseReviewPolicyYaml } from 'pulld/presets'
 import { parseJobSpec } from 'pulld/protocol'
 import { createSafeOutputsPublisher } from 'pulld/publisher'
 
@@ -50,6 +52,16 @@ export function claudeAuthentication(config: ClaudeAuthenticationOptions) {
 
 export function inspectJob(job: JobSpec) {
   return ok(job.id)
+}
+
+export function presetPlugin(yamlText: string): PulldPresetPlugin | null {
+  const parsed = parseReviewPolicyYaml(yamlText)
+  if (parsed._tag === 'Err')
+    return null
+  const policy: ReviewPolicy = parsed.value
+  const floor = evaluateMergeRiskFloor([], policy.mergeRisk)
+  void assessPullRequest({ worth: 3, floor, ciStatus: 'passing', policy })
+  return createPresetPlugin({ policy })
 }
 
 void invalidPlugin

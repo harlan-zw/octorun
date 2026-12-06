@@ -99,13 +99,33 @@ export function normalizeRepoRelativePath(rawPath: string): string {
 export function matchesGlob(filePath: string, pattern: string): boolean {
   const normalizedPath = normalizeRepoRelativePath(filePath)
   const normalizedPattern = normalizeRepoRelativePath(pattern)
-  const escaped = normalizedPattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*\//g, '(?:.+/)?')
-    .replace(/\*\*/g, '.*')
-    .replace(/\*/g, '[^/]*')
-    .replace(/\?/g, '[^/]')
-  return new RegExp(`^${escaped}$`).test(normalizedPath)
+  let regex = '^'
+  for (let i = 0; i < normalizedPattern.length; i++) {
+    const ch = normalizedPattern[i]!
+    if (ch === '*') {
+      if (normalizedPattern[i + 1] === '*') {
+        if (normalizedPattern[i + 2] === '/') {
+          regex += '(?:.+/)?'
+          i += 2
+        }
+        else {
+          regex += '.*'
+          i += 1
+        }
+      }
+      else {
+        regex += '[^/]*'
+      }
+    }
+    else if (ch === '?') {
+      regex += '[^/]'
+    }
+    else {
+      regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  regex += '$'
+  return new RegExp(regex).test(normalizedPath)
 }
 
 export function isProtectedPath(filePath: string, extraPatterns: readonly string[] = []): boolean {

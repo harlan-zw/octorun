@@ -15,6 +15,7 @@ export default defineBuildConfig({
         './src/drivers/index.ts',
         './src/publisher.ts',
         './src/github.ts',
+        './src/presets/index.ts',
       ],
       dts: false,
     },

@@ -1,0 +1,14 @@
+# Custom preset extending a starter preset with bespoke labels, sensitive paths, and reviewers.
+preset: my-saas
+presets:
+  my-saas:
+    extends: balanced
+    sensitivePathsAdd:
+      - '**/payments/**'
+      - '**/webhooks/**'
+    labels:
+      ready: bot:ready
+      spec: bot:needs-spec
+      autoMerge: bot:auto-merge
+    verifyAfterMerge:
+      mode: deploy-and-smoke
