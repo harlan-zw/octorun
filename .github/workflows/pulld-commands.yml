@@ -1,15 +1,11 @@
 name: Pulld Commands
 
 on:
-  issue_comment:
-    types: [created]
-  pull_request_review_comment:
-    types: [created]
   pull_request_target:
     types: [labeled]
 
 concurrency:
-  group: pulld-commands-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: pulld-commands-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 permissions:
@@ -20,23 +16,5 @@ permissions:
 
 jobs:
   command:
-    if: >-
-      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.issue.state == 'open' && github.event.sender.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
-      (github.event_name == 'pull_request_review_comment' && github.event.pull_request.state == 'open' && github.event.pull_request.head.repo.full_name == github.repository && github.event.comment.in_reply_to_id != null && github.event.sender.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout default branch action
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Run Pulld command
-        uses: ./
-        with:
-          relay-url: ${{ vars.PULLD_RELAY_URL }}
-          prompt: Respond to the maintainer command or review request on this pull request.
-          allowed-outputs: post_review,comment
-          trust-tier: untrusted
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User'
+    uses: harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0

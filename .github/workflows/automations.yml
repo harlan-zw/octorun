@@ -1,4 +1,4 @@
-name: Pulld Schedule
+name: Pulld Automations
 
 on:
   workflow_call:
@@ -9,9 +9,14 @@ on:
         default: ''
         type: string
       routine:
-        description: Built-in maintenance routine (ci-review, dependency-updates, stale-prs, or custom).
+        description: Built-in automation routine (ci-review, dependency-updates, stale-prs, or custom).
         required: false
         default: custom
+        type: string
+      script:
+        description: Repo-relative TS/JS codemode automation script (e.g. .pulld/automations/ci-watch.ts). Returns null to spend zero tokens.
+        required: false
+        default: ''
         type: string
       prompt:
         description: Inline task prompt for the agent (overrides the default routine prompt).
@@ -54,7 +59,7 @@ on:
         default: propose_patch,upsert_issue,comment
         type: string
       state-key:
-        description: GitHub Issue state key for cross-run memory; defaults to the routine name, or set to none to disable.
+        description: GitHub Issue state key for cross-run memory; defaults to script basename or routine name, or set to none to disable.
         required: false
         default: ''
         type: string
@@ -102,7 +107,7 @@ on:
         required: false
 
 jobs:
-  schedule:
+  automation:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -126,11 +131,12 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
           fi
 
-      - name: Prepare schedule context and routine prompt
+      - name: Prepare automation context and routine prompt
         id: prepare
         shell: bash
         env:
           ROUTINE: ${{ inputs.routine }}
+          SCRIPT: ${{ inputs.script }}
           STATE_KEY: ${{ inputs.state-key }}
           PROMPT: ${{ inputs.prompt }}
           PROMPT_FILE: ${{ inputs.prompt-file }}
@@ -139,8 +145,8 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ "$ROUTINE" = "custom" ] && [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ]; then
-            echo "::error::routine=custom requires prompt or prompt-file." >&2
+          if [ "$ROUTINE" = "custom" ] && [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ] && [ -z "$SCRIPT" ]; then
+            echo "::error::routine=custom requires prompt, prompt-file, or script." >&2
             exit 1
           fi
 
@@ -157,34 +163,36 @@ jobs:
           if [ "$ROUTINE" = "ci-review" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
             gh run list --repo "$GITHUB_REPOSITORY" --status failure --limit 10 \
               --json databaseId,name,workflowName,headBranch,headSha,event,conclusion,createdAt,url \
-              > "$FAILED_RUNS_FILE" 2>/dev/null || echo "[]" > "$FAILED_RUNS_FILE"
+              > "$FAILED_RUNS_FILE" 2>/dev/null || rm -f "$FAILED_RUNS_FILE"
 
-            RUN_IDS=$(FAILED_RUNS_FILE="$FAILED_RUNS_FILE" node -e '
-              const fs = require("node:fs")
-              try {
-                const runs = JSON.parse(fs.readFileSync(process.env.FAILED_RUNS_FILE, "utf8"))
-                if (Array.isArray(runs)) {
-                  for (const run of runs.slice(0, 3)) {
-                    if (run && Number.isSafeInteger(run.databaseId) && run.databaseId > 0)
-                      console.log(run.databaseId)
+            if [ -f "$FAILED_RUNS_FILE" ]; then
+              RUN_IDS=$(FAILED_RUNS_FILE="$FAILED_RUNS_FILE" node -e '
+                const fs = require("node:fs")
+                try {
+                  const runs = JSON.parse(fs.readFileSync(process.env.FAILED_RUNS_FILE, "utf8"))
+                  if (Array.isArray(runs)) {
+                    for (const run of runs.slice(0, 3)) {
+                      if (run && Number.isSafeInteger(run.databaseId) && run.databaseId > 0)
+                        console.log(run.databaseId)
+                    }
                   }
                 }
-              }
-              catch {}
-            ')
+                catch {}
+              ')
 
-            for RUN_ID in $RUN_IDS; do
-              if [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
-                (gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null || true) \
-                  | tail -c 8000 > "$FAILED_LOGS_DIR/${RUN_ID}.log" || true
-              fi
-            done
+              for RUN_ID in $RUN_IDS; do
+                if [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+                  (gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null || true) \
+                    | tail -c 8000 > "$FAILED_LOGS_DIR/${RUN_ID}.log" || true
+                fi
+              done
+            fi
           fi
 
           if [ "$ROUTINE" = "stale-prs" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
             gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 10 \
               --json number,title,author,isDraft,createdAt,updatedAt,headRefName,mergeable,reviewDecision,url \
-              > "$OPEN_PRS_FILE" 2>/dev/null || echo "[]" > "$OPEN_PRS_FILE"
+              > "$OPEN_PRS_FILE" 2>/dev/null || rm -f "$OPEN_PRS_FILE"
           fi
 
           COLLECT_EXIT_CODE=""
@@ -215,10 +223,10 @@ jobs:
               if (!fs.existsSync(filePath)) return undefined
               try {
                 const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"))
-                return Array.isArray(parsed) ? parsed : []
+                return Array.isArray(parsed) ? parsed : undefined
               }
               catch {
-                return []
+                return undefined
               }
             }
             const redactLog = (text) => text
@@ -267,7 +275,7 @@ jobs:
           '
 
           DEFAULT_PROMPT=""
-          if [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ]; then
+          if [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ] && [ -z "$SCRIPT" ]; then
             case "$ROUTINE" in
               ci-review)
                 DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and recent failed GitHub Actions runs (including failed job log tails). Triage actionable root causes, propose a minimal verified fix PR when practical, and use upsert_issue to update or close the single tracking issue instead of opening duplicates."
@@ -287,18 +295,23 @@ jobs:
             EFFECTIVE_STATE_KEY=""
           elif [ -n "$STATE_KEY" ]; then
             EFFECTIVE_STATE_KEY="$STATE_KEY"
+          elif [ -n "$SCRIPT" ]; then
+            SCRIPT_BASE="$(basename "$SCRIPT")"
+            EFFECTIVE_STATE_KEY="${SCRIPT_BASE%.*}"
           else
             EFFECTIVE_STATE_KEY="$ROUTINE"
           fi
           echo "state_key=${EFFECTIVE_STATE_KEY}" >> "$GITHUB_OUTPUT"
 
-      - name: Run Pulld Scheduled Action
-        uses: harlan-zw/pulld@main
+      - name: Run Pulld Automation Action
+        uses: harlan-zw/pulld@v0
         with:
           relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           trigger: schedule
           trust-tier: trusted
           priority: ${{ inputs.priority }}
+          routine: ${{ inputs.routine }}
+          automation-script: ${{ inputs.script }}
           prompt: ${{ inputs.prompt || steps.prepare.outputs.default_prompt }}
           prompt-file: ${{ inputs.prompt-file }}
           agent: ${{ inputs.agent }}

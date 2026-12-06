@@ -179,10 +179,25 @@ export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcP
   return 'trusted'
 }
 
+const WORKFLOW_REF_SHA_PATTERN = /^[0-9a-f]{40}$/
+
+function isAllowedPrefixWorkflowRefSuffix(suffix: string): boolean {
+  if (suffix.startsWith('refs/pull/'))
+    return false
+  return (suffix.startsWith('refs/heads/') && suffix.length > 'refs/heads/'.length)
+    || (suffix.startsWith('refs/tags/') && suffix.length > 'refs/tags/'.length)
+    || WORKFLOW_REF_SHA_PATTERN.test(suffix)
+}
+
 function workflowRefMatches(workflowRef: string, allowedRefs: ReadonlySet<string>): boolean {
   const normalized = workflowRef.toLowerCase()
   for (const allowed of allowedRefs) {
-    if (allowed.endsWith('@') ? normalized.startsWith(allowed) : normalized === allowed)
+    if (allowed.endsWith('@')) {
+      if (normalized.startsWith(allowed) && isAllowedPrefixWorkflowRefSuffix(normalized.slice(allowed.length)))
+        return true
+      continue
+    }
+    if (normalized === allowed)
       return true
   }
   return false

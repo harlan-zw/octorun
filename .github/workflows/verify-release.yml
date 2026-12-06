@@ -204,7 +204,7 @@ jobs:
 
       - name: Run Pulld Post-Release Verification Action
         if: ${{ steps.smoke.outputs.should_run_agent == 'true' }}
-        uses: harlan-zw/pulld@main
+        uses: harlan-zw/pulld@v0
         with:
           relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           trigger: post_release

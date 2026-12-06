@@ -279,6 +279,72 @@ describe('proposals & prompts', () => {
     ])
   })
 
+  it('parses and extracts triage_issue proposals strictly, includes schema in prompt, and allows it on untrusted tier', () => {
+    const prompt = buildDriverSystemPrompt(makeJob({
+      trustTier: 'trusted',
+      trigger: 'issue_opened',
+      allowedOutputs: ['triage_issue'],
+    }))
+    expect(prompt).toContain('- triage_issue: ')
+    expect(prompt).toContain('"outcome":"ready"|"needs_info"|"needs_spec"|"duplicate"')
+
+    expect(clampAllowedOutputsForTrustTier(['comment', 'triage_issue', 'set_labels'], 'untrusted')).toEqual(['comment', 'triage_issue'])
+    expect(clampAllowedOutputsForTrustTier(['comment', 'triage_issue', 'set_labels'], 'trusted')).toEqual(['comment', 'triage_issue', 'set_labels'])
+
+    const parsedValid = parseSafeOutputProposal({
+      type: 'triage_issue',
+      issueNumber: 17,
+      outcome: 'ready',
+      worth: 4,
+      ease: 5,
+      summary: 'Clear bug report with minimal reproduction.',
+      questions: ['Does this affect Node 24 only?'],
+      plan: '1. Fix parser.\n2. Add test.',
+      labels: ['bug', 'ready'],
+      showImplementCheckbox: true,
+    })
+    expect(parsedValid).toEqual(ok({
+      type: 'triage_issue',
+      issueNumber: 17,
+      outcome: 'ready',
+      worth: 4,
+      ease: 5,
+      summary: 'Clear bug report with minimal reproduction.',
+      questions: ['Does this affect Node 24 only?'],
+      plan: '1. Fix parser.\n2. Add test.',
+      labels: ['bug', 'ready'],
+      showImplementCheckbox: true,
+    }))
+
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 0, outcome: 'ready' })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'invalid' })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'duplicate', duplicateOf: -1 })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'ready', worth: 6 })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'ready', ease: -1 })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'ready', summary: 's'.repeat(501) })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'needs_info', questions: Array.from({ length: 11 }, (_, i) => `Q${i}?`) })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'needs_info', questions: ['q'.repeat(301)] })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'ready', plan: 'p'.repeat(8_001) })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'ready', labels: Array.from({ length: 21 }, (_, i) => `l${i}`) })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'ready', labels: ['l'.repeat(65)] })._tag).toBe('Err')
+    expect(parseSafeOutputProposal({ type: 'triage_issue', issueNumber: 17, outcome: 'ready', showImplementCheckbox: 'yes' })._tag).toBe('Err')
+
+    const text = [
+      '```pulld-proposals',
+      JSON.stringify({
+        proposals: [
+          { type: 'triage_issue', issueNumber: 17, outcome: 'duplicate', duplicateOf: 9, labels: ['duplicate'] },
+          { type: 'triage_issue', issueNumber: 17, outcome: 'bad' },
+        ],
+      }),
+      '```',
+    ].join('\n')
+    expect(extractProposalsFromText(text, ['comment'])).toEqual([])
+    expect(extractProposalsFromText(text, ['triage_issue'])).toEqual([
+      { type: 'triage_issue', issueNumber: 17, outcome: 'duplicate', duplicateOf: 9, labels: ['duplicate'] },
+    ])
+  })
+
   it('extracts structured post_review proposals with severity/confidence findings and optional worth/visionFit/scopeFit', () => {
     const text = [
       '```pulld-proposals',

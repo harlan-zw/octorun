@@ -21,6 +21,7 @@ export interface ParsedActionCheckbox {
 export interface WorkingReviewCommentInput {
   repository?: string
   headSha: string
+  lastReviewedSha?: string
   prNumber: number
   runUrl?: string
   previousHeadline?: string
@@ -176,6 +177,7 @@ export function detectCheckedControls(beforeBody: string, afterBody: string): In
 /** Renders the lightweight in-progress review placeholder comment with optional run link and previous headline. */
 export function renderWorkingReviewComment(input: WorkingReviewCommentInput): string {
   const trimmedSha = input.headSha.trim()
+  const trimmedLastReviewedSha = input.lastReviewedSha?.trim() ?? ''
   const shaRef = commitLink(input.repository, trimmedSha)
   const validRunUrl = safeHttpUrl(input.runUrl)
   const runPart = validRunUrl ? `[view run](${validRunUrl})` : ''
@@ -190,7 +192,7 @@ export function renderWorkingReviewComment(input: WorkingReviewCommentInput): st
 
   const lines: string[] = [
     formatOverviewMarker(input.prNumber),
-    ...(trimmedSha ? [formatReviewedShaMarker(trimmedSha)] : []),
+    ...(trimmedLastReviewedSha ? [formatReviewedShaMarker(trimmedLastReviewedSha)] : []),
     status,
   ]
 

@@ -26,9 +26,8 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.event.label.name == 'pulld:repair') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.issue.state == 'open' && github.event.sender.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && contains(github.event.comment.body, '@pulld repair'))
-    uses: harlan-zw/pulld/.github/workflows/run.yml@v0
+    uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
     with:
-      allowed-outputs: propose_patch,comment
       allow-push-to-pr-branch: true
       verify: pnpm test
       priority: 20

@@ -29,7 +29,7 @@ on:
         default: ''
         type: string
       allowed-outputs:
-        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue,reply_review_comment,enable_auto_merge). Leave empty for event defaults.
+        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue,triage_issue,reply_review_comment,enable_auto_merge). Leave empty for event defaults.
         required: false
         default: ''
         type: string
@@ -134,7 +134,7 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
           fi
       - name: Run Pulld Action
-        uses: harlan-zw/pulld@main
+        uses: harlan-zw/pulld@v0
         with:
           relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           prompt: ${{ inputs.prompt }}

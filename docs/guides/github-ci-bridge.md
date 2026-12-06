@@ -1,140 +1,106 @@
 # Run Pulld in GitHub Actions
 
-Use Pulld inside GitHub Actions without running a webhook server.
-Choose an execution mode based on your agent provider, provider terms, and repository trust boundary.
+Use Pulld in GitHub Actions with zero API keys on GitHub runners.
+GitHub Actions authenticates to your Cloudflare relay with short-lived OIDC tokens (`id-token: write`).
+Your local daemon runs coding agents with your existing CLI logins and proposes structured safe outputs.
 Read [COMPLIANCE.md](../../COMPLIANCE.md) before connecting a personal subscription to CI.
 
-| Mode | Where PR code runs | Where the agent provider runs | Best for |
-| --- | --- | --- | --- |
-| 1. GitHub CI + API key | GitHub hosted VM | Cloud API (`provider: http`) | Fast team setup with zero local infrastructure |
-| 2. GitHub CI + Job-Dispatch relay (default) | GitHub hosted VM | Your machine via `pulld bridge` | Personal subscriptions (`claude`, `codex`, `agy`) and local Ollama |
-| 3. Single-user Claude CLI in Actions | GitHub hosted VM | GitHub hosted VM (`provider: claude`) | Single-user repositories using `claude setup-token` |
-| 4. Self-hosted runner | Your runner host | Same host directly | Private repositories on trusted hardware |
-
-## Quickstart with `pulld setup` and `pulld auth`
-
-Run the local setup commands on your machine to check CLI logins and wire up the Job-Dispatch relay:
-
-```bash
-# 1. Authenticate directly with your official CLI (Pulld never reads or stores OAuth tokens)
-claude auth login   # or: codex login, agy login
-
-# 2. Verify installed CLIs and provider readiness
-pulld auth
-
-# 3. Generate relay secrets and configure your GitHub Actions workflow
-pulld setup
-```
-
-`pulld auth` checks which local CLIs are signed in and ready.
-`pulld setup` creates your relay configuration and prints the repository variable and secret values to add on GitHub.
-
-## Mode 1: GitHub CI with an API key
-
-Use this mode for a 60-second setup with zero server maintenance.
-
-1. Copy [pulld-review.yml](../../examples/workflows/pulld-review.yml) to `.github/workflows/pulld-review.yml`.
-2. Add your provider key as the repository secret `PULLD_API_KEY`.
-3. Set the `model` input to your target model and leave `PULLD_RELAY_URL` unset.
-4. Open a pull request to trigger the GitHub Actions workflow.
-
-The GitHub Actions job checks out the pull request inside an ephemeral GitHub VM.
-Pulld reads the diff, runs optional sandboxed proofs, and posts an overview comment and grouped inline review.
-The `concurrency` block cancels superseded runs when new commits arrive.
-
-## Mode 2: GitHub CI with Job-Dispatch relay (default for `relay-url`)
-
-Job-Dispatch (`relay-mode: job`) is the default protocol whenever `relay-url` is set.
-GitHub Actions gathers the pull request snapshot and trusted default-branch rules using `GITHUB_TOKEN`, then sends one authenticated `POST /v1/jobs/review` job to the relay.
-Your local bridge runs the review with your unmodified local CLI (`claude`, `codex`, `agy`) or Ollama and returns only the verified `ReviewReport`.
-GitHub Actions checks that `headSha` and `repository` match the live pull request before posting comments.
+## Architecture
 
 ```mermaid
 flowchart LR
-  GH[GitHub Actions VM<br/>untrusted PR checkout + GITHUB_TOKEN] -->|POST /v1/jobs/review<br/>Bearer client token| DO[Cloudflare Durable Object Relay]
-  LOCAL[Your Machine<br/>pulld bridge] -->|Outbound WebSocket| DO
-  LOCAL --> AGENT[Unmodified Local CLI / Ollama<br/>claude, codex, agy, ollama]
-  DO -->|Verified ReviewReport| GH
+  GH["GitHub Actions VM<br/>pulld.yml@v0 + OIDC JWT + GITHUB_TOKEN"] -->|"OIDC + stripped snapshot"| DO["Cloudflare Durable Object Relay<br/>PULLD_RELAY_URL"]
+  LOCAL["Your Machine<br/>pulld start"] -->|"Outbound WebSocket + PULLD_DAEMON_TOKEN"| DO
+  LOCAL --> AGENT["Local Agent CLIs<br/>claude, codex, agy, opencode"]
+  DO -->|"Safe output proposals"| GH
 ```
 
-### Set up the relay and local bridge
+- **GitHub Actions VM:** Authenticates with OIDC, uploads a stripped repository snapshot, runs optional in-runner verification, and publishes safe outputs.
+- **Cloudflare Relay:** Verifies GitHub Actions OIDC claims against your allowlist and streams job events over WebSockets.
+- **Self-Hosted Daemon:** Connects outbound to the relay, runs local CLI drivers inside a sandbox, and returns typed proposals.
 
-1. Run `pulld auth` to confirm your local CLI is logged in.
-2. Deploy the Cloudflare Durable Object relay in `relay/` (see [relay/README.md](../../relay/README.md)) and note its Worker URL, such as `https://pulld-relay.<your-subdomain>.workers.dev`.
-3. Set `PULLD_CLIENT_TOKEN` and `PULLD_BRIDGE_SECRET` on the Cloudflare Worker (or run `pulld setup`).
-4. Start `pulld bridge` on your machine so it connects outbound to the relay using `PULLD_BRIDGE_SECRET`.
-5. Set the repository variable `PULLD_RELAY_URL` to your Worker URL.
-6. Set the repository secret `PULLD_CLIENT_TOKEN` to the relay client token.
-7. Copy [pulld-review.yml](../../examples/workflows/pulld-review.yml) into `.github/workflows/`.
+## Zero-touch setup
 
-Your machine never opens an inbound port and never checks out untrusted pull request code.
-If your local bridge is briefly reconnecting, GitHub Actions automatically retries HTTP `503` responses (respecting `Retry-After`, up to 2 retries within 60 seconds).
+Pulld requires Node.js 24 or newer on your daemon host.
 
-### Optional chat proxy mode (`relay-mode: chat`)
+1. Authenticate your local CLI (`claude auth login`, `codex login`, `agy`, or `opencode`) and check driver readiness:
 
-Set `relay-mode: chat` only when proxying an OpenAI-compatible local server such as Ollama or a paid API endpoint through `/v1/chat/completions`.
-Do not use `relay-mode: chat` to proxy consumer subscriptions (see [COMPLIANCE.md](../../COMPLIANCE.md)).
+```bash
+pulld auth
+```
 
-## Mode 3: Single-user Claude CLI in GitHub Actions
+2. Deploy the Cloudflare Durable Object relay in `relay/` (see [relay/README.md](../../relay/README.md)).
+   Configure `PULLD_OIDC_ALLOWED_REPOS` or `PULLD_OIDC_ALLOWED_OWNERS` and `PULLD_DAEMON_TOKEN` on the Worker.
+3. Generate `~/.config/pulld/profile.yaml` and start the local daemon:
 
-For your own single-user repositories, you can run the unmodified `claude` CLI inside GitHub Actions using Anthropic's documented setup token:
+```bash
+pulld init --relay https://pulld-relay.<your-subdomain>.workers.dev
+export PULLD_DAEMON_TOKEN="<your-daemon-token>"
+pulld start --relay https://pulld-relay.<your-subdomain>.workers.dev
+```
 
-1. Run `claude setup-token` locally and save the token as repository secret `CLAUDE_CODE_OAUTH_TOKEN`.
-2. Install the `claude` CLI in a step before Pulld.
-3. Pass `provider: claude`, `model: claude-opus-5-5`, and `CLAUDE_CODE_OAUTH_TOKEN` in `env:`.
-
-See [COMPLIANCE.md](../../COMPLIANCE.md) for single-user scope requirements.
-
-## Mode 4: Self-hosted GitHub Actions runner
-
-Use this mode only for private repositories where all pull request authors are trusted.
-
-1. Install Node.js 24 and your local CLI (such as `claude`) on your self-hosted runner.
-2. Copy [pulld-review.yml](../../examples/workflows/pulld-review.yml) and change `runs-on` to `self-hosted`.
-3. Configure the action step with `provider: claude` (or `provider: acp` with `command`).
+4. Set `PULLD_RELAY_URL` once as a GitHub organization or repository variable.
+   No static relay client secret is required on GitHub.
+5. Copy [examples/workflows/pulld.yml](../../examples/workflows/pulld.yml) to `.github/workflows/pulld.yml`:
 
 ```yaml
-- name: Run Pulld review
-  uses: harlan-zw/pulld@v0.4.0
-  with:
-    provider: claude
-    model: claude-opus-5-5
-    proof-mode: node-permission
-    github-token: ${{ secrets.GITHUB_TOKEN }}
+name: Pulld
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  pulld:
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
+    uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
 ```
 
-Do not attach a self-hosted runner to a public repository.
-Public pull requests can run arbitrary code on the runner host.
+Pulld reads `vars.PULLD_RELAY_URL` automatically.
+If `PULLD_RELAY_URL` is unset or no daemon is online, the job exits neutrally.
+Customize review roles, ignored paths, and merge gates in `.pulld.yaml` without editing the GitHub Actions workflow.
 
-## Scheduled weekly routines
+## Reusable GitHub Actions workflows
 
-To run a repository-scoped weekly review routine, copy [pulld-scheduled-routine.yml](../../examples/workflows/pulld-scheduled-routine.yml) into `.github/workflows/`.
-The workflow combines `on: schedule` with `workflow_dispatch` so you can also trigger runs on demand.
-GitHub Actions pauses scheduled workflows automatically after 60 days without commits; re-enable the workflow or trigger `workflow_dispatch` if it pauses.
+Pin every reusable GitHub Actions workflow to `@v0`.
 
-## Public repositories: fork-safe two-workflow pattern
+| Reusable workflow | Purpose | Example |
+| --- | --- | --- |
+| `harlan-zw/pulld/.github/workflows/pulld.yml@v0` | Zero-touch pull request reviews, commands, review thread replies, and issue triage. | [pulld.yml](../../examples/workflows/pulld.yml) |
+| `harlan-zw/pulld/.github/workflows/run.yml@v0` | Custom trusted jobs with `verify`, queue `priority`, and optional `allow-push-to-pr-branch`. | [pulld-review.yml](../../examples/workflows/pulld-review.yml), [pulld-repair.yml](../../examples/workflows/pulld-repair.yml) |
+| `harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0` | Zero-checkout fork pull request review clamped to `trust-tier: untrusted` and `post_review,comment`. | [pulld-commands.yml](../../examples/workflows/pulld-commands.yml) |
+| `harlan-zw/pulld/.github/workflows/automations.yml@v0` | Repository automations with built-in routines, codemode scripts, and cross-run GitHub issue state. | [pulld-automations.yml](../../examples/workflows/pulld-automations.yml) |
+| `harlan-zw/pulld/.github/workflows/verify-release.yml@v0` | Post-release smoke checks that dispatch the daemon when a live check fails. | [pulld-verify-release.yml](../../examples/workflows/pulld-verify-release.yml) |
 
-For public repositories, split review execution from GitHub comment publishing across two GitHub Actions workflows.
-Never grant `pull-requests: write` to a GitHub Actions job that checks out untrusted pull request code.
+## Fork pull requests
 
-1. Copy [pulld-fork-safe-review.yml](../../examples/workflows/pulld-fork-safe-review.yml) to `.github/workflows/pulld-fork-safe-review.yml`.
-2. Copy [pulld-fork-safe-publish.yml](../../examples/workflows/pulld-fork-safe-publish.yml) to `.github/workflows/pulld-fork-safe-publish.yml`.
-3. Keep the `workflows:` name in the publish file identical to the `name:` in the review file.
+Never check out untrusted fork code in a job that holds write permissions or OIDC access.
 
-### How the two stages stay isolated
+- **Automatic `pull_request` events:** Both the caller job in [pulld.yml](../../examples/workflows/pulld.yml) and the reusable `pulld.yml@v0` workflow skip fork and draft pull requests.
+- **Maintainer comments on fork pull requests:** When a maintainer comments on a fork pull request, `pulld.yml@v0` checks out only the trusted base branch with `fetch-depth: 1` to load `.pulld.yaml`.
+  It sets `skip-snapshot: 'true'` and `trust-tier: 'untrusted'`, so fork code never enters the runner or daemon.
+- **Opt-in label reviews on fork pull requests:** Copy [examples/workflows/pulld-commands.yml](../../examples/workflows/pulld-commands.yml) into `.github/workflows/pulld-commands.yml`.
+  When a maintainer applies the `pulld:review` label, `pull_request_target` calls `run-fork-review.yml@v0` with zero checkout and outputs clamped to `post_review,comment`.
+  Because `pulld-commands.yml` listens only to `pull_request_target`, it never overlaps with `pulld.yml`.
 
-- **Stage 1 (`pull_request`, read-only):** runs with `permissions: { contents: read }`, `dry-run: 'true'`, and `output-file: pulld-review.json`.
-  Works with both direct API keys and Job-Dispatch (`relay-mode: job`).
-  Uploads the verified review artifact and holds zero write tokens.
-- **Stage 2 (`workflow_run`, trusted):** runs with `permissions: { pull-requests: write, issues: write }` and zero code checkout.
-  Downloads `pulld-review.json` and invokes Pulld with `publish-file`.
+## Automations and fleet workflows
 
-Before posting any comment or review, `publish-file` enforces four checks:
+Copy [pulld-automations.yml](../../examples/workflows/pulld-automations.yml) into `.github/workflows/` to run automated checks on `schedule` and `workflow_dispatch`.
+GitHub Actions pauses cron triggers after 60 days without commits.
+Use these companion zero-LLM workflows to keep multi-repository fleets healthy:
 
-1. Parses the JSON artifact strictly with `parseReviewReport`, verifying finding fingerprints, bounds, and commit SHA format.
-2. Confirms `artifact.repository` matches `GITHUB_REPOSITORY`.
-3. Queries GitHub to confirm the pull request is still open.
-4. Confirms the live pull request head and base commits match `artifact.headSha` and `artifact.baseSha`.
-
-If any check fails, Pulld refuses to publish and exits with an error.
-For fork pull requests that require repository secrets in Stage 1, gate secret access with a GitHub Environment requiring maintainer approval.
+- [pulld-fleet-automations.yml](../../examples/workflows/pulld-fleet-automations.yml): Dispatches `workflow_dispatch` from a central clock so automation workflows stay active.
+- [pulld-fleet-digest.yml](../../examples/workflows/pulld-fleet-digest.yml): Updates one pinned GitHub issue (`<!-- pulld:state:fleet-digest -->`) with pull requests and state issues that need human attention.
+- [pulld-stack-retarget.yml](../../examples/workflows/pulld-stack-retarget.yml): Retargets open stacked pull requests when their parent pull request merges.

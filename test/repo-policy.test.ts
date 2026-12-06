@@ -207,6 +207,20 @@ describe('loadRepoPulldConfig', () => {
     const result = await loadRepoPulldConfig(dir, 'main')
     expect(result._tag).toBe('Err')
   })
+
+  it('resolves slash-containing baseRef like release/v1 via origin/release/v1', async () => {
+    const dir = await createTempDir()
+    await git(dir, ['init', '-b', 'main'])
+    await writeFile(join(dir, '.pulld.yaml'), 'preset: strict\n', 'utf8')
+    await git(dir, ['add', '.pulld.yaml'])
+    await git(dir, ['commit', '-m', 'chore: add release policy'])
+    await git(dir, ['update-ref', 'refs/remotes/origin/release/v1', 'HEAD'])
+
+    const result = await loadRepoPulldConfig(dir, 'release/v1')
+    expect(result._tag).toBe('Ok')
+    if (result._tag === 'Ok')
+      expect(result.value.policy.name).toBe('strict')
+  })
 })
 
 describe('resolveZeroTouchDefaults', () => {
@@ -226,6 +240,12 @@ describe('resolveZeroTouchDefaults', () => {
     })
     expect(custom?.trigger).toBe('pr_review')
     expect(custom?.prompt).toBe('Custom security checklist.')
+
+    const autoMerge = resolveZeroTouchDefaults({
+      eventName: 'pull_request',
+      config: { ...baseConfig, autoMerge: true },
+    })
+    expect(autoMerge?.allowedOutputs).toEqual(['post_review', 'comment', 'enable_auto_merge'])
   })
 
   it('routes pull_request_review_comment to review_comment with reply_review_comment output', () => {
@@ -278,7 +298,8 @@ describe('resolveZeroTouchDefaults', () => {
     })
     expect(opened?.trigger).toBe('issue_opened')
     expect(opened?.priority).toBe(0)
-    expect(opened?.allowedOutputs).toEqual(['comment', 'set_labels'])
+    expect(opened?.allowedOutputs).toEqual(['triage_issue', 'set_labels', 'comment'])
+    expect(opened?.prompt).toContain('triage_issue')
 
     const readyLabeled = resolveZeroTouchDefaults({
       eventName: 'issues',

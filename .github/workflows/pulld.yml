@@ -127,21 +127,28 @@ jobs:
           echo "head_sha=${head_sha}" >> "${GITHUB_OUTPUT}"
           echo "base_ref=${base_ref}" >> "${GITHUB_OUTPUT}"
       - name: Checkout repository
-        if: ${{ steps.pr_meta.outputs.is_fork != 'true' }}
+        if: ${{ steps.pr_meta.outputs.is_fork != 'true' && github.event_name != 'pull_request_target' && github.event_name != 'workflow_run' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ steps.pr_meta.outputs.same_repo == 'true' && steps.pr_meta.outputs.head_sha || (github.event_name == 'pull_request' && github.event.pull_request.head.sha || '') }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Checkout trusted base branch for untrusted event config
+        if: ${{ steps.pr_meta.outputs.is_fork == 'true' || github.event_name == 'pull_request_target' || github.event_name == 'workflow_run' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.pr_meta.outputs.base_ref || github.event.pull_request.base.ref || github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
       - name: Ensure bubblewrap for isolated verify
-        if: ${{ inputs.verify != '' && steps.pr_meta.outputs.is_fork != 'true' }}
+        if: ${{ inputs.verify != '' && steps.pr_meta.outputs.is_fork != 'true' && github.event_name != 'pull_request_target' && github.event_name != 'workflow_run' }}
         shell: bash
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
           fi
       - name: Run Pulld Action
-        uses: harlan-zw/pulld@main
+        uses: harlan-zw/pulld@v0
         env:
           PULLD_HEAD_SHA: ${{ steps.pr_meta.outputs.head_sha }}
           PULLD_BASE_REF: ${{ steps.pr_meta.outputs.base_ref }}
@@ -149,8 +156,8 @@ jobs:
           relay-url: ${{ inputs.relay-url || vars.PULLD_RELAY_URL }}
           agent: ${{ inputs.agent }}
           model: ${{ inputs.model }}
-          trust-tier: ${{ (steps.pr_meta.outputs.is_fork == 'true' || (github.event_name == 'pull_request_review_comment' && github.event.pull_request.head.repo.full_name != github.repository)) && 'untrusted' || 'trusted' }}
-          skip-snapshot: ${{ steps.pr_meta.outputs.is_fork == 'true' }}
+          trust-tier: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'workflow_run' || steps.pr_meta.outputs.is_fork == 'true' || (github.event_name == 'pull_request_review_comment' && github.event.pull_request.head.repo.full_name != github.repository)) && 'untrusted' || 'trusted' }}
+          skip-snapshot: ${{ (github.event_name == 'pull_request_target' || github.event_name == 'workflow_run' || steps.pr_meta.outputs.is_fork == 'true') && 'true' || 'false' }}
           verify: ${{ inputs.verify }}
           priority: ${{ inputs.priority }}
           state-key: ${{ inputs.state-key }}

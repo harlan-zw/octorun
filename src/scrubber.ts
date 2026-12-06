@@ -42,7 +42,7 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
-const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action):[^>]*-->/gi
+const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency|action|dismissed|triage):[^>]*-->/gi
 
 function stripStateMarkers(input: string): string {
   let out = input
@@ -105,6 +105,13 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
       }
     case 'enable_auto_merge':
       return proposal
+    case 'triage_issue':
+      return {
+        ...proposal,
+        ...(proposal.summary !== undefined ? { summary: cleanBody(proposal.summary) } : {}),
+        ...(proposal.questions !== undefined ? { questions: proposal.questions.map(cleanBody) } : {}),
+        ...(proposal.plan !== undefined ? { plan: cleanBody(proposal.plan) } : {}),
+      }
   }
 }
 

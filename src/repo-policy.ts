@@ -190,7 +190,9 @@ async function resolveGitBaseRef(workspaceRoot: string, baseRef: string): Promis
   if (!isValidGitRef(baseRef))
     return err(configError(`Invalid baseRef for repository policy: ${baseRef}.`))
 
-  const candidates = baseRef.includes('/') ? [baseRef] : [baseRef, `origin/${baseRef}`]
+  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+    ? [baseRef]
+    : [baseRef, `origin/${baseRef}`]
   for (const candidate of candidates) {
     const resolved = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
       cwd: workspaceRoot,
@@ -320,8 +322,7 @@ function defaultIssueTriagePrompt(config: RepoPulldConfig): string {
   const { ready, spec, needsInfo } = config.policy.labels
   return [
     'Triage this newly opened issue for clarity, scope, and repository vision fit.',
-    `Apply the matching status label via set_labels ("${ready}" when scoped and ready, "${spec}" when design choices are open, or "${needsInfo}" when reproduction or details are missing).`,
-    'Post a concise intake summary via comment.',
+    `Emit a structured triage_issue proposal with outcome ("ready", "needs_info", "needs_spec", or "duplicate"), optional questions or plan, and the matching status label ("${ready}" when scoped and ready, "${spec}" when design choices are open, or "${needsInfo}" when reproduction or details are missing).`,
   ].join(' ')
 }
 
@@ -369,7 +370,9 @@ export function resolveZeroTouchDefaults(input: ZeroTouchEventInput): ResolvedEv
       return {
         trigger: 'pr_review',
         priority: 10,
-        allowedOutputs: ['post_review', 'comment'],
+        allowedOutputs: input.config.autoMerge === true
+          ? ['post_review', 'comment', 'enable_auto_merge']
+          : ['post_review', 'comment'],
         prompt: input.config.reviewPrompt ?? defaultPullRequestReviewPrompt(input.config, false),
       }
 
@@ -407,7 +410,7 @@ export function resolveZeroTouchDefaults(input: ZeroTouchEventInput): ResolvedEv
         return {
           trigger: 'issue_opened',
           priority: 0,
-          allowedOutputs: ['comment', 'set_labels'],
+          allowedOutputs: ['triage_issue', 'set_labels', 'comment'],
           prompt: defaultIssueTriagePrompt(input.config),
         }
       }

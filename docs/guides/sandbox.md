@@ -1,7 +1,7 @@
-# Sandbox the Pulld Bridge
+# Sandbox the Pulld Daemon
 
-Run `pulld bridge` inside an OS-level sandbox on your machine.
-This guide pairs with [GitHub Actions and Bridge](github-ci-bridge.md) and the templates in [examples/sandbox/](../../examples/sandbox/).
+Run `pulld start` inside an OS-level sandbox on your machine.
+This guide pairs with [Run Pulld in GitHub Actions](github-ci-bridge.md) and [pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service).
 
 ## Four-layer threat model
 
@@ -10,46 +10,55 @@ An OS sandbox adds Layer 4 so a vendor CLI bug or prompt injection cannot reach 
 
 ```mermaid
 flowchart TB
-  L1["Layer 1: GitHub Actions VM<br/>Untrusted PR checkout stays on GitHub"]
-  L2["Layer 2: Outbound WebSocket<br/>Bridge dials relay over WSS; zero inbound ports"]
-  L3["Layer 3: CLI tool lockout<br/>--no-chat-proxy, disabled tools, stripped env"]
-  L4["Layer 4: OS sandbox<br/>bwrap or Docker hides ~/.ssh, ~/.config/gh, repos, bridge.env"]
+  L1["Layer 1: GitHub Actions VM<br/>Stripped snapshots for trusted PRs; zero checkout for forks"]
+  L2["Layer 2: Outbound WebSocket + OIDC<br/>Daemon dials relay over WSS; GitHub Actions uses OIDC"]
+  L3["Layer 3: Daemon profile and stripped env<br/>Two-tier MCP allowlists, protectedPaths, scrubbed logs"]
+  L4["Layer 4: OS sandbox<br/>bwrap or Docker hides ~/.ssh, ~/.config/gh, repos, daemon.env"]
   L1 --> L2 --> L3 --> L4
 ```
 
 | Layer | Boundary | What it prevents |
 | --- | --- | --- |
-| 1. No local PR execution | GitHub Actions checks out the pull request and sends structured diff JSON only. | Malicious build scripts, `postinstall` hooks, and git hooks never run on your machine. |
-| 2. Outbound-only WebSocket | `pulld bridge` connects outbound to the relay over WSS with `PULLD_BRIDGE_SECRET`. | Your machine opens zero listening ports and exposes no local HTTP server. |
-| 3. CLI tool lockout | `--no-chat-proxy` allows structured review jobs only; vendor CLIs run locked down. | `claude` runs with `--tools ""`, `--disallowedTools *`, empty MCP config, and an env allowlist; `codex` runs `codex exec --sandbox read-only` with an env allowlist. |
-| 4. OS filesystem and namespace sandbox | `bwrap` or Docker masks your home directory and isolates PID and IPC namespaces. | Even if a vendor CLI escapes its flags, it cannot read `~/.ssh`, `~/.config/gh`, repositories, or `bridge.env`. |
+| 1. Isolated repository input | Trusted jobs upload stripped tarballs without git hooks; fork reviews skip snapshots completely. | Malicious build scripts and git hooks never run on your machine. |
+| 2. Outbound WebSocket and OIDC | `pulld start` connects outbound over WSS with `PULLD_DAEMON_TOKEN`; GitHub Actions uses OIDC with `PULLD_RELAY_URL`. | Your machine opens zero listening ports and GitHub holds no static relay secret. |
+| 3. Daemon profile and env scrub | `~/.config/pulld/profile.yaml` restricts MCP projection to matching `trusted` jobs and enforces `protectedPaths`. | Untrusted jobs never receive MCP servers, `propose_patch`, or daemon credentials. |
+| 4. OS filesystem and namespace sandbox | `bwrap` or Docker masks your home directory and isolates PID, IPC, and UTS namespaces. | Even if a vendor CLI escapes its flags, it cannot read `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env`. |
 
 ## Option 1: Linux Bubblewrap (`bwrap`) systemd user service
 
 Use this setup on Linux hosts running systemd (Ubuntu 24.04+, Debian 12+, Fedora, or Arch).
-Start from [pulld-bridge-bwrap.service](../../examples/sandbox/pulld-bridge-bwrap.service).
+Start from [examples/sandbox/pulld-daemon-bwrap.service](../../examples/sandbox/pulld-daemon-bwrap.service).
 
 ### Prerequisites
 
-Install `bubblewrap` and authenticate your local CLIs before starting the service:
+Install `bubblewrap`, authenticate your local CLIs, and initialize your daemon profile:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y bubblewrap
 pulld auth
+pulld init --relay https://pulld-relay.<your-subdomain>.workers.dev
 ```
 
-Verify that `~/.config/pulld/bridge.env` exists with mode `600` (created by `pulld setup --mode bridge --write-env`).
+Create `~/.config/pulld/daemon.env` with mode `600`:
+
+```bash
+install -m 600 /dev/null ~/.config/pulld/daemon.env
+cat <<'EOF' > ~/.config/pulld/daemon.env
+PULLD_RELAY_URL=https://pulld-relay.<your-subdomain>.workers.dev
+PULLD_DAEMON_TOKEN=<your-daemon-token>
+EOF
+```
 
 ### How the `bwrap` boundary works
 
 - **Namespace isolation:** `--unshare-pid`, `--unshare-ipc`, `--unshare-uts`, `--die-with-parent`, and `--new-session` isolate processes, IPC, hostname, and controlling terminals.
 - **Masked home directory:** `--tmpfs %h` replaces your real home directory with an empty memory filesystem.
 - **Read-only system paths:** `/usr`, `/etc`, `/run/systemd/resolve`, and standard library directories mount read-only.
-- **Read-only CLI binaries:** `%h/.local/bin`, `%h/.local/share/pnpm`, and `%h/.local/share/claude` mount read-only so the bridge cannot modify executables.
+- **Read-only binaries and profile:** `%h/.local/bin`, `%h/.local/share/pnpm`, `%h/.local/share/claude`, and `%h/.config/pulld/profile.yaml` mount read-only.
 - **Scoped auth mounts only:** Only `%h/.claude`, `%h/.claude.json`, and `%h/.codex` bind-mount read-write so vendor CLIs can refresh OAuth tokens.
-- **Hidden secrets and repos:** `~/.ssh`, `~/.config/gh`, `~/.config/pulld/bridge.env`, and local code repositories do not exist inside the sandbox.
-- **Environment injection:** systemd reads `EnvironmentFile=%h/.config/pulld/bridge.env` before launching `bwrap`.
-  Pulld strips `PULLD_BRIDGE_SECRET` and `PULLD_CLIENT_TOKEN` before spawning `claude` or `codex`.
+- **Hidden secrets and repos:** `~/.ssh`, `~/.config/gh`, `~/.config/pulld/daemon.env`, and local code repositories do not exist inside the sandbox.
+- **Environment injection:** systemd reads `EnvironmentFile=%h/.config/pulld/daemon.env` before launching `bwrap`.
+  Pulld strips `PULLD_DAEMON_TOKEN` before spawning `claude`, `codex`, `agy`, or `opencode`.
 
 ### Why the unit omits `NoNewPrivileges=yes` on Ubuntu 24.04+
 
@@ -64,28 +73,27 @@ Omit `NoNewPrivileges=yes` in the user unit because `bwrap` drops capabilities a
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp examples/sandbox/pulld-bridge-bwrap.service ~/.config/systemd/user/pulld-bridge.service
+cp examples/sandbox/pulld-daemon-bwrap.service ~/.config/systemd/user/pulld-daemon.service
 ```
 
-2. Edit `~/.config/systemd/user/pulld-bridge.service` if Node.js, pnpm, or `pulld` lives in a custom path (such as `~/.nvm` or `~/.volta`).
-   Mount any custom runtime directory with `--ro-bind`.
-3. Reload systemd, enable lingering if you want the bridge to survive logout, and start the unit:
+2. If Node.js, pnpm, or `pulld` lives in a custom path (such as `~/.nvm` or `~/.volta`), edit `~/.config/systemd/user/pulld-daemon.service` and mount that directory with `--ro-bind`.
+3. Reload systemd and start the unit:
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now pulld-bridge.service
-systemctl --user status pulld-bridge.service
+systemctl --user enable --now pulld-daemon.service
+systemctl --user status pulld-daemon.service
 ```
 
 4. Check live logs:
 
 ```bash
-journalctl --user -u pulld-bridge.service -f
+journalctl --user -u pulld-daemon.service -f
 ```
 
 ### Verify the sandbox boundary
 
-Run a quick shell check with the same `bwrap` mounts to confirm sensitive files are absent:
+Run a shell check with the same `bwrap` mounts to confirm sensitive files are absent:
 
 ```bash
 bwrap \
@@ -99,49 +107,18 @@ bwrap \
   --ro-bind-try /run/systemd/resolve /run/systemd/resolve \
   --proc /proc --dev /dev --tmpfs /tmp \
   --tmpfs "$HOME" \
+  --ro-bind-try "$HOME/.config/pulld/profile.yaml" "$HOME/.config/pulld/profile.yaml" \
   --bind-try "$HOME/.claude" "$HOME/.claude" \
   --bind-try "$HOME/.codex" "$HOME/.codex" \
-  -- /bin/sh -c 'ls -la "$HOME"; test ! -e "$HOME/.ssh" && test ! -e "$HOME/.config/gh" && test ! -e "$HOME/.config/pulld/bridge.env" && echo "SANDBOX_OK"'
+  -- /bin/sh -c 'ls -la "$HOME"; test ! -e "$HOME/.ssh" && test ! -e "$HOME/.config/gh" && test ! -e "$HOME/.config/pulld/daemon.env" && echo "SANDBOX_OK"'
 ```
 
-Expected output ends with `SANDBOX_OK` and lists only `.claude` and `.codex` (if present) inside `$HOME`.
+Expected output ends with `SANDBOX_OK` and lists only `.claude`, `.codex`, and `.config/pulld/profile.yaml` inside `$HOME`.
 
-## Option 2: Cross-platform Docker container
+## Option 2: Hardened container (`docker run`)
 
 Use Docker on macOS, Windows (WSL2 or Docker Desktop), or Linux hosts where `bwrap` is unavailable.
-Start from [Dockerfile](../../examples/sandbox/Dockerfile) and [docker-compose.yml](../../examples/sandbox/docker-compose.yml).
-
-### How the Docker boundary works
-
-- **Read-only root filesystem:** `read_only: true` blocks all writes outside explicit `tmpfs` and auth mounts.
-- **Dropped Linux capabilities:** `cap_drop: [ALL]` removes all kernel capabilities.
-- **No privilege escalation:** `security_opt: [no-new-privileges:true]` blocks setuid and capability elevation.
-- **Non-root user:** The container runs as `pulld` (UID `10001`).
-- **Ephemeral scratch storage:** `/tmp` and `/home/pulld/.local/state` mount as `tmpfs` for per-turn temporary files.
-- **Scoped auth mounts:** Compose binds only `~/.claude` and `~/.codex` into `/home/pulld/`.
-  Compose never mounts host `~/.ssh`, `~/.config/gh`, repositories, or `bridge.env`.
-
-### Build and run with Docker Compose
-
-1. Create `~/.config/pulld/bridge.env` with `pulld setup --mode bridge --relay <relay-url> --write-env` and authenticate your chosen CLI (`claude auth login` or `codex login`).
-2. Review [examples/sandbox/Dockerfile](../../examples/sandbox/Dockerfile) and enable the vendor CLI build argument you need (`INSTALL_CODEX=1` or `INSTALL_CLAUDE=1`).
-   Create `~/.claude` and `~/.codex` on the host before starting Compose.
-   Otherwise Docker creates root-owned directories.
-3. Build and start the container from `examples/sandbox/`:
-
-```bash
-cd examples/sandbox
-docker compose build --build-arg INSTALL_CODEX=1
-docker compose up -d
-docker compose logs -f pulld-bridge
-```
-
-If your host UID differs from `10001`, set `PULLD_UID=$(id -u) PULLD_GID=$(id -g)` for both `docker compose build` and `docker compose up -d`.
-Matching IDs let the container read and refresh files in `~/.claude`, `~/.codex`, and the `tmpfs` state directory.
-
-### Run directly with `docker run`
-
-If you prefer a single command without Compose:
+Build an image with Node.js 24, `pulld`, and your chosen CLI, then run it with a read-only root filesystem, dropped capabilities, and scoped mounts:
 
 ```bash
 docker run --rm -it \
@@ -150,17 +127,20 @@ docker run --rm -it \
   --security-opt=no-new-privileges \
   --tmpfs /tmp:rw,noexec,nosuid \
   --tmpfs "/home/pulld/.local/state:rw,nosuid,uid=${PULLD_UID:-10001},gid=${PULLD_GID:-10001},mode=0700" \
-  --env-file "$HOME/.config/pulld/bridge.env" \
+  --env-file "$HOME/.config/pulld/daemon.env" \
+  -v "$HOME/.config/pulld/profile.yaml:/home/pulld/.config/pulld/profile.yaml:ro" \
   -v "$HOME/.claude:/home/pulld/.claude" \
   -v "$HOME/.codex:/home/pulld/.codex" \
-  pulld-bridge:latest
+  pulld-daemon:latest \
+  pulld start --profile /home/pulld/.config/pulld/profile.yaml
 ```
 
-To use a local Ollama server running on the host from inside Docker, set `PULLD_BRIDGE_PROVIDERS=ollama` and pass `--base-url http://host.docker.internal:11434`.
+Create `~/.claude` and `~/.codex` on the host before starting the container so Docker does not create root-owned directories.
+Never mount host `~/.ssh`, `~/.config/gh`, repositories, or `daemon.env` into the container.
 
 ## Troubleshooting
 
-- **`bwrap: setting up uid map: Permission denied`:** Confirm `NoNewPrivileges=yes` is not set in the systemd unit and that the `bubblewrap` AppArmor profile is installed (`/etc/apparmor.d/bwrap`).
+- **`bwrap: setting up uid map: Permission denied`:** Confirm `NoNewPrivileges=yes` is omitted in the systemd unit and `/etc/apparmor.d/bwrap` is installed.
 - **`pulld: not found` inside `bwrap`:** Add `--ro-bind` for the directory containing your `node` and `pulld` binaries and include it in `Environment=PATH=...`.
-- **Auth permission errors in Docker:** Rebuild the image with `--build-arg UID=$(id -u) --build-arg GID=$(id -g)` so container ownership matches your host auth directories.
-- **DNS resolution failures inside `bwrap`:** Keep `--ro-bind-try /run/systemd/resolve /run/systemd/resolve` and `--ro-bind /etc /etc` so `/etc/resolv.conf` targets remain readable.
+- **Auth permission errors in Docker:** Match container UID and GID to your host user (`id -u` and `id -g`) so the container can refresh CLI auth files.
+- **DNS resolution failures inside `bwrap`:** Keep `--ro-bind-try /run/systemd/resolve /run/systemd/resolve` and `--ro-bind /etc /etc` so `/etc/resolv.conf` remains readable.

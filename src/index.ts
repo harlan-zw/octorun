@@ -1,4 +1,5 @@
 export * from './action.ts'
+export * from './automation.ts'
 export * from './daemon.ts'
 export * from './drivers/index.ts'
 export * from './finding-scope.ts'
