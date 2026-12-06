@@ -15,12 +15,12 @@ export const MODEL_TIERS: readonly ModelTier[] = ['flagship', 'standard', 'fast'
 export const DEFAULT_MODEL_TIER: ModelTier = 'flagship'
 
 export const PROVIDER_MODEL_ENV_KEYS: Record<BridgeProviderKind, string> = {
-  claude: 'OCTORUN_CLAUDE_MODEL',
-  codex: 'OCTORUN_CODEX_MODEL',
-  agy: 'OCTORUN_AGY_MODEL',
-  http: 'OCTORUN_HTTP_MODEL',
-  ollama: 'OCTORUN_OLLAMA_MODEL',
-  acp: 'OCTORUN_ACP_MODEL',
+  claude: 'PULLD_CLAUDE_MODEL',
+  codex: 'PULLD_CODEX_MODEL',
+  agy: 'PULLD_AGY_MODEL',
+  http: 'PULLD_HTTP_MODEL',
+  ollama: 'PULLD_OLLAMA_MODEL',
+  acp: 'PULLD_ACP_MODEL',
 }
 
 export const PROVIDER_TIER_MODELS: Record<BridgeProviderKind, Record<ModelTier, string | undefined>> = {
@@ -61,7 +61,7 @@ export interface ResolveProviderModelOptions {
   tier?: ModelTier | string
   env?: NodeJS.ProcessEnv
   /**
-   * When false (multi-provider failover bridge), ignores global `OCTORUN_MODEL`
+   * When false (multi-provider failover bridge), ignores global `PULLD_MODEL`
    * so one provider's model ID never leaks into a fallback provider.
    */
   allowGlobalModelEnv?: boolean
@@ -81,15 +81,15 @@ export function parseModelTier(value: string | undefined): Result<ModelTier> {
 
 /**
  * Resolves the concrete model identifier for one provider from explicit overrides,
- * per-provider env variables (`OCTORUN_<PROVIDER>_MODEL`), optional global
- * `OCTORUN_MODEL`, or the configured capacity tier (`OCTORUN_MODEL_TIER`, default `flagship`).
+ * per-provider env variables (`PULLD_<PROVIDER>_MODEL`), optional global
+ * `PULLD_MODEL`, or the configured capacity tier (`PULLD_MODEL_TIER`, default `flagship`).
  */
 export function resolveProviderModel(
   kind: BridgeProviderKind,
   options: ResolveProviderModelOptions = {},
 ): Result<string | undefined> {
   const env = options.env ?? {}
-  const parsedTier = parseModelTier(options.tier ?? env.OCTORUN_MODEL_TIER)
+  const parsedTier = parseModelTier(options.tier ?? env.PULLD_MODEL_TIER)
   if (parsedTier._tag === 'Err')
     return parsedTier
 
@@ -102,7 +102,7 @@ export function resolveProviderModel(
     return ok(providerOverride)
 
   if (options.allowGlobalModelEnv !== false) {
-    const globalOverride = env.OCTORUN_MODEL?.trim()
+    const globalOverride = env.PULLD_MODEL?.trim()
     if (globalOverride)
       return ok(globalOverride)
   }

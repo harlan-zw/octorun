@@ -10,7 +10,7 @@ const execute = promisify(execFile)
 const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts')
 
 it('shows parsed configuration without credentials, network access, or state creation', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-cli-config-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-cli-config-'))
   const configPath = join(root, 'config.json')
   await writeFile(configPath, JSON.stringify({ version: 1, stateDir: join(root, 'state'), github: { appId: '1', privateKeyEnv: 'TEST_APP_KEY', webhookSecretEnv: 'TEST_WEBHOOK_SECRET' }, provider: { _tag: 'OpenAICompatible', baseUrl: 'https://provider.invalid/v1', model: 'test-model', apiKeyEnv: 'TEST_MODEL_KEY' }, repositories: [{ id: 1, fullName: 'example/project', installationId: 2 }] }))
   try {

@@ -37,8 +37,8 @@ export const DEFAULT_MERGE_RISK_POLICY: MergeRiskPolicy = {
 }
 
 const TEST_PATH = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i
-const INSTRUCTION_FILE_BASENAMES = new Set(['agents.md', 'claude.md', 'gemini.md', 'skill.md', 'glossary.md', 'copy.md', 'vision.md', '.octorun.yaml', '.octorun.yml'])
-const PROTECTED_PREFIXES = ['.github/', '.claude/', '.claude-plugin/', '.codex/', '.codex-plugin/', '.agents/', '.octorun/', 'agent-context/']
+const INSTRUCTION_FILE_BASENAMES = new Set(['agents.md', 'claude.md', 'gemini.md', 'skill.md', 'glossary.md', 'copy.md', 'vision.md', '.pulld.yaml', '.pulld.yml'])
+const PROTECTED_PREFIXES = ['.github/', '.claude/', '.claude-plugin/', '.codex/', '.codex-plugin/', '.agents/', '.pulld/', 'agent-context/']
 
 function severity(risk: MergeRisk): number {
   return risk._tag === 'Contained' ? 0 : risk._tag === 'Reviewable' ? 1 : 2

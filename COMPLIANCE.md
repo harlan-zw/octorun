@@ -1,20 +1,20 @@
 # Provider Compliance Guide
 
-Octorun runs reviews through your own agent provider.
+Pulld runs reviews through your own agent provider.
 Choose a supported mode that matches your provider terms and repository trust boundary.
 
 ## Supported zero-risk modes
 
 | Mode | Configuration | Where credentials live | Best for |
 | --- | --- | --- | --- |
-| BYO API key | `provider: http` | GitHub Actions secret (`OCTORUN_API_KEY`) | Teams and public repositories |
+| BYO API key | `provider: http` | GitHub Actions secret (`PULLD_API_KEY`) | Teams and public repositories |
 | Local open-weight models | `ollama` (direct or `relay-mode: chat`) | Local machine (no cloud quota) | Offline or zero-cost local models |
 | Job-Dispatch relay | `relay-url` + `relay-mode: job` | Local machine inside official CLIs | Personal subscriptions running reviews from CI |
 | Single-user Claude CLI in Actions | `provider: claude` + `CLAUDE_CODE_OAUTH_TOKEN` | GitHub Actions secret from `claude setup-token` | Single-user repositories using Anthropic's documented token flow |
 
-## How Octorun handles provider credentials
+## How Pulld handles provider credentials
 
-Octorun never reads, stores, extracts, or proxies provider OAuth tokens.
+Pulld never reads, stores, extracts, or proxies provider OAuth tokens.
 You authenticate directly with each official CLI on your own machine:
 
 - Claude: `claude auth login`
@@ -23,7 +23,7 @@ You authenticate directly with each official CLI on your own machine:
 
 In `relay-mode: job` (the default when `relay-url` is set), GitHub Actions sends one review job payload to `/v1/jobs/review`.
 Your local bridge invokes the unmodified official CLI on your own machine and returns only the verified review report.
-Your credentials stay local, and Octorun never exposes an OpenAI-compatible proxy over consumer subscriptions.
+Your credentials stay local, and Pulld never exposes an OpenAI-compatible proxy over consumer subscriptions.
 
 Reserve `relay-mode: chat` (`/v1/chat/completions`) for local open-weight servers such as Ollama or paid API endpoints.
 

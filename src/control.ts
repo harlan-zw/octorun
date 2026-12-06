@@ -45,7 +45,7 @@ async function removeStaleSocket(path: string): Promise<void> {
     })
   })
   if (alive)
-    throw new Error('An Octorun controller is already running for this state directory.')
+    throw new Error('A Pulld controller is already running for this state directory.')
   await unlink(path)
 }
 
@@ -151,13 +151,13 @@ export async function requestControl(options: { path: string, command: string, a
       else if (record(input) && input._tag === 'Err' && record(input.error) && ['Configuration', 'Authorization', 'Transient', 'Capacity', 'Permanent'].includes(String(input.error._tag)) && typeof input.error.message === 'string')
         finish(err({ _tag: input.error._tag as TaskFailure['_tag'], message: input.error.message }))
       else
-        finish(failure('Control response does not match the Octorun protocol. Check both package versions.'))
+        finish(failure('Control response does not match the Pulld protocol. Check both package versions.'))
     })
     socket.once('error', (error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED')
         finish(null)
       else if (error.code === 'EACCES' || error.code === 'EPERM')
-        finish(err({ _tag: 'Authorization', message: 'The control socket denied access. Run Octorun as its state directory owner.' }))
+        finish(err({ _tag: 'Authorization', message: 'The control socket denied access. Run Pulld as its state directory owner.' }))
       else
         finish(err({ _tag: 'Transient', message: 'The control connection failed. Inspect the controller before retrying.' }))
     })

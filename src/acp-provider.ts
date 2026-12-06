@@ -185,7 +185,7 @@ export async function checkAcpReadiness(options: AcpReadinessOptions): Promise<A
         message: 'ACP agent initialized.',
       })
     })
-    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'octorun', version: '0.1.0' } } })}\n`)
+    child.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'pulld', version: '0.1.0' } } })}\n`)
   })
 }
 
@@ -341,7 +341,7 @@ export function createAcpProvider(options: AcpProviderOptions): AgentProvider {
           }
         })
 
-        send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'octorun', version: '0.1.0' } } })
+        send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'pulld', version: '0.1.0' } } })
       })
     },
   }

@@ -1658,7 +1658,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
           : report.outcome === 'clean'
             ? 'No findings to address.'
             : 'Review incomplete.'
-    const previous = report.repeated ? `\nOctorun already reported ${report.repeated} of these.` : ''
+    const previous = report.repeated ? `\nPulld already reported ${report.repeated} of these.` : ''
     const scope = report.coverage === 'incomplete' ? '\nSome changes were unavailable or the review hit a limit.' : ''
     const approach = report.premise?.verdict === 'wrong' ? `\n${report.premise.reason}` : ''
     const directionLines = formatDirectionLines(report.direction, report.directionMode ?? 'live')
@@ -1669,7 +1669,7 @@ export function createReviewTaskTypes(dependencies: ReviewDependencies): TaskTyp
       repository: context.event.repository.fullName,
       number: context.event.target.number,
       namespace: 'review',
-      body: `### ${context.run.definition.name}\n\n${outcome}${previous}${scope}${approach}${directionNote}\n\nCommit \`${report.headSha.slice(0, 12)}\`. ${selection}\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
+      body: `### ${context.run.definition.name}\n\n${outcome}${previous}${scope}${approach}${directionNote}\n\nCommit \`${report.headSha.slice(0, 12)}\`. ${selection}\n\nFor a full review, mention Pulld in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
     })
     if (summary._tag === 'Err')
       return { _tag: 'Failed', error: summary.error }
@@ -1806,5 +1806,5 @@ export function conversationPreset(): WorkflowDefinition {
   const workflow = preset('review-conversation', 'Review conversation', [
     { id: 'answer', uses: 'review.conversation', with: { conversation: { $ref: 'event.data' } } },
   ])
-  return { ...workflow, on: [{ event: 'octorun.conversation' }], concurrency: { mode: 'queue', group: 'target' }, limits: { ...workflow.limits, maxTokens: 50_000, maxDurationMs: 300_000 } }
+  return { ...workflow, on: [{ event: 'pulld.conversation' }], concurrency: { mode: 'queue', group: 'target' }, limits: { ...workflow.limits, maxTokens: 50_000, maxDurationMs: 300_000 } }
 }

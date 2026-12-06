@@ -1,7 +1,7 @@
 {
-  "name": "@harlan-zw/octorun",
+  "name": "pulld",
   "type": "module",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Run reactive GitHub workflows with your own agent provider.",
   "license": "MIT",
   "exports": {
@@ -31,7 +31,7 @@
     }
   },
   "bin": {
-    "octorun": "./dist/cli.mjs"
+    "pulld": "./dist/cli.mjs"
   },
   "files": [
     "COMPLIANCE.md",
@@ -70,7 +70,7 @@
   "packageManager": "pnpm@11.22.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/harlan-zw/octorun.git"
+    "url": "git+https://github.com/harlan-zw/pulld.git"
   },
   "publishConfig": {
     "access": "public",

@@ -10,7 +10,7 @@ const now = Date.parse('2026-10-21T00:00:00.000Z')
 const head = 'a'.repeat(40)
 const base = 'b'.repeat(40)
 const repository = { id: 10, fullName: 'acme/project', installationId: 20 }
-const bot = { id: 90, login: 'octorun[bot]', type: 'Bot' }
+const bot = { id: 90, login: 'pulld[bot]', type: 'Bot' }
 const user = { id: 30, login: 'alice', type: 'User' }
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } })
 const closeFixtures: (() => Promise<void>)[] = []
@@ -20,7 +20,7 @@ afterEach(async () => {
 })
 
 function transportCaller(surface: 'repository' | 'app', fetch: typeof globalThis.fetch): (signal?: AbortSignal) => Promise<Result<unknown>> {
-  const auth: GitHubAppAuth = { appId: 7, token: async () => ({ _tag: 'Ok', value: { token: 'fixture', installationId: 20, expiresAt: new Date(now + 3600000).toISOString() } }), identity: async () => ({ _tag: 'Ok', value: { id: 7, slug: 'octorun' } }), invalidate: () => {} }
+  const auth: GitHubAppAuth = { appId: 7, token: async () => ({ _tag: 'Ok', value: { token: 'fixture', installationId: 20, expiresAt: new Date(now + 3600000).toISOString() } }), identity: async () => ({ _tag: 'Ok', value: { id: 7, slug: 'pulld' } }), invalidate: () => {} }
   if (surface === 'app')
     return createGitHubAppAuth({ appId: 7, privateKey, fetch, now: () => now }).identity
   const client = createGitHubClient({ auth, fetch, now: () => now })
@@ -49,7 +49,7 @@ async function fixture(custom?: (request: FixtureRequest) => { status?: number, 
     let response = custom?.(request)
     if (!response) {
       if (path === '/app') {
-        response = { body: { id: 7, slug: 'octorun' } }
+        response = { body: { id: 7, slug: 'pulld' } }
       }
       else if (path === '/repos/acme/project/installation') {
         response = { body: { id: 20 } }
@@ -60,7 +60,7 @@ async function fixture(custom?: (request: FixtureRequest) => { status?: number, 
       else if (path === '/repos/acme/project' || path === '/repos/acme/project/') {
         response = { body: { id: 10, full_name: 'acme/project', default_branch: 'main', private: false, archived: false } }
       }
-      else if (path === '/users/octorun%5Bbot%5D') {
+      else if (path === '/users/pulld%5Bbot%5D') {
         response = { body: bot }
       }
       else if (path === '/repos/acme/project/pulls/1') {
@@ -155,7 +155,7 @@ describe('gitHub App authentication', () => {
     const invoke = transportCaller(surface, async () => {
       if (calls++ === 0)
         throw new TypeError('Synthetic connection reset.')
-      return Response.json(surface === 'app' ? { id: 7, slug: 'octorun' } : { id: 10, full_name: 'acme/project', default_branch: 'main' })
+      return Response.json(surface === 'app' ? { id: 7, slug: 'pulld' } : { id: 10, full_name: 'acme/project', default_branch: 'main' })
     })
     expect(await invoke()).toMatchObject({ _tag: 'Err', error: { _tag: 'Transient' } })
     expect(await invoke()).toMatchObject({ _tag: 'Ok' })
@@ -238,11 +238,11 @@ describe('gitHub App authentication', () => {
   it('reads workflow configuration from a pinned default branch commit', async () => {
     const test = await fixture(request => request.path === '/repos/acme/project/commits/main'
       ? { body: { sha: base } }
-      : request.path.startsWith('/repos/acme/project/contents/.github/octorun.yml')
+      : request.path.startsWith('/repos/acme/project/contents/.github/pulld.yml')
         ? { body: { encoding: 'base64', size: 10, content: Buffer.from('version: 1').toString('base64') } }
         : undefined)
-    expect(await test.client.readWorkflow('acme/project', '.github/octorun.yml')).toEqual({ _tag: 'Ok', value: { sha: base, text: 'version: 1' } })
-    expect(test.requests.some(request => request.path === `/repos/acme/project/contents/.github/octorun.yml?ref=${base}`)).toBe(true)
+    expect(await test.client.readWorkflow('acme/project', '.github/pulld.yml')).toEqual({ _tag: 'Ok', value: { sha: base, text: 'version: 1' } })
+    expect(test.requests.some(request => request.path === `/repos/acme/project/contents/.github/pulld.yml?ref=${base}`)).toBe(true)
   })
 
   it('uses the canonical repository endpoint without requiring a redirect', async () => {
@@ -369,9 +369,9 @@ describe('gitHub publication reconciliation', () => {
     const test = await fixture()
     const publisher = createGitHubPublisher({ client: test.client, nativeCheckActions: true })
     for (const phase of [{ status: 'queued' }, { status: 'in_progress' }, { status: 'completed', conclusion: 'timed_out' }] as const) {
-      expect(await publisher.publish(publication({ _tag: 'Check', repository: 'acme/project', headSha: head, name: 'Octorun / Review', summary: 'Review status.', phase }, `check-${phase.status}`))).toMatchObject({ _tag: 'Ok' })
+      expect(await publisher.publish(publication({ _tag: 'Check', repository: 'acme/project', headSha: head, name: 'Pulld / Review', summary: 'Review status.', phase }, `check-${phase.status}`))).toMatchObject({ _tag: 'Ok' })
     }
-    expect(test.checks.map(check => ({ status: check.status, conclusion: check.conclusion, externalId: check.external_id }))).toEqual([{ status: 'completed', conclusion: 'timed_out', externalId: 'octorun:run-1' }])
+    expect(test.checks.map(check => ({ status: check.status, conclusion: check.conclusion, externalId: check.external_id }))).toEqual([{ status: 'completed', conclusion: 'timed_out', externalId: 'pulld:run-1' }])
     expect(test.requests.filter(request => ['POST', 'PATCH'].includes(request.method) && request.path.includes('/check-runs')).map(request => request.body.actions)).toEqual([
       [{ label: 'Cancel', description: 'Cancel this workflow run.', identifier: 'cancel' }],
       [{ label: 'Cancel', description: 'Cancel this workflow run.', identifier: 'cancel' }],
@@ -383,7 +383,7 @@ describe('gitHub publication reconciliation', () => {
     const test = await fixture()
     const publisher = createGitHubPublisher({ client: test.client, ...(nativeCheckActions === undefined ? {} : { nativeCheckActions }) })
     for (const phase of [{ status: 'queued' }, { status: 'in_progress' }, { status: 'completed', conclusion: 'success' }] as const) {
-      expect(await publisher.publish(publication({ _tag: 'Check', repository: 'acme/project', headSha: head, name: 'Octorun / Review', summary: 'Review status.', phase }, `check-${phase.status}`))).toMatchObject({ _tag: 'Ok' })
+      expect(await publisher.publish(publication({ _tag: 'Check', repository: 'acme/project', headSha: head, name: 'Pulld / Review', summary: 'Review status.', phase }, `check-${phase.status}`))).toMatchObject({ _tag: 'Ok' })
     }
     const writes = test.requests.filter(request => ['POST', 'PATCH'].includes(request.method) && request.path.includes('/check-runs'))
     expect(writes.map(request => request.body.status)).toEqual(['queued', 'in_progress', 'completed'])
@@ -403,7 +403,7 @@ describe('gitHub publication reconciliation', () => {
     const test = await fixture()
     test.moveHead('c'.repeat(40))
     const publisher = createGitHubPublisher({ client: test.client })
-    const context = publication({ _tag: 'Check', repository: 'acme/project', headSha: head, name: 'Octorun / Review', phase: { status: 'completed', conclusion: 'cancelled' }, summary: 'A newer head superseded this run.' })
+    const context = publication({ _tag: 'Check', repository: 'acme/project', headSha: head, name: 'Pulld / Review', phase: { status: 'completed', conclusion: 'cancelled' }, summary: 'A newer head superseded this run.' })
     expect(await publisher.publish(context)).toMatchObject({ _tag: 'Ok' })
     expect(test.checks.map(check => ({ head: check.head_sha, conclusion: check.conclusion }))).toEqual([{ head, conclusion: 'cancelled' }])
   })
@@ -494,21 +494,21 @@ describe('gitHub event normalization', () => {
 
   it('uses the comment editor as actor and ignores App echoes', async () => {
     const test = await fixture()
-    const payload = { action: 'edited', repository: { id: 10, full_name: 'acme/project' }, installation: { id: 20 }, issue: { number: 1, pull_request: {} }, sender: { ...user, id: 31, login: 'bob' }, comment: { id: 3, user, body: '@octorun pause', updated_at: new Date(now).toISOString() } }
-    expect(await normalizeGitHubWebhook({ client: test.client, event: 'issue_comment', delivery: 'edited-1', payload, now: () => now })).toMatchObject({ _tag: 'Ok', value: [{ actor: { id: 31, login: 'bob' }, data: { authorId: 30, body: '@octorun pause' } }] })
+    const payload = { action: 'edited', repository: { id: 10, full_name: 'acme/project' }, installation: { id: 20 }, issue: { number: 1, pull_request: {} }, sender: { ...user, id: 31, login: 'bob' }, comment: { id: 3, user, body: '@pulld pause', updated_at: new Date(now).toISOString() } }
+    expect(await normalizeGitHubWebhook({ client: test.client, event: 'issue_comment', delivery: 'edited-1', payload, now: () => now })).toMatchObject({ _tag: 'Ok', value: [{ actor: { id: 31, login: 'bob' }, data: { authorId: 30, body: '@pulld pause' } }] })
     expect(await normalizeGitHubWebhook({ client: test.client, event: 'issue_comment', delivery: 'edited-2', payload: { ...payload, comment: { ...payload.comment, user: bot } }, now: () => now })).toEqual({ _tag: 'Ok', value: [] })
   })
 
   it('requires a recorded run for an App-owned fork check rerun', async () => {
     const test = await fixture()
-    const payload = { action: 'rerequested', repository: { id: 10, full_name: 'acme/project' }, installation: { id: 20 }, sender: user, check_run: { id: 99, app: { id: 7 }, head_sha: head, external_id: 'octorun:run-1', pull_requests: [] } }
+    const payload = { action: 'rerequested', repository: { id: 10, full_name: 'acme/project' }, installation: { id: 20 }, sender: user, check_run: { id: 99, app: { id: 7 }, head_sha: head, external_id: 'pulld:run-1', pull_requests: [] } }
     expect(await normalizeGitHubWebhook({ client: test.client, event: 'check_run', delivery: 'check-1', payload, now: () => now })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
     expect(await normalizeGitHubWebhook({ client: test.client, event: 'check_run', delivery: 'check-2', payload, resolveCheckTarget: async () => ({ _tag: 'PullRequest', number: 1, headSha: head, baseSha: base }), now: () => now })).toMatchObject({ _tag: 'Ok', value: [{ target: { number: 1, headSha: head }, data: { command: 'rerun' } }] })
   })
 
   it('reads later comment pages and never treats an unknown editor as the author', async () => {
-    const comments = Array.from({ length: 101 }, (_, index) => ({ id: index + 1, body: '@octorun status', user, issue_url: 'https://api.github.com/repos/acme/project/issues/1', created_at: new Date(now).toISOString(), updated_at: new Date(now).toISOString() }))
-    comments.push({ ...comments[0]!, id: 102, body: '@octorun pause', created_at: new Date(now - 10_000).toISOString() })
+    const comments = Array.from({ length: 101 }, (_, index) => ({ id: index + 1, body: '@pulld status', user, issue_url: 'https://api.github.com/repos/acme/project/issues/1', created_at: new Date(now).toISOString(), updated_at: new Date(now).toISOString() }))
+    comments.push({ ...comments[0]!, id: 102, body: '@pulld pause', created_at: new Date(now - 10_000).toISOString() })
     const test = await fixture((request) => {
       if (request.path.startsWith('/repos/acme/project/issues/comments?')) {
         const page = Number(new URL(request.path, 'http://fixture').searchParams.get('page'))

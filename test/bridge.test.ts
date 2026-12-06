@@ -332,7 +332,7 @@ describe('local agent proxy bridge and node relay', () => {
     expect(response.headers.get('retry-after')).toBe('30')
     expect(await response.json()).toEqual({
       error: {
-        message: 'No local Octorun bridge worker is online.',
+        message: 'No local Pulld bridge worker is online.',
         type: 'worker_unavailable',
       },
     })

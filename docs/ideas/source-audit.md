@@ -125,7 +125,7 @@ The remaining admission-accounting and task-classification faults require their 
 
 The 91 focused tests prove existing interaction behavior, including the existing parser contract.
 The in-memory reproduction proves the described current retry and pause-accounting results.
-Neither establishes the proposed Octorun runtime or a public installation.
+Neither establishes the proposed Pulld runtime or a public installation.
 Use C12 and U11 for those end-to-end acceptance paths.
 
 The local repository Check passed lint and typecheck, then failed its CLI installation test.

@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { parseDocument } from 'yaml'
 import { resolveSecrets } from './config.ts'
 import { githubId, githubObject } from './github-auth.ts'
-import { isOctorunFinding } from './github-publication.ts'
+import { isPulldFinding } from './github-publication.ts'
 import { authorizeGitHubCommand, createGitHubAppAuth, createGitHubClient, createGitHubPublisher, createGitHubSnapshotReader, githubDigest, githubRepositoryPath, normalizeGitHubWebhook, parseGitHubCommand, pollGitHubEvents, verifyWebhookSignature } from './github.ts'
 import { cancelledOverview, isCancelledOverview } from './lifecycle.ts'
 import { checkAcpReadiness, checkClaudeAuthentication, createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, withClaudeReadiness } from './providers.ts'
@@ -51,7 +51,7 @@ export function parseRepositoryWorkflows(text: string): Result<WorkflowDefinitio
   return ok(workflows)
 }
 
-export interface OctorunServiceOptions {
+export interface PulldServiceOptions {
   config: OperatorConfig
   env?: NodeJS.ProcessEnv
   fetch?: typeof globalThis.fetch
@@ -63,7 +63,7 @@ export interface OctorunServiceOptions {
   authorizeRun?: (run: RunRecord) => Promise<Result<void>>
 }
 
-export async function createOctorun(options: OctorunServiceOptions) {
+export async function createPulld(options: PulldServiceOptions) {
   const { config } = options
   const environment = { ...(options.env ?? process.env) }
   const now = options.now ?? (() => new Date())
@@ -117,7 +117,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
     return ok({ workflows, configuration: { source: `operator:${repository.workflowSource._tag.toLowerCase()}`, sha: 'operator', digest: digest(workflows) } })
   }
   const responder: TaskType = {
-    id: 'octorun.respond',
+    id: 'pulld.respond',
     version: '1',
     capabilities: ['github:comment'],
     input: parseJsonValue,
@@ -144,11 +144,11 @@ export async function createOctorun(options: OctorunServiceOptions) {
       return ok({ path: prepared.value.path, proofMode, cleanup: prepared.value.cleanup })
     },
     loadRepoContext: async (repositoryName, signal) => {
-      const workflowFile = await client.readWorkflow(repositoryName, '.octorun.yaml', signal)
+      const workflowFile = await client.readWorkflow(repositoryName, '.pulld.yaml', signal)
       if (workflowFile._tag === 'Err')
         return workflowFile
       const sha = workflowFile.value.sha
-      return loadTrustedRepoContext(path => path === '.octorun.yaml' ? Promise.resolve(ok(workflowFile.value.text)) : client.readFile(repositoryName, path, sha, signal))
+      return loadTrustedRepoContext(path => path === '.pulld.yaml' ? Promise.resolve(ok(workflowFile.value.text)) : client.readFile(repositoryName, path, sha, signal))
     },
     previousReview: async (context) => {
       if (context.run.definition.tasks.filter(task => task.uses === 'review.snapshot').length !== 1
@@ -223,7 +223,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
         return err({ _tag: 'Authorization', message: reason })
       }
     }
-    if ((resultPublication || ['Queued', 'Running', 'Waiting'].includes(run.state._tag)) && (run.event.action === 'command' || run.event.name === 'octorun.conversation')) {
+    if ((resultPublication || ['Queued', 'Running', 'Waiting'].includes(run.state._tag)) && (run.event.action === 'command' || run.event.name === 'pulld.conversation')) {
       const permission = await authorizeGitHubCommand({ command: { _tag: 'Review', full: false }, actor: run.event.actor, repository: repository.value.fullName, resolvePermission: (name, actor) => client.permission(name, actor) })
       if (permission._tag === 'Err')
         return permission
@@ -263,12 +263,12 @@ export async function createOctorun(options: OctorunServiceOptions) {
   let nextPollAt = 0
 
   const startWorkflow = (event: EventEnvelope, workflow: WorkflowDefinition, repository: ConfiguredRepository, configuration: ConfigurationSource, requestId: string): Result<RunRecord> => runner.start({ event, workflow, policy: repository.policy, configuration, requestId })
-  const commandResponse = (event: EventEnvelope, repository: ConfiguredRepository, body: string): Result<RunRecord> => startWorkflow({ ...event, name: 'octorun.command' }, {
+  const commandResponse = (event: EventEnvelope, repository: ConfiguredRepository, body: string): Result<RunRecord> => startWorkflow({ ...event, name: 'pulld.command' }, {
     version: 1,
     id: 'command-response',
     name: 'Command response',
     on: [],
-    tasks: [{ id: 'respond', uses: 'octorun.respond', with: { body } }],
+    tasks: [{ id: 'respond', uses: 'pulld.respond', with: { body } }],
     concurrency: { mode: 'queue', group: 'target' },
     limits: { maxAttempts: 2, timeoutMs: 15000, maxTokens: 1, maxCostUsd: null, maxDurationMs: 60000 },
   }, repository, { source: 'operator:command-response', sha: 'operator', digest: 'command-response-v1' }, `response:${event.semanticKey}`)
@@ -277,7 +277,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
       if (targetKey(run.event) === targetKey(event) && run.definition.id !== 'command-response')
         return `${run.definition.name}: ${run.state._tag}.\nHead: ${run.event.target._tag === 'PullRequest' ? run.event.target.headSha.slice(0, 12) : 'not applicable'}.\nRun: ${run.id}.`
     }
-    return 'Octorun has no workflow runs here yet.'
+    return 'Pulld has no workflow runs here yet.'
   }
   const help = `Start a comment with \`@${config.handle}\` and one of these commands.\n\n- \`help\`, \`status\`, or \`configuration\`\n- \`review\` or \`review full\`\n- \`run <workflow>\`\n- \`pause\`, \`resume\`, or \`cancel\`\n\nRepair workflows are disabled.`
   const executeCommand = async (event: EventEnvelope, repository: ConfiguredRepository, command: GitHubCommand): Promise<Result<JsonValue>> => {
@@ -320,7 +320,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
         return err({ _tag: 'Configuration', message: 'Repair requires a pull request.' })
       const data = event.data !== null && typeof event.data === 'object' && !Array.isArray(event.data) ? event.data : {}
       const started = startWorkflow(
-        { ...event, name: 'octorun.command', action: 'command', data: { ...data, findingId: command.finding, findingSummary: `Requested repair for finding ${command.finding}`, branch: typeof data.branch === 'string' ? data.branch : `pr-${event.target.number}` } },
+        { ...event, name: 'pulld.command', action: 'command', data: { ...data, findingId: command.finding, findingSummary: `Requested repair for finding ${command.finding}`, branch: typeof data.branch === 'string' ? data.branch : `pr-${event.target.number}` } },
         scopedRepairPreset(),
         repository,
         { source: 'operator:scoped-repair', sha: 'operator', digest: 'scoped-repair-v1' },
@@ -341,7 +341,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
       if (!workflow)
         return err({ _tag: 'Configuration', message: `Workflow is not configured: ${id}.` })
       const data = event.data !== null && typeof event.data === 'object' && !Array.isArray(event.data) ? event.data : {}
-      const started = startWorkflow({ ...event, name: 'octorun.command', action: 'command', data: { ...data, full: command._tag === 'Review' && command.full } }, workflow, repository, selected.value.configuration, `command:${event.semanticKey}`)
+      const started = startWorkflow({ ...event, name: 'pulld.command', action: 'command', data: { ...data, full: command._tag === 'Review' && command.full } }, workflow, repository, selected.value.configuration, `command:${event.semanticKey}`)
       if (started._tag === 'Err')
         return started
       runId = started.value.id
@@ -365,9 +365,9 @@ export async function createOctorun(options: OctorunServiceOptions) {
       return err({ _tag: 'Authorization', message: 'The GitHub event identifies a different repository installation.' })
     const data = githubObject(event.data)
     if (event.name === 'check_run') {
-      if (!githubId(data?.checkId) || typeof data.externalId !== 'string' || !data.externalId.startsWith('octorun:') || !['cancel', 'rerun'].includes(String(data.command)))
-        return err({ _tag: 'Authorization', message: 'The requested check action does not identify an Octorun run.' })
-      const original = store.run(data.externalId.slice('octorun:'.length))
+      if (!githubId(data?.checkId) || typeof data.externalId !== 'string' || !data.externalId.startsWith('pulld:') || !['cancel', 'rerun'].includes(String(data.command)))
+        return err({ _tag: 'Authorization', message: 'The requested check action does not identify a Pulld run.' })
+      const original = store.run(data.externalId.slice('pulld:'.length))
       if (!original || original.event.repository.id !== event.repository.id || original.event.repository.fullName.toLowerCase() !== event.repository.fullName.toLowerCase() || original.event.repository.installationId !== event.repository.installationId || original.event.target._tag !== 'PullRequest' || event.target._tag !== 'PullRequest' || original.event.target.number !== event.target.number || original.event.target.headSha !== event.target.headSha)
         return err({ _tag: 'Authorization', message: 'The requested check run does not match this repository and head.' })
       const headSha = event.target.headSha
@@ -401,7 +401,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
         if (bot._tag === 'Err')
           return bot
         const rootComment = githubObject(root.value)
-        if (rootComment && isOctorunFinding(rootComment, bot.value.id)) {
+        if (rootComment && isPulldFinding(rootComment, bot.value.id)) {
           const permission = await authorizeGitHubCommand({ command: { _tag: 'Review', full: false }, actor: event.actor, repository: event.repository.fullName, resolvePermission: (name, actor) => client.permission(name, actor) })
           if (permission._tag === 'Err')
             return permission
@@ -409,7 +409,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
           if (comments._tag === 'Err')
             return comments
           const history = comments.value.filter(raw => githubObject(raw)?.in_reply_to_id === data.inReplyToId && githubObject(raw)?.id !== data.commentId).slice(-20).map(raw => ({ role: githubObject(githubObject(raw)?.user)?.id === bot.value.id ? 'assistant' : 'user', content: String(githubObject(raw)?.body ?? '').slice(0, 4000) }))
-          const conversation: EventEnvelope = { ...event, name: 'octorun.conversation', data: { commentId: data.inReplyToId, question: data.body.slice(0, 8000), reviewedHeadSha: typeof rootComment.original_commit_id === 'string' ? rootComment.original_commit_id : null, finding: { body: String(rootComment.body ?? '').slice(0, 10000), path: typeof rootComment.path === 'string' ? rootComment.path : null, line: typeof rootComment.line === 'number' ? rootComment.line : null }, history } }
+          const conversation: EventEnvelope = { ...event, name: 'pulld.conversation', data: { commentId: data.inReplyToId, question: data.body.slice(0, 8000), reviewedHeadSha: typeof rootComment.original_commit_id === 'string' ? rootComment.original_commit_id : null, finding: { body: String(rootComment.body ?? '').slice(0, 10000), path: typeof rootComment.path === 'string' ? rootComment.path : null, line: typeof rootComment.line === 'number' ? rootComment.line : null }, history } }
           const started = startWorkflow(conversation, conversationPreset(), repository.value, { source: 'operator:review-conversation', sha: 'operator', digest: 'review-conversation-v1' }, `conversation:${event.semanticKey}`)
           return started._tag === 'Err' ? started : ok({ runId: started.value.id })
         }
@@ -455,7 +455,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
 
   const handleWebhook = async (request: WebhookRequest): Promise<Result<JsonValue>> => {
     if (closed)
-      return err({ _tag: 'Transient', message: 'Octorun is closing.' })
+      return err({ _tag: 'Transient', message: 'Pulld is closing.' })
     if (secrets.value.webhookSecret === null || !verifyWebhookSignature(secrets.value.webhookSecret, request.body, request.signature))
       return err({ _tag: 'Authorization', message: 'Webhook signature did not match.' })
     if (Buffer.byteLength(request.body) > config.limits.bodyBytes || !/^[\w-]{1,128}$/.test(request.deliveryId) || !/^[a-z_]{1,100}$/.test(request.event))
@@ -514,7 +514,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
         : ['Running', 'Waiting'].includes(run.state._tag)
             ? { status: 'in_progress' as const }
             : { status: 'completed' as const, conclusion: run.state._tag === 'Succeeded' ? 'success' as const : run.state._tag === 'Failed' ? run.state.error.message.toLowerCase().includes('timeout') ? 'timed_out' as const : run.state.error._tag === 'Authorization' ? 'action_required' as const : 'failure' as const : run.state._tag === 'Skipped' ? 'skipped' as const : 'cancelled' as const }
-      const effect: PublicationEffect = { _tag: 'Check', repository: run.event.repository.fullName, headSha: run.event.target.headSha, name: `Octorun / ${run.definition.name}`, phase, summary: `${run.definition.name}: ${run.state._tag}.${run.state._tag === 'Failed' ? `\n${run.state.error.message}` : run.state._tag === 'Waiting' ? `\n${run.state.reason}` : ''}` }
+      const effect: PublicationEffect = { _tag: 'Check', repository: run.event.repository.fullName, headSha: run.event.target.headSha, name: `Pulld / ${run.definition.name}`, phase, summary: `${run.definition.name}: ${run.state._tag}.${run.state._tag === 'Failed' ? `\n${run.state.error.message}` : run.state._tag === 'Waiting' ? `\n${run.state.reason}` : ''}` }
       runner.publishSystem(run.id, `check:${digest(effect)}`, effect)
     }
     const cancellation = cancelledOverview(run)
@@ -540,7 +540,7 @@ export async function createOctorun(options: OctorunServiceOptions) {
       return
     for (const delivery of store.pendingDeliveries()) {
       const normalized = await normalizeGitHubWebhook({ client, event: delivery.event, delivery: delivery.id, payload: JSON.parse(delivery.body), now: () => now().getTime(), resolveCheckTarget: async (externalId, headSha) => {
-        const run = store.run(externalId.slice('octorun:'.length))
+        const run = store.run(externalId.slice('pulld:'.length))
         return run?.event.target._tag === 'PullRequest' && run.event.target.headSha === headSha ? run.event.target : null
       } }).catch(() => err({ _tag: 'Transient', message: 'GitHub delivery processing failed. The delivery remains queued.' }))
       let processed: Result<JsonValue> = normalized._tag === 'Err' ? normalized : ok(null)
@@ -802,4 +802,4 @@ export async function createOctorun(options: OctorunServiceOptions) {
   return ok(service)
 }
 
-export type OctorunService = Extract<Awaited<ReturnType<typeof createOctorun>>, { _tag: 'Ok' }>['value']
+export type PulldService = Extract<Awaited<ReturnType<typeof createPulld>>, { _tag: 'Ok' }>['value']

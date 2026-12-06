@@ -115,7 +115,7 @@ export async function startServer(options: ServerOptions): Promise<WebhookServer
       }
       const accepted = await options.handleWebhook({ deliveryId, event, signature, body: text })
       if (accepted._tag === 'Err') {
-        send(accepted.error._tag === 'Authorization' ? 403 : accepted.error._tag === 'Configuration' || accepted.error._tag === 'Permanent' ? 400 : 503, { error: 'Webhook was not accepted. Check the Octorun logs before retrying.' })
+        send(accepted.error._tag === 'Authorization' ? 403 : accepted.error._tag === 'Configuration' || accepted.error._tag === 'Permanent' ? 400 : 503, { error: 'Webhook was not accepted. Check the Pulld logs before retrying.' })
         return
       }
       send(202, { accepted: true })
@@ -123,7 +123,7 @@ export async function startServer(options: ServerOptions): Promise<WebhookServer
     void handle().catch((error: unknown) => {
       options.onError?.(error)
       if (!response.headersSent)
-        send(503, { error: 'Webhook ingestion failed. Retry after checking Octorun.' })
+        send(503, { error: 'Webhook ingestion failed. Retry after checking Pulld.' })
       else
         response.end()
     })

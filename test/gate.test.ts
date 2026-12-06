@@ -7,7 +7,7 @@ import { DEFAULT_REPO_GATE_CONFIG, parseRepoConfig } from '../src/repo-config.ts
 
 const HEAD_SHA = 'a'.repeat(40)
 
-describe('pr gate planner and .octorun.yaml gate/checks config', () => {
+describe('pr gate planner and .pulld.yaml gate/checks config', () => {
   it('skips prose-only pull requests cleanly while keeping protected instruction files gated', () => {
     const prosePlan = planPullRequestReview({
       headSha: HEAD_SHA,
@@ -62,7 +62,7 @@ describe('pr gate planner and .octorun.yaml gate/checks config', () => {
   })
 
   it('triggers Direction and compiled mdream bundle-cpu check when matching paths change', async () => {
-    const exampleYaml = await readFile(resolve(process.cwd(), 'examples/octorun-mdream.yaml'), 'utf8')
+    const exampleYaml = await readFile(resolve(process.cwd(), 'examples/pulld-mdream.yaml'), 'utf8')
     const parsed = parseRepoConfig(exampleYaml)
     expect(parsed._tag).toBe('Ok')
     if (parsed._tag !== 'Ok')
@@ -90,7 +90,7 @@ describe('pr gate planner and .octorun.yaml gate/checks config', () => {
     expect(plan.mergeProofEligible).toBe(true)
   })
 
-  it('rejects unknown check ids, disallowed metrics, and invalid direction modes in .octorun.yaml', () => {
+  it('rejects unknown check ids, disallowed metrics, and invalid direction modes in .pulld.yaml', () => {
     expect(parseRepoConfig('version: 1\nchecks:\n  - id: run-arbitrary-shell\n')._tag).toBe('Err')
     expect(parseRepoConfig('version: 1\nchecks:\n  - id: bundle-cpu\n    metrics: [made-up-metric]\n')._tag).toBe('Err')
     expect(parseRepoConfig('version: 1\ngate:\n  directionMode: invalid\n')._tag).toBe('Err')

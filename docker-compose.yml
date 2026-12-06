@@ -1,16 +1,16 @@
 services:
-  octorun:
+  pulld:
     build: .
     restart: unless-stopped
     ports:
       - '127.0.0.1:3333:3333'
     environment:
-      OCTORUN_GITHUB_PRIVATE_KEY: ${OCTORUN_GITHUB_PRIVATE_KEY:?Set OCTORUN_GITHUB_PRIVATE_KEY}
-      OCTORUN_WEBHOOK_SECRET: ${OCTORUN_WEBHOOK_SECRET:-}
-      OCTORUN_API_KEY: ${OCTORUN_API_KEY:-}
+      PULLD_GITHUB_PRIVATE_KEY: ${PULLD_GITHUB_PRIVATE_KEY:?Set PULLD_GITHUB_PRIVATE_KEY}
+      PULLD_WEBHOOK_SECRET: ${PULLD_WEBHOOK_SECRET:-}
+      PULLD_API_KEY: ${PULLD_API_KEY:-}
     volumes:
-      - ./config:/config/octorun:ro
-      - octorun-state:/state/octorun
+      - ./config:/config/pulld:ro
+      - pulld-state:/state/pulld
     read_only: true
     tmpfs:
       - /tmp
@@ -18,4 +18,4 @@ services:
       - no-new-privileges:true
 
 volumes:
-  octorun-state:
+  pulld-state:

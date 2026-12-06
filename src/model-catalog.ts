@@ -254,7 +254,7 @@ export async function loadModelCatalog(options: LoadModelCatalogOptions = {}): P
   const fetched = await (async (): Promise<Result<ModelCatalog>> => {
     const response = await transport(url, {
       method: 'GET',
-      headers: { 'accept': 'application/json', 'user-agent': 'octorun' },
+      headers: { 'accept': 'application/json', 'user-agent': 'pulld' },
       redirect: 'error',
       credentials: 'omit',
       signal: controller.signal,

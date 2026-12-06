@@ -1,14 +1,14 @@
-import type { AgentProvider, WorkflowDefinition } from '@harlan-zw/octorun'
-import type { OperatorConfig } from '@harlan-zw/octorun/config'
-import type { GitHubClient } from '@harlan-zw/octorun/github'
-import type { ClaudeAuthenticationOptions, ClaudeProviderOptions, OpenAICompatibleConfiguration } from '@harlan-zw/octorun/providers'
-import type { SnapshotReader } from '@harlan-zw/octorun/review'
-import type { ServerOptions } from '@harlan-zw/octorun/server'
-import { adversarialReviewPreset, createOctorun, ok } from '@harlan-zw/octorun'
-import { createGitHubClient } from '@harlan-zw/octorun/github'
-import { checkClaudeAuthentication, createClaudeProvider, createOpenAICompatibleProvider } from '@harlan-zw/octorun/providers'
-import { createReviewTaskTypes } from '@harlan-zw/octorun/review'
-import { startServer } from '@harlan-zw/octorun/server'
+import type { AgentProvider, WorkflowDefinition } from 'pulld'
+import type { OperatorConfig } from 'pulld/config'
+import type { GitHubClient } from 'pulld/github'
+import type { ClaudeAuthenticationOptions, ClaudeProviderOptions, OpenAICompatibleConfiguration } from 'pulld/providers'
+import type { SnapshotReader } from 'pulld/review'
+import type { ServerOptions } from 'pulld/server'
+import { adversarialReviewPreset, createPulld, ok } from 'pulld'
+import { createGitHubClient } from 'pulld/github'
+import { checkClaudeAuthentication, createClaudeProvider, createOpenAICompatibleProvider } from 'pulld/providers'
+import { createReviewTaskTypes } from 'pulld/review'
+import { startServer } from 'pulld/server'
 
 const provider: AgentProvider = {
   id: 'public-type-consumer',
@@ -25,7 +25,7 @@ export function reviewTasks(snapshots: SnapshotReader) {
 }
 
 export function host(config: OperatorConfig) {
-  return createOctorun({ config, provider })
+  return createPulld({ config, provider })
 }
 
 export function github(auth: GitHubClient['auth']) {

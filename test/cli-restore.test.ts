@@ -9,7 +9,7 @@ import { expect, it } from 'vitest'
 const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts')
 
 it.each(['corrupt', 'newer-schema'])('reports safe recovery steps for a %s restore failure', async (kind) => {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-cli-restore-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-cli-restore-'))
   const configPath = join(root, 'config.json')
   const source = join(root, 'backup.sqlite')
   await writeFile(configPath, JSON.stringify({

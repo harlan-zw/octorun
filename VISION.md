@@ -1,6 +1,6 @@
 # Vision
 
-Octorun runs reactive GitHub workflows and pull request reviews using the operator's own agent provider.
+Pulld runs reactive GitHub workflows and pull request reviews using the operator's own agent provider.
 
 Optimize for operator control, strict trust boundaries, and zero vendor lock-in.
 Run cleanly in GitHub Actions, over the Job-Dispatch Relay, or as a durable standalone controller with SQLite state.

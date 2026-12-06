@@ -10,7 +10,7 @@ const event = (id = 'one'): EventEnvelope => ({ id, semanticKey: id, source: 'we
 
 describe('durable workflow storage', () => {
   it('keeps state and SQLite sidecars private inside an existing directory', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-state-permissions-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-state-permissions-'))
     await chmod(directory, 0o755)
     const previousMask = process.umask(0o022)
     const path = join(directory, 'state.sqlite')
@@ -46,7 +46,7 @@ describe('durable workflow storage', () => {
   })
 
   it('persists accepted events and poll cursors across restart', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-store-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-store-'))
     const path = join(directory, 'state.sqlite')
     const first = openStore({ path })
     first.recordEvent(event())
@@ -60,7 +60,7 @@ describe('durable workflow storage', () => {
   })
 
   it('prevents a second controller from opening the same state', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-lock-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-lock-'))
     const path = join(directory, 'state.sqlite')
     const first = openStore({ path })
     expect(() => openStore({ path })).toThrow(/controller|lock/i)
@@ -71,7 +71,7 @@ describe('durable workflow storage', () => {
   })
 
   it('backs up a live database and restores consistent accepted work', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-backup-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-backup-'))
     const path = join(directory, 'state.sqlite')
     const backup = join(directory, 'backup.sqlite')
     const store = openStore({ path })
@@ -126,7 +126,7 @@ describe('durable workflow storage', () => {
   })
 
   it.each(['missing', 'corrupt'])('releases the restore lock after a %s backup fails', async (kind) => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-restore-error-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-restore-error-'))
     const path = join(directory, 'state.sqlite')
     const backup = join(directory, 'backup.sqlite')
     const invalid = join(directory, 'invalid.sqlite')
@@ -145,7 +145,7 @@ describe('durable workflow storage', () => {
   })
 
   it.each(['constructor', 'pragma', 'schema'])('releases state ownership after %s initialization fails', async (stage) => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-initialize-error-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-initialize-error-'))
     const path = join(directory, 'state.sqlite')
     if (stage === 'constructor') {
       await mkdir(path)
@@ -169,7 +169,7 @@ describe('durable workflow storage', () => {
   })
 
   it('refuses restore while another controller owns the destination', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-live-restore-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-live-restore-'))
     const path = join(directory, 'state.sqlite')
     const backup = join(directory, 'backup.sqlite')
     const active = openStore({ path })

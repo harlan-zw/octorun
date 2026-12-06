@@ -1,11 +1,11 @@
-name: Octorun Review
+name: Pulld Review
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: octorun-review-${{ github.event.pull_request.number }}
+  group: pulld-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 permissions:
@@ -27,9 +27,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Run Octorun review
+      - name: Run Pulld review
         uses: ./
         with:
-          relay-url: ${{ vars.OCTORUN_RELAY_URL }}
+          relay-url: ${{ vars.PULLD_RELAY_URL }}
           proof-mode: node-permission
           github-token: ${{ secrets.GITHUB_TOKEN }}

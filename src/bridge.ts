@@ -496,7 +496,7 @@ async function executeConversationJob(
       event: {
         id: `bridge-conversation:${jobId}`,
         source: 'manual',
-        name: 'octorun.conversation',
+        name: 'pulld.conversation',
         action: 'created',
         repository: { id: 1, fullName: payload.repository, installationId: 1 },
         actor: null,
@@ -567,7 +567,7 @@ export function startLocalBridge(options: LocalBridgeOptions): LocalBridge {
   if (typeof options.token !== 'string' || !options.token.trim())
     throw new Error('Configure a non-empty token for the local bridge.')
   const wsUrl = toWorkerWebSocketUrl(options.relayUrl)
-  const workerId = options.workerId?.trim() || `octorun-worker-${randomUUID().slice(0, 8)}`
+  const workerId = options.workerId?.trim() || `pulld-worker-${randomUUID().slice(0, 8)}`
   const maxConcurrency = options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY
   if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 64)
     throw new Error('maxConcurrency must be an integer between 1 and 64.')

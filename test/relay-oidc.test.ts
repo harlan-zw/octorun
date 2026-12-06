@@ -110,9 +110,9 @@ afterEach(() => {
 describe('cloudflare relay GitHub Actions OIDC authentication', () => {
   const HEAD_SHA = 'a'.repeat(40)
   const BASE_SHA = 'b'.repeat(40)
-  const RELAY_ORIGIN = 'https://octorun-relay.example.workers.dev'
+  const RELAY_ORIGIN = 'https://pulld-relay.example.workers.dev'
 
-  function makeReviewBody(repository = 'harlan-zw/octorun') {
+  function makeReviewBody(repository = 'harlan-zw/pulld') {
     return {
       repository,
       pullRequestNumber: 12,
@@ -126,14 +126,14 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     const nowSec = Math.floor(Date.now() / 1000)
     return {
       iss: DEFAULT_GITHUB_OIDC_ISSUER,
-      sub: 'repo:harlan-zw/octorun:pull_request',
+      sub: 'repo:harlan-zw/pulld:pull_request',
       aud: RELAY_ORIGIN,
       exp: nowSec + 300,
       nbf: nowSec - 10,
       iat: nowSec - 10,
-      repository: 'harlan-zw/octorun',
+      repository: 'harlan-zw/pulld',
       repository_owner: 'harlan-zw',
-      job_workflow_ref: 'harlan-zw/octorun/.github/workflows/reusable-review.yml@refs/tags/v0.3.0',
+      job_workflow_ref: 'harlan-zw/pulld/.github/workflows/reusable-review.yml@refs/tags/v0.3.0',
       ...overrides,
     }
   }
@@ -154,7 +154,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     const cache = new Map()
     const policy = {
       allowedOwners: new Set<string>(),
-      allowedRepos: new Set<string>(['harlan-zw/octorun']),
+      allowedRepos: new Set<string>(['harlan-zw/pulld']),
       audience: RELAY_ORIGIN,
       issuer: DEFAULT_GITHUB_OIDC_ISSUER,
       jwksUrl: 'https://token.actions.githubusercontent.com/.well-known/jwks',
@@ -171,7 +171,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     })
     expect(okResult._tag).toBe('Ok')
     if (okResult._tag === 'Ok') {
-      expect(okResult.value.repository).toBe('harlan-zw/octorun')
+      expect(okResult.value.repository).toBe('harlan-zw/pulld')
       expect(okResult.value.owner).toBe('harlan-zw')
     }
     expect(fetchCount).toBe(1)
@@ -252,7 +252,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       expect(redirectResult.error._tag).toBe('JwksUnavailable')
   })
 
-  it('authorizes /v1/jobs/review with OIDC without OCTORUN_CLIENT_TOKEN, binds payload repository, and rejects OIDC on /v1/chat/completions', async () => {
+  it('authorizes /v1/jobs/review with OIDC without PULLD_CLIENT_TOKEN, binds payload repository, and rejects OIDC on /v1/chat/completions', async () => {
     const key = await createRsaTestKey('relay-oidc-key')
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       if (String(url).includes('/.well-known/jwks')) {
@@ -291,8 +291,8 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       getWebSockets: () => sockets,
     }
     const env = {
-      OCTORUN_BRIDGE_SECRET: 'bridge-secret',
-      OCTORUN_OIDC_ALLOWED_REPOS: 'harlan-zw/octorun,harlan-zw/mdream',
+      PULLD_BRIDGE_SECRET: 'bridge-secret',
+      PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld,harlan-zw/mdream',
       WAIT_FOR_WORKER_MS: '50',
       JOB_TIMEOUT_MS: '5000',
       BRIDGE_RELAY: {
@@ -317,7 +317,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     )
     expect(chatRes.status).toBe(401)
 
-    // 2. OIDC JWT for harlan-zw/octorun cannot submit a review job claiming harlan-zw/mdream
+    // 2. OIDC JWT for harlan-zw/pulld cannot submit a review job claiming harlan-zw/mdream
     const spoofRes = await workerHandler.fetch(
       new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
         method: 'POST',
@@ -332,7 +332,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     expect(spoofRes.status).toBe(403)
     expect(sockets[0]!.sent).toHaveLength(0)
 
-    // 3. Matching OIDC JWT dispatches /v1/jobs/review cleanly with zero OCTORUN_CLIENT_TOKEN
+    // 3. Matching OIDC JWT dispatches /v1/jobs/review cleanly with zero PULLD_CLIENT_TOKEN
     const pendingRes = workerHandler.fetch(
       new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
         method: 'POST',
@@ -340,7 +340,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
           'content-type': 'application/json',
           'authorization': `Bearer ${validJwt}`,
         },
-        body: JSON.stringify(makeReviewBody('harlan-zw/octorun')),
+        body: JSON.stringify(makeReviewBody('harlan-zw/pulld')),
       }),
       env as never,
     )

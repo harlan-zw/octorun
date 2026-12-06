@@ -1,9 +1,9 @@
-import type { OctorunService, OperatorConfig } from '../src/index.ts'
+import type { OperatorConfig, PulldService } from '../src/index.ts'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createGitHubClient, createOctorun, ok } from '../src/index.ts'
+import { createGitHubClient, createPulld, ok } from '../src/index.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 const intervalMs = 60_000
@@ -18,7 +18,7 @@ afterEach(async () => {
 })
 
 async function setup(options: { respond: (attempt: number) => Response | Promise<Response>, pollIntervalMs?: number }) {
-  const stateDir = await mkdtemp(join(tmpdir(), 'octorun-polling-'))
+  const stateDir = await mkdtemp(join(tmpdir(), 'pulld-polling-'))
   const requests: number[] = []
   const repository = { id: 10, fullName: 'acme/project', installationId: 20 }
   const config: OperatorConfig = {
@@ -26,7 +26,7 @@ async function setup(options: { respond: (attempt: number) => Response | Promise
     stateDir,
     host: '127.0.0.1',
     port: 0,
-    handle: 'octorun',
+    handle: 'pulld',
     github: { appId: '7', privateKeyEnv: 'APP_KEY', webhookSecretEnv: 'WEBHOOK_SECRET', apiUrl: 'https://api.github.com' },
     provider: { _tag: 'OpenAICompatible', baseUrl: 'https://provider.invalid/v1', model: 'fixture', apiKeyEnv: 'API_KEY', timeoutMs: 1000, maxResponseBytes: 1024, maxInputCharacters: 10000 },
     repositories: [{ ...repository, policy: { enabled: true, capabilities: ['repository:read'], maxConcurrency: 1 }, workflowSource: { _tag: 'Presets', presets: ['change-summary'] } }],
@@ -37,7 +37,7 @@ async function setup(options: { respond: (attempt: number) => Response | Promise
     auth: {
       appId: 7,
       token: async () => ok({ token: 'fixture', expiresAt: new Date(Date.now() + 3600000).toISOString(), installationId: 20 }),
-      identity: async () => ok({ id: 7, slug: 'octorun' }),
+      identity: async () => ok({ id: 7, slug: 'pulld' }),
       invalidate: () => {},
     },
     fetch: async (input) => {
@@ -47,11 +47,11 @@ async function setup(options: { respond: (attempt: number) => Response | Promise
         return options.respond(requests.length)
       }
       if (url.pathname.startsWith('/users/'))
-        return Response.json({ id: 90, login: 'octorun[bot]', type: 'Bot' })
+        return Response.json({ id: 90, login: 'pulld[bot]', type: 'Bot' })
       return Response.json([])
     },
   })
-  const created = await createOctorun({
+  const created = await createPulld({
     config,
     client,
     now: () => new Date(),
@@ -60,7 +60,7 @@ async function setup(options: { respond: (attempt: number) => Response | Promise
   })
   if (created._tag === 'Err')
     throw new Error(created.error.message)
-  const service: OctorunService = created.value
+  const service: PulldService = created.value
   cleanup.push(async () => {
     const closing = service.close()
     await vi.runOnlyPendingTimersAsync()

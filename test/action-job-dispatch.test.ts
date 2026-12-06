@@ -171,7 +171,7 @@ function createCombinedMockFetch(options: {
 
 describe('gitHub Action Job-Dispatch relay mode', () => {
   it.each(['job', 'chat'])('requires a dedicated credential in %s relay mode before network access', async (mode) => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-credential-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-credential-'))
     dirs.push(dir)
     const eventPath = join(dir, 'event.json')
     await writeFile(eventPath, JSON.stringify({ repository: { full_name: 'acme/repo' }, pull_request: { number: 14 } }))
@@ -192,7 +192,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       INPUT_RELAY_URL: 'https://relay.example.net',
       INPUT_RELAY_MODE: mode,
       INPUT_API_KEY: 'fixture-provider',
-      OCTORUN_API_KEY: 'fixture-provider',
+      PULLD_API_KEY: 'fixture-provider',
       INPUT_DRY_RUN: 'true',
     }, { fetch: mock.fetch })
     expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
@@ -219,7 +219,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
   })
 
   it('dispatches the explicit matrix PR using the real schedule event', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-schedule-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-schedule-'))
     dirs.push(dir)
     const eventPath = join(dir, 'schedule.json')
     await writeFile(eventPath, JSON.stringify({ schedule: '0 9 * * 1', repository: { full_name: 'acme/repo' } }))
@@ -231,7 +231,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       GITHUB_EVENT_PATH: eventPath,
       INPUT_PULL_REQUEST_NUMBER: '29',
       INPUT_RELAY_URL: 'https://relay.example.net',
-      OCTORUN_CLIENT_TOKEN: 'fixture-client',
+      PULLD_CLIENT_TOKEN: 'fixture-client',
       INPUT_DRY_RUN: 'true',
     }, { fetch: mock.fetch })
     expect(result._tag).toBe('Ok')
@@ -292,9 +292,9 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       headSha,
       baseSha,
       trustedFiles: {
-        '.octorun.yaml': 'version: 1\ngate:\n  enabled: true\nreview:\n  roles:\n    - security\n',
+        '.pulld.yaml': 'version: 1\ngate:\n  enabled: true\nreview:\n  roles:\n    - security\n',
         'AGENTS.md': 'Keep auth checks strict.',
-        '.octorun/learnings.md': 'Never allow prefix matches without trailing slash.',
+        '.pulld/learnings.md': 'Never allow prefix matches without trailing slash.',
         'VISION.md': 'Strict zero-trust routing.',
       },
       onRelayRequest() {
@@ -311,7 +311,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       repository: 'acme/public-repo',
       pullRequestNumber: 14,
       token: 'ghs_write_token',
-      relayUrl: 'https://octorun-relay.example.workers.dev/v1/',
+      relayUrl: 'https://pulld-relay.example.workers.dev/v1/',
       relayToken: 'oct_client_job_token',
       relayMode: 'job',
       model: 'claude-opus-5-5',
@@ -330,7 +330,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     expect(mock.relayRequests).toHaveLength(1)
     const dispatchReq = mock.relayRequests[0]!
     expect(dispatchReq.method).toBe('POST')
-    expect(dispatchReq.url).toBe('https://octorun-relay.example.workers.dev/v1/jobs/review')
+    expect(dispatchReq.url).toBe('https://pulld-relay.example.workers.dev/v1/jobs/review')
     expect(dispatchReq.auth).toBe('Bearer oct_client_job_token')
 
     const parsedPayload = parseReviewJobRequestPayload(dispatchReq.body)
@@ -368,7 +368,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     const overviewBody = String(overviewPost?.body?.body ?? '')
     expect(overviewBody).toContain('### Adversarial review\n\n1 finding to address.')
     expect(overviewBody).toContain(`Commit \`${headSha.slice(0, 12)}\`. Compared with the base branch.`)
-    expect(overviewBody).toContain('For a full review, mention Octorun in a comment followed by `review full`. Reply to a review comment to ask about that finding.')
+    expect(overviewBody).toContain('For a full review, mention Pulld in a comment followed by `review full`. Reply to a review comment to ask about that finding.')
     expect(overviewBody).toContain(overviewMarker('review'))
 
     const reviewPost = writes.find(req => req.path === '/repos/acme/public-repo/pulls/14/reviews')
@@ -422,7 +422,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       repository: 'acme/retry-repo',
       pullRequestNumber: 9,
       token: 'ghs_write',
-      relayUrl: 'https://octorun-relay.example.workers.dev',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
       relayToken: 'oct_client_token',
       relayMode: 'job',
       postToGitHub: false,
@@ -451,7 +451,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       repository: 'acme/retry-repo',
       pullRequestNumber: 9,
       token: 'ghs_write',
-      relayUrl: 'https://octorun-relay.example.workers.dev',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
       relayToken: 'oct_client_token',
       relayMode: 'job',
       postToGitHub: false,
@@ -488,7 +488,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       repository: 'acme/public-repo',
       pullRequestNumber: 14,
       token: 'ghs_write',
-      relayUrl: 'https://octorun-relay.example.workers.dev',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
       relayToken: 'oct_client_token',
       relayMode: 'job',
       fetch: badHeadMock.fetch,
@@ -521,7 +521,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       repository: 'acme/public-repo',
       pullRequestNumber: 14,
       token: 'ghs_write',
-      relayUrl: 'https://octorun-relay.example.workers.dev',
+      relayUrl: 'https://pulld-relay.example.workers.dev',
       relayToken: 'oct_client_token',
       relayMode: 'job',
       fetch: badRepoMock.fetch,
@@ -536,10 +536,10 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
   })
 
   it('defaults runActionFromEnv to relayMode job, writes fork-safe dry-run artifact, and preserves chat and claude modes', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-job-dispatch-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-job-dispatch-'))
     dirs.push(dir)
     const eventPath = join(dir, 'event.json')
-    const artifactPath = join(dir, 'artifacts', 'octorun-review.json')
+    const artifactPath = join(dir, 'artifacts', 'pulld-review.json')
     const headSha = 'e'.repeat(40)
     const baseSha = 'f'.repeat(40)
     const report = buildActionableReport(headSha, baseSha)
@@ -566,8 +566,8 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     const stage1 = await runActionFromEnv({
       GITHUB_TOKEN: 'ghs_readonly',
       GITHUB_EVENT_PATH: eventPath,
-      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
-      OCTORUN_CLIENT_TOKEN: 'oct_env_client_token',
+      INPUT_RELAY_URL: 'https://pulld-relay.example.workers.dev',
+      PULLD_CLIENT_TOKEN: 'oct_env_client_token',
       INPUT_DRY_RUN: 'true',
       INPUT_OUTPUT_FILE: artifactPath,
       INPUT_FAIL_ON_ACTIONABLE: 'true',
@@ -581,7 +581,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     expect(stage1.value.shouldFail).toBe(true)
     expect(stage1.value.outputFile).toBe(artifactPath)
     expect(stage1Mock.relayRequests).toHaveLength(1)
-    expect(stage1Mock.relayRequests[0]!.url).toBe('https://octorun-relay.example.workers.dev/v1/jobs/review')
+    expect(stage1Mock.relayRequests[0]!.url).toBe('https://pulld-relay.example.workers.dev/v1/jobs/review')
     expect(stage1Mock.githubRequests.filter(req => req.method !== 'GET')).toHaveLength(0)
 
     const artifact = parseActionArtifact(JSON.parse(await readFile(artifactPath, 'utf8')))
@@ -631,16 +631,16 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     const chatRun = await runActionFromEnv({
       GITHUB_TOKEN: 'ghs_readonly',
       GITHUB_EVENT_PATH: eventPath,
-      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_RELAY_URL: 'https://pulld-relay.example.workers.dev',
       INPUT_RELAY_MODE: 'chat',
       INPUT_API_KEY: 'sk-provider-secret-must-not-leak',
-      OCTORUN_CLIENT_TOKEN: 'oct_chat_token',
+      PULLD_CLIENT_TOKEN: 'oct_chat_token',
       INPUT_DRY_RUN: 'true',
     }, { fetch: chatMock.fetch })
 
     expect(chatRun._tag).toBe('Ok')
     expect(chatMock.relayRequests.length).toBeGreaterThanOrEqual(1)
-    expect(chatMock.relayRequests.every(req => req.url === 'https://octorun-relay.example.workers.dev/v1/chat/completions')).toBe(true)
+    expect(chatMock.relayRequests.every(req => req.url === 'https://pulld-relay.example.workers.dev/v1/chat/completions')).toBe(true)
     expect(chatMock.relayRequests.every(req => req.auth === 'Bearer oct_chat_token')).toBe(true)
 
     const jobTokenMock = createCombinedMockFetch({
@@ -658,9 +658,9 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     const jobRun = await runActionFromEnv({
       GITHUB_TOKEN: 'ghs_readonly',
       GITHUB_EVENT_PATH: eventPath,
-      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_RELAY_URL: 'https://pulld-relay.example.workers.dev',
       INPUT_API_KEY: 'sk-provider-secret-must-not-leak',
-      OCTORUN_CLIENT_TOKEN: 'oct_job_token',
+      PULLD_CLIENT_TOKEN: 'oct_job_token',
       INPUT_DRY_RUN: 'true',
     }, { fetch: jobTokenMock.fetch })
     expect(jobRun._tag).toBe('Ok')
@@ -671,7 +671,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     const missingToken = await runActionFromEnv({
       GITHUB_TOKEN: 'ghs_readonly',
       GITHUB_EVENT_PATH: eventPath,
-      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_RELAY_URL: 'https://pulld-relay.example.workers.dev',
     })
     expect(missingToken._tag).toBe('Err')
     if (missingToken._tag === 'Err')
@@ -680,9 +680,9 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     const badMode = await runActionFromEnv({
       GITHUB_TOKEN: 'ghs_readonly',
       GITHUB_EVENT_PATH: eventPath,
-      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_RELAY_URL: 'https://pulld-relay.example.workers.dev',
       INPUT_RELAY_MODE: 'invalid',
-      OCTORUN_CLIENT_TOKEN: 'oct_token',
+      PULLD_CLIENT_TOKEN: 'oct_token',
     })
     expect(badMode._tag).toBe('Err')
     if (badMode._tag === 'Err')
@@ -697,14 +697,14 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     expect(claudeProvider._tag).toBe('Ok')
   })
 
-  it('acquires GitHub Actions OIDC JWT automatically when OCTORUN_CLIENT_TOKEN is unset and executes runner-side proofs', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-action-oidc-proof-'))
+  it('acquires GitHub Actions OIDC JWT automatically when PULLD_CLIENT_TOKEN is unset and executes runner-side proofs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-action-oidc-proof-'))
     dirs.push(dir)
     const eventPath = join(dir, 'event.json')
     const headSha = '7'.repeat(40)
     const baseSha = '8'.repeat(40)
     await writeFile(eventPath, JSON.stringify({
-      repository: { full_name: 'harlan-zw/octorun' },
+      repository: { full_name: 'harlan-zw/pulld' },
       pull_request: { number: 33, head: { sha: headSha }, base: { sha: baseSha } },
     }))
     await writeFile(join(dir, 'auth.ts'), 'export function allow(path: string) { return path.startsWith("/public") }\n')
@@ -712,7 +712,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     const oidcRequests: Array<{ url: string, auth: string | null }> = []
     const relayPayloads: Array<Record<string, unknown>> = []
     const mock = createCombinedMockFetch({
-      repository: 'harlan-zw/octorun',
+      repository: 'harlan-zw/pulld',
       pullRequestNumber: 33,
       headSha,
       baseSha,
@@ -728,7 +728,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
           relayPayloads.push(req.body)
         return new Response(JSON.stringify({
           ok: true,
-          repository: 'harlan-zw/octorun',
+          repository: 'harlan-zw/pulld',
           pullRequestNumber: 33,
           report: buildActionableReport(headSha, baseSha),
           proofScript: 'import { readFileSync } from "node:fs"; const src = readFileSync("auth.ts", "utf8"); if (!src.includes("startsWith")) process.exit(1);',
@@ -744,7 +744,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       GITHUB_EVENT_PATH: eventPath,
       GITHUB_EVENT_NAME: 'pull_request',
       GITHUB_WORKSPACE: dir,
-      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_RELAY_URL: 'https://pulld-relay.example.workers.dev',
       INPUT_PROOF_MODE: 'node-permission',
       INPUT_DRY_RUN: 'true',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'https://vstoken.actions.githubusercontent.com/oidc?api-version=2.0',
@@ -754,7 +754,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
     expect(result._tag).toBe('Ok')
     expect(oidcRequests).toHaveLength(1)
     expect(oidcRequests[0]?.auth).toBe('Bearer actions-request-token')
-    expect(new URL(oidcRequests[0]!.url).searchParams.get('audience')).toBe('https://octorun-relay.example.workers.dev')
+    expect(new URL(oidcRequests[0]!.url).searchParams.get('audience')).toBe('https://pulld-relay.example.workers.dev')
     expect(relayPayloads).toHaveLength(1)
     expect(relayPayloads[0]?.proofEnabled).toBe(true)
     expect(mock.relayRequests.at(-1)?.auth).toBe('Bearer hdr.payload.sig')
@@ -785,7 +785,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       fingerprints: [baseReport.fingerprints[0]!, secondFingerprint],
     }
     const multiMock = createCombinedMockFetch({
-      repository: 'harlan-zw/octorun',
+      repository: 'harlan-zw/pulld',
       pullRequestNumber: 33,
       headSha,
       baseSha,
@@ -798,7 +798,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
         }
         return new Response(JSON.stringify({
           ok: true,
-          repository: 'harlan-zw/octorun',
+          repository: 'harlan-zw/pulld',
           pullRequestNumber: 33,
           report: multiReport,
           proofScript: 'import { readFileSync } from "node:fs"; readFileSync("auth.ts", "utf8");',
@@ -813,7 +813,7 @@ describe('gitHub Action Job-Dispatch relay mode', () => {
       GITHUB_EVENT_PATH: eventPath,
       GITHUB_EVENT_NAME: 'pull_request',
       GITHUB_WORKSPACE: dir,
-      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_RELAY_URL: 'https://pulld-relay.example.workers.dev',
       INPUT_PROOF_MODE: 'node-permission',
       INPUT_DRY_RUN: 'true',
       ACTIONS_ID_TOKEN_REQUEST_URL: 'https://vstoken.actions.githubusercontent.com/oidc?api-version=2.0',

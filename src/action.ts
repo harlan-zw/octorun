@@ -10,7 +10,7 @@ import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { githubId, githubObject, parseRepositoryName } from './github-auth.ts'
 import { authorizeGitHubCommand, parseGitHubCommand } from './github-commands.ts'
-import { createGitHubPublisher, isOctorunFinding, overviewMarker, publicationMarker } from './github-publication.ts'
+import { createGitHubPublisher, isPulldFinding, overviewMarker, publicationMarker } from './github-publication.ts'
 import { createGitHubClient, createGitHubSnapshotReader, githubRepositoryPath, parseGitHubActor } from './github.ts'
 import { loadTrustedProjectValues } from './project-values.ts'
 import { createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, resolveProviderModel } from './providers.ts'
@@ -221,14 +221,14 @@ async function readBoundedResponseText(response: Response, maxBytes: number): Pr
     await response.body?.cancel().catch(() => {
       // Discarding an oversized relay response body; cancel errors do not replace the size error.
     })
-    return err({ _tag: 'Permanent', message: 'Octorun relay response exceeded the 2 MiB size limit.' })
+    return err({ _tag: 'Permanent', message: 'Pulld relay response exceeded the 2 MiB size limit.' })
   }
   if (!response.body) {
-    const text = await response.text().then(ok, () => err({ _tag: 'Transient' as const, message: 'Failed to read response from the Octorun relay.' }))
+    const text = await response.text().then(ok, () => err({ _tag: 'Transient' as const, message: 'Failed to read response from the Pulld relay.' }))
     if (text._tag === 'Err')
       return text
     if (Buffer.byteLength(text.value, 'utf8') > maxBytes)
-      return err({ _tag: 'Permanent', message: 'Octorun relay response exceeded the 2 MiB size limit.' })
+      return err({ _tag: 'Permanent', message: 'Pulld relay response exceeded the 2 MiB size limit.' })
     return text
   }
   const reader = response.body.getReader()
@@ -244,20 +244,20 @@ async function readBoundedResponseText(response: Response, maxBytes: number): Pr
         await reader.cancel().catch(() => {
           // Stream cancellation after detecting an oversized relay response.
         })
-        return err({ _tag: 'Permanent', message: 'Octorun relay response exceeded the 2 MiB size limit.' })
+        return err({ _tag: 'Permanent', message: 'Pulld relay response exceeded the 2 MiB size limit.' })
       }
       chunks.push(next.value)
     }
   }
   catch {
-    return err({ _tag: 'Transient', message: 'Failed to read response from the Octorun relay.' })
+    return err({ _tag: 'Transient', message: 'Failed to read response from the Pulld relay.' })
   }
   const decoder = new TextDecoder('utf-8', { fatal: true })
   try {
     return ok(decoder.decode(Buffer.concat(chunks)))
   }
   catch {
-    return err({ _tag: 'Permanent', message: 'Octorun relay returned invalid UTF-8.' })
+    return err({ _tag: 'Permanent', message: 'Pulld relay returned invalid UTF-8.' })
   }
 }
 
@@ -299,7 +299,7 @@ export async function requestGitHubOidcToken(options: {
       headers: {
         'authorization': `Bearer ${options.requestToken}`,
         'accept': 'application/json',
-        'user-agent': 'octorun',
+        'user-agent': 'pulld',
       },
       signal: AbortSignal.timeout(OIDC_REQUEST_TIMEOUT_MS),
       redirect: 'error',
@@ -342,14 +342,14 @@ async function resolveRelayJobToken(options: {
   env: NodeJS.ProcessEnv
   fetch: typeof globalThis.fetch
 }): Promise<Result<string>> {
-  const staticToken = firstNonEmpty(options.explicitToken, options.env.OCTORUN_CLIENT_TOKEN)
+  const staticToken = firstNonEmpty(options.explicitToken, options.env.PULLD_CLIENT_TOKEN)
   if (staticToken)
     return ok(staticToken)
 
   const oidcRequestUrl = firstNonEmpty(options.env.ACTIONS_ID_TOKEN_REQUEST_URL)
   const oidcRequestToken = firstNonEmpty(options.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN)
   if (oidcRequestUrl && oidcRequestToken) {
-    const audience = resolveOidcAudience(options.relayUrl, firstNonEmpty(options.env.INPUT_OIDC_AUDIENCE, options.env.OCTORUN_OIDC_AUDIENCE) || undefined)
+    const audience = resolveOidcAudience(options.relayUrl, firstNonEmpty(options.env.INPUT_OIDC_AUDIENCE, options.env.PULLD_OIDC_AUDIENCE) || undefined)
     if (audience._tag === 'Err')
       return audience
     return requestGitHubOidcToken({
@@ -362,7 +362,7 @@ async function resolveRelayJobToken(options: {
 
   return err({
     _tag: 'Configuration',
-    message: 'Octorun relay job dispatch requires GitHub Actions OIDC (permissions: id-token: write) or OCTORUN_CLIENT_TOKEN.',
+    message: 'Pulld relay job dispatch requires GitHub Actions OIDC (permissions: id-token: write) or PULLD_CLIENT_TOKEN.',
   })
 }
 
@@ -382,14 +382,14 @@ async function dispatchReviewJob(options: {
           'authorization': `Bearer ${options.relayToken}`,
           'content-type': 'application/json',
           'accept': 'application/json',
-          'user-agent': 'octorun',
+          'user-agent': 'pulld',
         },
         body: JSON.stringify(options.payload),
         signal: AbortSignal.timeout(JOB_DISPATCH_TIMEOUT_MS),
         redirect: 'error',
       }))
       .then(ok)
-      .catch(() => err({ _tag: 'Transient' as const, message: 'Failed to reach the Octorun relay for review job dispatch.' }))
+      .catch(() => err({ _tag: 'Transient' as const, message: 'Failed to reach the Pulld relay for review job dispatch.' }))
 
     if (response._tag === 'Err')
       return response
@@ -402,7 +402,7 @@ async function dispatchReviewJob(options: {
       })
       const remainingBudgetMs = MAX_JOB_DISPATCH_RETRY_WAIT_MS - totalWaitedMs
       if (remainingBudgetMs <= 0)
-        return err({ _tag: 'Transient', message: 'Octorun relay remained unavailable (HTTP 503) after retry budget was exhausted.' })
+        return err({ _tag: 'Transient', message: 'Pulld relay remained unavailable (HTTP 503) after retry budget was exhausted.' })
       const waitMs = Math.min(retryAfterMs, remainingBudgetMs)
       totalWaitedMs += waitMs
       if (waitMs > 0)
@@ -426,19 +426,19 @@ async function dispatchReviewJob(options: {
     if (!res.ok) {
       const detail = extractRelayErrorMessage(decoded)
       if (res.status === 401 || res.status === 403)
-        return err({ _tag: 'Authorization', message: detail ?? `Octorun relay rejected the client token (HTTP ${res.status}).` })
+        return err({ _tag: 'Authorization', message: detail ?? `Pulld relay rejected the client token (HTTP ${res.status}).` })
       if (res.status === 400 || res.status === 422)
-        return err({ _tag: 'Configuration', message: detail ?? `Octorun relay rejected the review job payload (HTTP ${res.status}).` })
+        return err({ _tag: 'Configuration', message: detail ?? `Pulld relay rejected the review job payload (HTTP ${res.status}).` })
       if (res.status === 429)
-        return err({ _tag: 'Capacity', message: detail ?? 'Octorun relay reached capacity (HTTP 429).' })
+        return err({ _tag: 'Capacity', message: detail ?? 'Pulld relay reached capacity (HTTP 429).' })
       if (res.status === 502 || res.status === 503 || res.status === 504)
-        return err({ _tag: 'Transient', message: detail ?? `Octorun relay could not complete the review job (HTTP ${res.status}).` })
-      return err({ _tag: 'Permanent', message: detail ?? `Octorun relay returned HTTP ${res.status}.` })
+        return err({ _tag: 'Transient', message: detail ?? `Pulld relay could not complete the review job (HTTP ${res.status}).` })
+      return err({ _tag: 'Permanent', message: detail ?? `Pulld relay returned HTTP ${res.status}.` })
     }
 
     if (!isRecord(decoded) || decoded.ok !== true) {
       const detail = extractRelayErrorMessage(decoded)
-      return err({ _tag: 'Permanent', message: detail ?? 'Octorun relay returned an invalid review job response.' })
+      return err({ _tag: 'Permanent', message: detail ?? 'Pulld relay returned an invalid review job response.' })
     }
 
     if (decoded.repository !== undefined) {
@@ -473,7 +473,7 @@ async function dispatchReviewJob(options: {
     })
   }
 
-  return err({ _tag: 'Transient', message: 'Octorun relay remained unavailable (HTTP 503) after retries.' })
+  return err({ _tag: 'Transient', message: 'Pulld relay remained unavailable (HTTP 503) after retries.' })
 }
 
 async function dispatchConversationJob(options: {
@@ -492,14 +492,14 @@ async function dispatchConversationJob(options: {
           'authorization': `Bearer ${options.relayToken}`,
           'content-type': 'application/json',
           'accept': 'application/json',
-          'user-agent': 'octorun',
+          'user-agent': 'pulld',
         },
         body: JSON.stringify(options.payload),
         signal: AbortSignal.timeout(JOB_DISPATCH_TIMEOUT_MS),
         redirect: 'error',
       }))
       .then(ok)
-      .catch(() => err({ _tag: 'Transient' as const, message: 'Failed to reach the Octorun relay for conversation job dispatch.' }))
+      .catch(() => err({ _tag: 'Transient' as const, message: 'Failed to reach the Pulld relay for conversation job dispatch.' }))
 
     if (response._tag === 'Err')
       return response
@@ -512,7 +512,7 @@ async function dispatchConversationJob(options: {
       })
       const remainingBudgetMs = MAX_JOB_DISPATCH_RETRY_WAIT_MS - totalWaitedMs
       if (remainingBudgetMs <= 0)
-        return err({ _tag: 'Transient', message: 'Octorun relay remained unavailable (HTTP 503) after retry budget was exhausted.' })
+        return err({ _tag: 'Transient', message: 'Pulld relay remained unavailable (HTTP 503) after retry budget was exhausted.' })
       const waitMs = Math.min(retryAfterMs, remainingBudgetMs)
       totalWaitedMs += waitMs
       if (waitMs > 0)
@@ -536,19 +536,19 @@ async function dispatchConversationJob(options: {
     if (!res.ok) {
       const detail = extractRelayErrorMessage(decoded)
       if (res.status === 401 || res.status === 403)
-        return err({ _tag: 'Authorization', message: detail ?? `Octorun relay rejected the client token (HTTP ${res.status}).` })
+        return err({ _tag: 'Authorization', message: detail ?? `Pulld relay rejected the client token (HTTP ${res.status}).` })
       if (res.status === 400 || res.status === 422)
-        return err({ _tag: 'Configuration', message: detail ?? `Octorun relay rejected the conversation job payload (HTTP ${res.status}).` })
+        return err({ _tag: 'Configuration', message: detail ?? `Pulld relay rejected the conversation job payload (HTTP ${res.status}).` })
       if (res.status === 429)
-        return err({ _tag: 'Capacity', message: detail ?? 'Octorun relay reached capacity (HTTP 429).' })
+        return err({ _tag: 'Capacity', message: detail ?? 'Pulld relay reached capacity (HTTP 429).' })
       if (res.status === 502 || res.status === 503 || res.status === 504)
-        return err({ _tag: 'Transient', message: detail ?? `Octorun relay could not complete the conversation job (HTTP ${res.status}).` })
-      return err({ _tag: 'Permanent', message: detail ?? `Octorun relay returned HTTP ${res.status}.` })
+        return err({ _tag: 'Transient', message: detail ?? `Pulld relay could not complete the conversation job (HTTP ${res.status}).` })
+      return err({ _tag: 'Permanent', message: detail ?? `Pulld relay returned HTTP ${res.status}.` })
     }
 
     if (!isRecord(decoded) || decoded.ok !== true) {
       const detail = extractRelayErrorMessage(decoded)
-      return err({ _tag: 'Permanent', message: detail ?? 'Octorun relay returned an invalid conversation job response.' })
+      return err({ _tag: 'Permanent', message: detail ?? 'Pulld relay returned an invalid conversation job response.' })
     }
 
     if (decoded.repository !== undefined) {
@@ -563,12 +563,12 @@ async function dispatchConversationJob(options: {
       return err({ _tag: 'Authorization', message: 'Relay conversation response baseSha does not match the pull request base commit.' })
 
     if (typeof decoded.reply !== 'string' || !decoded.reply.trim() || decoded.reply.length > 12_000)
-      return err({ _tag: 'Permanent', message: 'Octorun relay returned an empty or excessive thread reply.' })
+      return err({ _tag: 'Permanent', message: 'Pulld relay returned an empty or excessive thread reply.' })
 
     return ok(decoded.reply)
   }
 
-  return err({ _tag: 'Transient', message: 'Octorun relay remained unavailable (HTTP 503) after retries.' })
+  return err({ _tag: 'Transient', message: 'Pulld relay remained unavailable (HTTP 503) after retries.' })
 }
 
 async function publishDirectEffect(options: {
@@ -636,7 +636,7 @@ async function publishDirectEffect(options: {
       event: {
         id: options.eventId,
         source: 'manual',
-        name: 'octorun.action',
+        name: 'pulld.action',
         action: 'publish',
         repository: options.repository,
         actor: options.actor,
@@ -935,7 +935,7 @@ export async function publishActionArtifact(options: PublishActionArtifactOption
  * Stateless single-shot GitHub Action runner.
  *
  * Uses the checked-out workspace on disk for Tier 1 read/search tools and optional Tier 2 proof,
- * runs the full adversarial review preset (or dispatches one verified review job over an Octorun relay),
+ * runs the full adversarial review preset (or dispatches one verified review job over a Pulld relay),
  * and optionally publishes comments via GITHUB_TOKEN.
  */
 export async function runGitHubAction(options: GitHubActionOptions): Promise<Result<GitHubActionReviewOutcome>> {
@@ -948,7 +948,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
   if (isJobDispatch) {
     relayToken = options.relayToken?.trim()
     if (!relayToken)
-      return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires a client token (relayToken).' })
+      return err({ _tag: 'Configuration', message: 'Pulld relay job dispatch requires a client token (relayToken).' })
     const resolvedUrl = resolveRelayJobUrl(options.relayUrl!)
     if (resolvedUrl._tag === 'Err')
       return resolvedUrl
@@ -974,7 +974,7 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
 
   const repoMetadata = await client.repository(options.repository)
   const defaultSha = repoMetadata._tag === 'Ok'
-    ? await client.readWorkflow(options.repository, '.octorun.yaml').then(res => res._tag === 'Ok' ? res.value.sha : snapshot.value.baseSha)
+    ? await client.readWorkflow(options.repository, '.pulld.yaml').then(res => res._tag === 'Ok' ? res.value.sha : snapshot.value.baseSha)
     : snapshot.value.baseSha
   const loadedRepo = await loadTrustedRepoContext(path => client.readFile(options.repository, path, defaultSha))
   if (loadedRepo._tag === 'Err')
@@ -1220,9 +1220,9 @@ export async function runGitHubAction(options: GitHubActionOptions): Promise<Res
 
 /** Resolves an AgentProvider directly from GitHub Action environment variables. */
 export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, dependencies?: ProviderDependencies): Result<AgentProvider> {
-  const kind = firstNonEmpty(env.INPUT_PROVIDER, env.OCTORUN_PROVIDER, 'http').toLowerCase()
+  const kind = firstNonEmpty(env.INPUT_PROVIDER, env.PULLD_PROVIDER, 'http').toLowerCase()
   const inputModel = firstNonEmpty(env.INPUT_MODEL)
-  const modelTier = firstNonEmpty(env.INPUT_MODEL_TIER, env.OCTORUN_MODEL_TIER) || undefined
+  const modelTier = firstNonEmpty(env.INPUT_MODEL_TIER, env.PULLD_MODEL_TIER) || undefined
   if (kind === 'claude') {
     const resolvedModel = resolveProviderModel('claude', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
     if (resolvedModel._tag === 'Err')
@@ -1242,9 +1242,9 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
     }))
   }
   if (kind === 'acp') {
-    const command = firstNonEmpty(env.INPUT_COMMAND, env.OCTORUN_ACP_COMMAND)
+    const command = firstNonEmpty(env.INPUT_COMMAND, env.PULLD_ACP_COMMAND)
     if (!command)
-      return err({ _tag: 'Configuration', message: 'ACP provider in GitHub Action requires INPUT_COMMAND or OCTORUN_ACP_COMMAND.' })
+      return err({ _tag: 'Configuration', message: 'ACP provider in GitHub Action requires INPUT_COMMAND or PULLD_ACP_COMMAND.' })
     const resolvedModel = resolveProviderModel('acp', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
     if (resolvedModel._tag === 'Err')
       return resolvedModel
@@ -1252,23 +1252,23 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
     const args = rawArgs ? rawArgs.split(/\s+/) : []
     return ok(createAcpProvider({ command, args, ...(resolvedModel.value ? { model: resolvedModel.value } : {}), allowTools: true, readOnly: true, env }))
   }
-  const relayUrl = firstNonEmpty(env.INPUT_RELAY_URL, env.OCTORUN_RELAY_URL)
-  const relayClientToken = firstNonEmpty(env.OCTORUN_CLIENT_TOKEN)
-  const explicitHttpApiKey = firstNonEmpty(env.INPUT_API_KEY, env.OCTORUN_API_KEY)
+  const relayUrl = firstNonEmpty(env.INPUT_RELAY_URL, env.PULLD_RELAY_URL)
+  const relayClientToken = firstNonEmpty(env.PULLD_CLIENT_TOKEN)
+  const explicitHttpApiKey = firstNonEmpty(env.INPUT_API_KEY, env.PULLD_API_KEY)
   if (!relayUrl && relayClientToken && !explicitHttpApiKey) {
     return err({
       _tag: 'Configuration',
-      message: 'OCTORUN_CLIENT_TOKEN is set without OCTORUN_RELAY_URL. Set relay-url or OCTORUN_RELAY_URL for relay mode, or pass an explicit api-key / OCTORUN_API_KEY for direct HTTP mode.',
+      message: 'PULLD_CLIENT_TOKEN is set without PULLD_RELAY_URL. Set relay-url or PULLD_RELAY_URL for relay mode, or pass an explicit api-key / PULLD_API_KEY for direct HTTP mode.',
     })
   }
   const baseUrl = relayUrl
     ? normalizeRelayBaseUrl(relayUrl)
-    : firstNonEmpty(env.INPUT_BASE_URL, env.OCTORUN_BASE_URL, 'https://api.openai.com/v1')
+    : firstNonEmpty(env.INPUT_BASE_URL, env.PULLD_BASE_URL, 'https://api.openai.com/v1')
   const apiKey = relayUrl
     ? relayClientToken
     : firstNonEmpty(explicitHttpApiKey, env.OPENAI_API_KEY)
   const resolvedHttpModel = relayUrl
-    ? ok(firstNonEmpty(inputModel, env.OCTORUN_MODEL) || 'default')
+    ? ok(firstNonEmpty(inputModel, env.PULLD_MODEL) || 'default')
     : resolveProviderModel('http', { ...(inputModel ? { model: inputModel } : {}), ...(modelTier ? { tier: modelTier } : {}), env })
   if (resolvedHttpModel._tag === 'Err')
     return resolvedHttpModel
@@ -1277,8 +1277,8 @@ export function providerFromActionEnv(env: NodeJS.ProcessEnv = process.env, depe
     return err({
       _tag: 'Configuration',
       message: relayUrl
-        ? 'Octorun relay provider requires OCTORUN_CLIENT_TOKEN.'
-        : 'HTTP provider requires an API key (INPUT_API_KEY or OCTORUN_API_KEY).',
+        ? 'Pulld relay provider requires PULLD_CLIENT_TOKEN.'
+        : 'HTTP provider requires an API key (INPUT_API_KEY or PULLD_API_KEY).',
     })
   }
   return createOpenAICompatibleProvider({ baseUrl, model: effectiveModel, apiKey }, dependencies)
@@ -1336,7 +1336,7 @@ function formatActionHelpComment(handle: string): string {
     '- `review full`: run a full pull request review',
     '- `help`: show available commands',
     '',
-    'Reply to an Octorun review comment to ask about that finding.',
+    'Reply to a Pulld review comment to ask about that finding.',
   ].join('\n')
 }
 
@@ -1404,7 +1404,7 @@ async function runConversationAction(options: {
 
   const repoMetadata = await client.repository(repository)
   const defaultSha = repoMetadata._tag === 'Ok'
-    ? await client.readWorkflow(repository, '.octorun.yaml').then(res => res._tag === 'Ok' ? res.value.sha : snapshot.value.baseSha)
+    ? await client.readWorkflow(repository, '.pulld.yaml').then(res => res._tag === 'Ok' ? res.value.sha : snapshot.value.baseSha)
     : snapshot.value.baseSha
   const loadedRepo = await loadTrustedRepoContext(path => client.readFile(repository, path, defaultSha))
   if (loadedRepo._tag === 'Err')
@@ -1420,7 +1420,7 @@ async function runConversationAction(options: {
   if (options.relayUrl && options.relayMode === 'job') {
     const relayToken = options.relayToken?.trim()
     if (!relayToken)
-      return err({ _tag: 'Configuration', message: 'Octorun relay job dispatch requires OCTORUN_CLIENT_TOKEN.' })
+      return err({ _tag: 'Configuration', message: 'Pulld relay job dispatch requires PULLD_CLIENT_TOKEN.' })
     const jobUrl = resolveRelayJobUrl(options.relayUrl, 'conversation')
     if (jobUrl._tag === 'Err')
       return jobUrl
@@ -1545,7 +1545,7 @@ async function runConversationAction(options: {
       event: {
         id: `action-conversation:${replyCommentId ?? rootId}`,
         source: 'manual',
-        name: 'octorun.conversation',
+        name: 'pulld.conversation',
         action: 'created',
         repository: snapshot.value.repository,
         actor,
@@ -1591,7 +1591,7 @@ export async function runActionFromEnv(
 ): Promise<Result<GitHubActionOutcome>> {
   const token = firstNonEmpty(env.GITHUB_TOKEN, env.INPUT_GITHUB_TOKEN)
   if (!token)
-    return err({ _tag: 'Configuration', message: 'octorun action requires GITHUB_TOKEN.' })
+    return err({ _tag: 'Configuration', message: 'pulld action requires GITHUB_TOKEN.' })
 
   const apiUrl = firstNonEmpty(env.GITHUB_API_URL) || undefined
   const publishFile = firstNonEmpty(overrides.publishFile, env.INPUT_PUBLISH_FILE) || undefined
@@ -1612,7 +1612,7 @@ export async function runActionFromEnv(
 
   const eventPath = firstNonEmpty(env.GITHUB_EVENT_PATH)
   if (!eventPath)
-    return err({ _tag: 'Configuration', message: 'octorun action requires GITHUB_TOKEN and GITHUB_EVENT_PATH.' })
+    return err({ _tag: 'Configuration', message: 'pulld action requires GITHUB_TOKEN and GITHUB_EVENT_PATH.' })
 
   const rawEvent = await readRawGitHubActionEvent(eventPath)
   if (rawEvent._tag === 'Err')
@@ -1632,8 +1632,8 @@ export async function runActionFromEnv(
   const payloadAction = typeof payload.action === 'string' ? payload.action : ''
   const payloadPr = isRecord(payload.pull_request) ? payload.pull_request : null
   const payloadHeadSha = isRecord(payloadPr?.head) && typeof payloadPr.head.sha === 'string' ? payloadPr.head.sha : ''
-  const handle = firstNonEmpty(overrides.handle, env.INPUT_HANDLE, env.OCTORUN_HANDLE, 'octorun')
-  const triggerLabel = firstNonEmpty(overrides.triggerLabel, env.INPUT_TRIGGER_LABEL, 'octorun:review')
+  const handle = firstNonEmpty(overrides.handle, env.INPUT_HANDLE, env.PULLD_HANDLE, 'pulld')
+  const triggerLabel = firstNonEmpty(overrides.triggerLabel, env.INPUT_TRIGGER_LABEL, 'pulld:review')
 
   const rawProofMode = overrides.proofMode ?? firstNonEmpty(env.INPUT_PROOF_MODE, 'off')
   if (!['off', 'node-permission', 'bwrap'].includes(rawProofMode))
@@ -1644,8 +1644,8 @@ export async function runActionFromEnv(
   const now = overrides.now ?? (() => new Date())
   const fetchFn = overrides.fetch ?? globalThis.fetch
 
-  const relayUrl = firstNonEmpty(overrides.relayUrl, env.INPUT_RELAY_URL, env.OCTORUN_RELAY_URL) || undefined
-  const rawRelayMode = firstNonEmpty(overrides.relayMode, env.INPUT_RELAY_MODE, env.OCTORUN_RELAY_MODE).toLowerCase()
+  const relayUrl = firstNonEmpty(overrides.relayUrl, env.INPUT_RELAY_URL, env.PULLD_RELAY_URL) || undefined
+  const rawRelayMode = firstNonEmpty(overrides.relayMode, env.INPUT_RELAY_MODE, env.PULLD_RELAY_MODE).toLowerCase()
   let relayMode: RelayMode | undefined
   if (rawRelayMode) {
     if (rawRelayMode !== 'job' && rawRelayMode !== 'chat')
@@ -1800,7 +1800,7 @@ export async function runActionFromEnv(
     const rootPullUrl = typeof rootComment?.pull_request_url === 'string' ? rootComment.pull_request_url : null
     const expectedPullSuffix = `${githubRepositoryPath(repository)}/pulls/${pullRequestNumber}`
     if (!rootComment
-      || !isOctorunFinding(rootComment, bot.value.id)
+      || !isPulldFinding(rootComment, bot.value.id)
       || (rootPullUrl !== null && !rootPullUrl.endsWith(expectedPullSuffix))) {
       return skippedActionOutcome(repository, pullRequestNumber, payloadHeadSha)
     }
@@ -1817,9 +1817,9 @@ export async function runActionFromEnv(
     const providerEnv: NodeJS.ProcessEnv = {
       ...env,
       ...(overrides.relayUrl ? { INPUT_RELAY_URL: overrides.relayUrl } : {}),
-      ...(overrides.relayToken ? { OCTORUN_CLIENT_TOKEN: overrides.relayToken } : {}),
+      ...(overrides.relayToken ? { PULLD_CLIENT_TOKEN: overrides.relayToken } : {}),
     }
-    let relayToken: string | undefined = firstNonEmpty(overrides.relayToken, env.OCTORUN_CLIENT_TOKEN) || undefined
+    let relayToken: string | undefined = firstNonEmpty(overrides.relayToken, env.PULLD_CLIENT_TOKEN) || undefined
     if (relayUrl && relayMode === 'job' && !relayToken) {
       const resolvedToken = await resolveRelayJobToken({
         relayUrl,
@@ -1831,7 +1831,7 @@ export async function runActionFromEnv(
         return resolvedToken
       relayToken = resolvedToken.value
     }
-    const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
+    const model = firstNonEmpty(env.INPUT_MODEL, env.PULLD_MODEL) || undefined
 
     return runConversationAction({
       repository,
@@ -1874,7 +1874,7 @@ export async function runActionFromEnv(
     })
     if (resolvedToken._tag === 'Err')
       return resolvedToken
-    const model = firstNonEmpty(env.INPUT_MODEL, env.OCTORUN_MODEL) || undefined
+    const model = firstNonEmpty(env.INPUT_MODEL, env.PULLD_MODEL) || undefined
     return skipIfClosedReview(await runGitHubAction({
       repository,
       pullRequestNumber,
@@ -1898,7 +1898,7 @@ export async function runActionFromEnv(
   const providerEnv: NodeJS.ProcessEnv = {
     ...env,
     ...(overrides.relayUrl ? { INPUT_RELAY_URL: overrides.relayUrl } : {}),
-    ...(overrides.relayToken ? { OCTORUN_CLIENT_TOKEN: overrides.relayToken } : {}),
+    ...(overrides.relayToken ? { PULLD_CLIENT_TOKEN: overrides.relayToken } : {}),
   }
   const provider = providerFromActionEnv(providerEnv, overrides.fetch ? { fetch: overrides.fetch } : undefined)
   if (provider._tag === 'Err')

@@ -133,7 +133,7 @@ Dependencies: U11. Follow [the cutover sequence](extraction.md#cutover).
 - Choose a source baseline that includes reviewed repairs. Drain publishers and back up their state.
 - Import required comment markers, finding IDs, run boundaries, and approval provenance explicitly.
 - Acceptance: one controller owns each repository/workflow. Rollback uses the same ownership transfer.
-- Acceptance: Harlan Agent Kit consumes Octorun without retaining another active copy of the engine.
+- Acceptance: Harlan Agent Kit consumes Pulld without retaining another active copy of the engine.
 - Acceptance: a new head, re-run, cancellation, reply, and restart work after the repository split.
 
 ## Later work

@@ -1,17 +1,17 @@
 # Glossary
 
-Vocabulary for the Octorun package.
+Vocabulary for the Pulld package.
 The map describes ownership across the runtime and public API.
 
-Octorun adopts the requested workflow and task vocabulary.
+Pulld adopts the requested workflow and task vocabulary.
 The [source glossary](https://github.com/harlan-zw/harlan-agent-kit/blob/2d184d86bf2aebd9c22ca7d17e30898a7e7f759e/packages/harlan-github-agent/GLOSSARY.md) governs the existing service.
-Its restriction of workflow to GitHub Actions does not govern Octorun workflows.
+Its restriction of workflow to GitHub Actions does not govern Pulld workflows.
 
 ## Map
 
 | Term | Owner | Relationship | Customer word |
 | --- | --- | --- | --- |
-| Octorun | Package | Runs workflows for configured repositories | Octorun |
+| Pulld | Package | Runs workflows for configured repositories | Pulld |
 | Event | Ingestion | May select several workflows | event |
 | Workflow | Repository configuration | Defines an ordered chain of tasks | workflow |
 | Workflow run | Runtime | Pins one event, workflow version, and repository snapshot | run |
@@ -51,7 +51,7 @@ Avoid pipeline and Routine as replacement nouns.
 One durable execution against a pinned repository snapshot and workflow version.
 A deliberate re-run creates another workflow run.
 Recovery continues the original workflow run.
-Use run when context already identifies an Octorun workflow.
+Use run when context already identifies a Pulld workflow.
 Avoid session as a replacement noun.
 
 ### Task and task attempt
@@ -93,7 +93,7 @@ Avoid model as a replacement noun. A provider can offer several models.
 
 ## Banned
 
-| Avoid in Octorun prose | Use instead | Reason |
+| Avoid in Pulld prose | Use instead | Reason |
 | --- | --- | --- |
 | Routine for an event-driven definition | workflow | Routine names the existing scheduled service feature |
 | worker for an agent provider | agent provider | Scheduling and model execution have different owners |

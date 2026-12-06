@@ -48,7 +48,7 @@ rl.on('line', (line) => {
 
 describe('aCP provider and OpenAI tool loop', () => {
   it('checks readiness and enforces read-only permission gating over ACP stdio', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-acp-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-acp-'))
     dirs.push(dir)
     const bin = join(dir, 'fake-acp.mjs')
     await writeFile(bin, fakeAcpScript, 'utf8')

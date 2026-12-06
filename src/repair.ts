@@ -201,7 +201,7 @@ export function createRepairTaskTypes(dependencies: RepairDependencies): TaskTyp
         return { _tag: 'Failed', error: { _tag: 'Authorization', message: `Repair round ${input.round} exceeds the configured limit of ${repoConfig.maxRepairRounds}.` } }
 
       const headSha = context.event.target.headSha
-      const workspace = await prepareGitWorktree({ repositoryPath: repoConfig.checkout, commitSha: headSha, readOnly: false, prefix: 'octorun-repair-' })
+      const workspace = await prepareGitWorktree({ repositoryPath: repoConfig.checkout, commitSha: headSha, readOnly: false, prefix: 'pulld-repair-' })
       if (workspace._tag === 'Err')
         return { _tag: 'Failed', error: workspace.error }
 
@@ -301,7 +301,7 @@ export function createRepairTaskTypes(dependencies: RepairDependencies): TaskTyp
         return { _tag: 'Failed', error: { _tag: 'Authorization', message: 'Conflict resolution requires a configured local repository checkout.' } }
 
       const { headSha, baseSha } = context.event.target
-      const workspace = await prepareGitWorktree({ repositoryPath: repoConfig.checkout, commitSha: headSha, readOnly: false, prefix: 'octorun-conflict-' })
+      const workspace = await prepareGitWorktree({ repositoryPath: repoConfig.checkout, commitSha: headSha, readOnly: false, prefix: 'pulld-conflict-' })
       if (workspace._tag === 'Err')
         return { _tag: 'Failed', error: workspace.error }
 

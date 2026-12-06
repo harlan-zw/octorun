@@ -1,4 +1,8 @@
-name: Octorun Commands
+# Pulld Pull Request Commands, Thread Replies, and Label Triggers workflow.
+# Runs on the default branch without checking out untrusted pull request code.
+# Authorizes every actor against repository permissions before starting work.
+
+name: Pulld Commands
 
 on:
   issue_comment:
@@ -9,7 +13,7 @@ on:
     types: [labeled]
 
 concurrency:
-  group: octorun-commands-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: pulld-commands-${{ github.event.pull_request.number || github.event.issue.number }}
   cancel-in-progress: false
   queue: max
 
@@ -24,21 +28,25 @@ jobs:
     if: >-
       (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.issue.state == 'open' && github.event.sender.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
       (github.event_name == 'pull_request_review_comment' && github.event.pull_request.state == 'open' && github.event.pull_request.head.repo.full_name == github.repository && github.event.comment.in_reply_to_id != null && github.event.sender.type == 'User' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'octorun:review' && github.event.sender.type == 'User')
+      (github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Checkout default branch action
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Run Pulld command
+        uses: harlan-zw/pulld@v0.4.0
         with:
-          persist-credentials: false
-
-      - name: Run Octorun command
-        uses: ./
-        with:
-          relay-url: ${{ vars.OCTORUN_RELAY_URL }}
+          # Mode 1: Job-Dispatch relay (default when PULLD_RELAY_URL is set).
+          relay-url: ${{ vars.PULLD_RELAY_URL }}
           relay-mode: job
-          handle: octorun
-          trigger-label: octorun:review
+
+          # Mode 2: Direct BYO API key (remove relay-url and relay-mode above, then set):
+          # provider: http
+          # model: gpt-5
+          # api-key: ${{ secrets.PULLD_API_KEY }}
+
+          handle: pulld
+          trigger-label: pulld:review
           proof-mode: off
           github-token: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          PULLD_CLIENT_TOKEN: ${{ secrets.PULLD_CLIENT_TOKEN }}

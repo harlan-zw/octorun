@@ -22,9 +22,9 @@ afterEach(async () => {
 
 describe('onboarding manifest, GitHub Action, bench suite, and Repair/Conflict presets', () => {
   it('generates least-privilege App manifests and completes the loopback manifest conversion flow', async () => {
-    const readOnly = buildGitHubAppManifest({ name: 'octorun', url: 'https://example.test', callbackUrl: 'http://127.0.0.1:4000/callback' })
+    const readOnly = buildGitHubAppManifest({ name: 'pulld', url: 'https://example.test', callbackUrl: 'http://127.0.0.1:4000/callback' })
     expect((readOnly.default_permissions as Record<string, string>).contents).toBe('read')
-    const withWrite = buildGitHubAppManifest({ name: 'octorun', url: 'https://example.test', callbackUrl: 'http://127.0.0.1:4000/callback', enableWrite: true })
+    const withWrite = buildGitHubAppManifest({ name: 'pulld', url: 'https://example.test', callbackUrl: 'http://127.0.0.1:4000/callback', enableWrite: true })
     expect((withWrite.default_permissions as Record<string, string>).contents).toBe('write')
 
     const server = await startManifestSetupServer({
@@ -149,7 +149,7 @@ describe('onboarding manifest, GitHub Action, bench suite, and Repair/Conflict p
   })
 
   it('runs scoped repair with regression test and fenced push, and resolves real git merge conflicts', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-repair-repo-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-repair-repo-'))
     dirs.push(dir)
     await execute('git', ['init', '-b', 'main'], { cwd: dir })
     await execute('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
@@ -222,7 +222,7 @@ describe('onboarding manifest, GitHub Action, bench suite, and Repair/Conflict p
 
       // 1. Scoped repair succeeds and pushes fenced commit.
       const repairRun = runner.start({
-        event: { id: 'rep1', source: 'manual', name: 'octorun.command', action: 'command', repository: { id: 1, fullName: 'acme/app', installationId: 1 }, actor: null, target: { _tag: 'PullRequest', number: 1, headSha, baseSha }, occurredAt: new Date().toISOString(), receivedAt: new Date().toISOString(), semanticKey: 'rep1', data: { findingId: 'f1', findingSummary: 'Value should be 42', branch: 'feat/x' } },
+        event: { id: 'rep1', source: 'manual', name: 'pulld.command', action: 'command', repository: { id: 1, fullName: 'acme/app', installationId: 1 }, actor: null, target: { _tag: 'PullRequest', number: 1, headSha, baseSha }, occurredAt: new Date().toISOString(), receivedAt: new Date().toISOString(), semanticKey: 'rep1', data: { findingId: 'f1', findingSummary: 'Value should be 42', branch: 'feat/x' } },
         workflow: scopedRepairPreset(),
         policy: { enabled: true, capabilities: ['repository:read', 'repository:write', 'process:execute', 'agent:invoke', 'github:comment'], maxConcurrency: 1 },
         configuration: { source: 'test', sha: baseSha, digest: 'v1' },
@@ -234,7 +234,7 @@ describe('onboarding manifest, GitHub Action, bench suite, and Repair/Conflict p
 
       // 2. Conflict resolution resolves real Git conflict markers and pushes fenced commit.
       const conflictRun = runner.start({
-        event: { id: 'conf1', source: 'manual', name: 'octorun.command', action: 'command', repository: { id: 1, fullName: 'acme/app', installationId: 1 }, actor: null, target: { _tag: 'PullRequest', number: 1, headSha, baseSha: mainHeadSha }, occurredAt: new Date().toISOString(), receivedAt: new Date().toISOString(), semanticKey: 'conf1', data: { branch: 'feat/x', baseBranch: 'main' } },
+        event: { id: 'conf1', source: 'manual', name: 'pulld.command', action: 'command', repository: { id: 1, fullName: 'acme/app', installationId: 1 }, actor: null, target: { _tag: 'PullRequest', number: 1, headSha, baseSha: mainHeadSha }, occurredAt: new Date().toISOString(), receivedAt: new Date().toISOString(), semanticKey: 'conf1', data: { branch: 'feat/x', baseBranch: 'main' } },
         workflow: conflictResolutionPreset(),
         policy: { enabled: true, capabilities: ['repository:read', 'repository:write', 'process:execute', 'agent:invoke', 'github:comment'], maxConcurrency: 1 },
         configuration: { source: 'test', sha: mainHeadSha, digest: 'v1' },

@@ -68,7 +68,7 @@ export const DEFAULT_REPO_CONFIG: RepoConfig = {
     roles: ['correctness', 'security'],
     proofMode: 'off',
     mergeRisk: DEFAULT_MERGE_RISK_POLICY,
-    learningsPath: '.octorun/learnings.md',
+    learningsPath: '.pulld/learnings.md',
     readAgentsMd: true,
   },
   repair: {
@@ -88,7 +88,7 @@ function parseMergeRisk(value: unknown): Result<MergeRiskPolicy> {
   if (value === undefined)
     return ok(DEFAULT_MERGE_RISK_POLICY)
   if (!isRecord(value))
-    return invalid('.octorun.yaml review.mergeRisk must be an object.')
+    return invalid('.pulld.yaml review.mergeRisk must be an object.')
   const unknown = allowedKeys(value, ['maximumChangedFiles', 'maximumChangedLines', 'sensitivePaths', 'containedPaths', 'requireTestChange'])
   if (unknown)
     return invalid(`Unknown review.mergeRisk setting: ${unknown}.`)
@@ -110,10 +110,10 @@ function parseMergeRisk(value: unknown): Result<MergeRiskPolicy> {
 
 function parseGateConfig(value: unknown): Result<RepoGateConfig> {
   if (!isRecord(value))
-    return invalid('.octorun.yaml gate must be an object.')
+    return invalid('.pulld.yaml gate must be an object.')
   const unknown = allowedKeys(value, ['enabled', 'skipProseOnly', 'sanityMaxFiles', 'sanityMaxLines', 'directionMode', 'directionMinLines', 'directionAlways'])
   if (unknown)
-    return invalid(`Unknown .octorun.yaml gate setting: ${unknown}.`)
+    return invalid(`Unknown .pulld.yaml gate setting: ${unknown}.`)
   const enabled = value.enabled ?? true
   const skipProseOnly = value.skipProseOnly ?? DEFAULT_REPO_GATE_CONFIG.skipProseOnly
   const sanityMaxFiles = value.sanityMaxFiles ?? DEFAULT_REPO_GATE_CONFIG.sanityMaxFiles
@@ -144,15 +144,15 @@ function parseGateConfig(value: unknown): Result<RepoGateConfig> {
 
 function parseRepoChecks(value: unknown): Result<RepoCheckConfig[]> {
   if (!Array.isArray(value) || value.length > 10)
-    return invalid('.octorun.yaml checks must be a list of up to 10 compiled checks.')
+    return invalid('.pulld.yaml checks must be a list of up to 10 compiled checks.')
   const seen = new Set<string>()
   const checks: RepoCheckConfig[] = []
   for (const entry of value) {
     if (!isRecord(entry))
-      return invalid('Each .octorun.yaml checks entry must be an object.')
+      return invalid('Each .pulld.yaml checks entry must be an object.')
     const unknown = allowedKeys(entry, ['id', 'paths', 'mode', 'always', 'metrics'])
     if (unknown)
-      return invalid(`Unknown .octorun.yaml check setting: ${unknown}.`)
+      return invalid(`Unknown .pulld.yaml check setting: ${unknown}.`)
     const id = entry.id
     if (typeof id !== 'string' || !SPECIALIZED_CHECK_IDS.includes(id as SpecializedCheckId))
       return invalid(`Unsupported compiled check id: ${String(id)}. Supported: ${SPECIALIZED_CHECK_IDS.join(', ')}.`)
@@ -187,38 +187,38 @@ function parseRepoChecks(value: unknown): Result<RepoCheckConfig[]> {
 }
 
 /**
- * Parses trusted default-branch `.octorun.yaml`.
+ * Parses trusted default-branch `.pulld.yaml`.
  *
  * Repository configuration cannot expand operator capabilities or run arbitrary code.
  */
 export function parseRepoConfig(text: string): Result<RepoConfig> {
   if (Buffer.byteLength(text, 'utf8') > 65_536)
-    return invalid('.octorun.yaml exceeds the 64 KiB limit.')
+    return invalid('.pulld.yaml exceeds the 64 KiB limit.')
   const doc = parseDocument(text, { strict: true, uniqueKeys: true })
   if (doc.errors.length > 0)
-    return invalid('.octorun.yaml contains invalid YAML or duplicate keys.')
+    return invalid('.pulld.yaml contains invalid YAML or duplicate keys.')
   let raw: unknown
   try {
     raw = doc.toJS({ maxAliasCount: 0 })
   }
   catch {
-    return invalid('.octorun.yaml cannot use YAML aliases.')
+    return invalid('.pulld.yaml cannot use YAML aliases.')
   }
   if (!isRecord(raw))
-    return invalid('.octorun.yaml must be a YAML mapping.')
+    return invalid('.pulld.yaml must be a YAML mapping.')
   const unknownRoot = allowedKeys(raw, ['version', 'review', 'repair', 'gate', 'checks'])
   if (unknownRoot)
-    return invalid(`Unknown .octorun.yaml setting: ${unknownRoot}.`)
+    return invalid(`Unknown .pulld.yaml setting: ${unknownRoot}.`)
   if (raw.version !== undefined && raw.version !== 1)
-    return invalid('.octorun.yaml version must be 1.')
+    return invalid('.pulld.yaml version must be 1.')
 
   let review: RepoReviewConfig = DEFAULT_REPO_CONFIG.review
   if (raw.review !== undefined) {
     if (!isRecord(raw.review))
-      return invalid('.octorun.yaml review must be an object.')
+      return invalid('.pulld.yaml review must be an object.')
     const unknownReview = allowedKeys(raw.review, ['instructions', 'ignorePaths', 'roles', 'proofMode', 'mergeRisk', 'learningsPath', 'readAgentsMd'])
     if (unknownReview)
-      return invalid(`Unknown .octorun.yaml review setting: ${unknownReview}.`)
+      return invalid(`Unknown .pulld.yaml review setting: ${unknownReview}.`)
     let instructions: string | undefined
     if (raw.review.instructions !== undefined) {
       if (typeof raw.review.instructions !== 'string' || raw.review.instructions.length > 8_000)
@@ -259,10 +259,10 @@ export function parseRepoConfig(text: string): Result<RepoConfig> {
   let repair: RepoRepairConfig = DEFAULT_REPO_CONFIG.repair
   if (raw.repair !== undefined) {
     if (!isRecord(raw.repair))
-      return invalid('.octorun.yaml repair must be an object.')
+      return invalid('.pulld.yaml repair must be an object.')
     const unknownRepair = allowedKeys(raw.repair, ['enabled', 'maxRounds', 'allowedBranches', 'checkCommand'])
     if (unknownRepair)
-      return invalid(`Unknown .octorun.yaml repair setting: ${unknownRepair}.`)
+      return invalid(`Unknown .pulld.yaml repair setting: ${unknownRepair}.`)
     const enabled = raw.repair.enabled ?? false
     if (typeof enabled !== 'boolean')
       return invalid('repair.enabled must be a boolean.')
@@ -320,17 +320,17 @@ export interface LoadedRepoContext {
 }
 
 /**
- * Loads `.octorun.yaml`, `.octorun/learnings.md`, and optional `AGENTS.md` from a trusted reader
+ * Loads `.pulld.yaml`, `.pulld/learnings.md`, and optional `AGENTS.md` from a trusted reader
  * (such as the repository's default branch commit SHA). Pull request branches never supply these files.
  */
 export async function loadTrustedRepoContext(
   readTrustedFile: (path: string) => Promise<Result<string | null>>,
 ): Promise<Result<LoadedRepoContext>> {
-  let configText = await readTrustedFile('.octorun.yaml')
+  let configText = await readTrustedFile('.pulld.yaml')
   if (configText._tag === 'Err')
     return configText
   if (configText.value === null) {
-    configText = await readTrustedFile('.octorun.yml')
+    configText = await readTrustedFile('.pulld.yml')
     if (configText._tag === 'Err')
       return configText
   }

@@ -1,6 +1,6 @@
 import type { OperatorConfig } from '../src/config.ts'
 import type { GitHubClient, PullRequestSnapshot } from '../src/github.ts'
-import type { OctorunService } from '../src/service.ts'
+import type { PulldService } from '../src/service.ts'
 import type { AgentProvider, AgentRequest } from '../src/types.ts'
 import { createHmac } from 'node:crypto'
 import { chmod, copyFile, mkdtemp, rm } from 'node:fs/promises'
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { adversarialReviewPreset, changeSummaryPreset } from '../src/review.ts'
-import { createOctorun, parseRepositoryWorkflows } from '../src/service.ts'
+import { createPulld, parseRepositoryWorkflows } from '../src/service.ts'
 import { ok } from '../src/types.ts'
 
 const head = 'a'.repeat(40)
@@ -17,15 +17,15 @@ const secret = 'a-long-webhook-secret-for-tests'
 const now = new Date('2026-10-21T00:00:00Z')
 const repo = { id: 10, fullName: 'acme/project', installationId: 20 }
 const actor = { id: 30, login: 'alice', kind: 'User' as const }
-const bot = { id: 90, login: 'octorun[bot]', kind: 'Bot' as const }
+const bot = { id: 90, login: 'pulld[bot]', kind: 'Bot' as const }
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
   await Promise.all(cleanup.splice(0).reverse().map(close => close()))
 })
 
 async function setup(options: { failProvider?: boolean, sourceText?: string, omitProviderKey?: boolean, generate?: AgentProvider['generate'] } = {}) {
-  const stateDir = await mkdtemp(join(tmpdir(), 'octorun-service-'))
-  const config: OperatorConfig = { version: 1, stateDir, host: '127.0.0.1', port: 0, handle: 'octorun', github: { appId: '7', privateKeyEnv: 'APP_KEY', webhookSecretEnv: 'WEBHOOK_SECRET', apiUrl: 'https://api.github.com' }, provider: { _tag: 'OpenAICompatible', baseUrl: 'https://provider.example/v1', model: 'test-model', apiKeyEnv: 'API_KEY', timeoutMs: 1000, maxResponseBytes: 1024, maxInputCharacters: 100000 }, repositories: [{ ...repo, policy: { enabled: true, capabilities: ['repository:read', 'agent:invoke', 'github:comment', 'github:review', 'github:check'], maxConcurrency: 2 }, workflowSource: options.sourceText ? { _tag: 'Repository', path: '.github/octorun.yml' } : { _tag: 'Presets', presets: ['adversarial-review'] } }], pollIntervalMs: 0, limits: { bodyBytes: 1024 * 1024, requestsPerMinute: 100, concurrency: 2 } }
+  const stateDir = await mkdtemp(join(tmpdir(), 'pulld-service-'))
+  const config: OperatorConfig = { version: 1, stateDir, host: '127.0.0.1', port: 0, handle: 'pulld', github: { appId: '7', privateKeyEnv: 'APP_KEY', webhookSecretEnv: 'WEBHOOK_SECRET', apiUrl: 'https://api.github.com' }, provider: { _tag: 'OpenAICompatible', baseUrl: 'https://provider.example/v1', model: 'test-model', apiKeyEnv: 'API_KEY', timeoutMs: 1000, maxResponseBytes: 1024, maxInputCharacters: 100000 }, repositories: [{ ...repo, policy: { enabled: true, capabilities: ['repository:read', 'agent:invoke', 'github:comment', 'github:review', 'github:check'], maxConcurrency: 2 }, workflowSource: options.sourceText ? { _tag: 'Repository', path: '.github/pulld.yml' } : { _tag: 'Presets', presets: ['adversarial-review'] } }], pollIntervalMs: 0, limits: { bodyBytes: 1024 * 1024, requestsPerMinute: 100, concurrency: 2 } }
   let currentHead = head
   let draft = false
   let clockMs = now.getTime()
@@ -42,7 +42,7 @@ async function setup(options: { failProvider?: boolean, sourceText?: string, omi
   const inputComments: Record<string, unknown>[] = []
   const snapshot = (): PullRequestSnapshot => ({ repository: repo, number: 1, headSha: currentHead, baseSha: base, title: 'Change input parser', body: '', author: actor, draft, state: 'open', changedFiles: 1, updatedAt, labels: [], headRepository: 'outside/fork' })
   const client: GitHubClient = {
-    auth: { appId: 7, token: async () => ok({ token: 'fixture', expiresAt: new Date(now.getTime() + 3600000).toISOString(), installationId: 20 }), identity: async () => ok({ id: 7, slug: 'octorun' }), invalidate: () => {} },
+    auth: { appId: 7, token: async () => ok({ token: 'fixture', expiresAt: new Date(now.getTime() + 3600000).toISOString(), installationId: 20 }), identity: async () => ok({ id: 7, slug: 'pulld' }), invalidate: () => {} },
     repository: async () => {
       reads++
       return ok({ ref: repo, defaultBranch: 'main', private: false, archived: false })
@@ -111,8 +111,8 @@ async function setup(options: { failProvider?: boolean, sourceText?: string, omi
       return { _tag: 'Err', error: { _tag: 'Permanent', message: 'The provider rejected this request.' } }
     return ok({ text: request.messages[0]!.content.includes('change summary') ? 'Update the input parser.' : '{"findings":[]}', usage: { inputTokens: 5, outputTokens: 5, costUsd: null } })
   } }
-  const create = async (): Promise<OctorunService> => {
-    const created = await createOctorun({ config, env: { APP_KEY: 'fixture-private-key', ...(!options.omitProviderKey ? { API_KEY: 'fixture-api-key' } : {}), WEBHOOK_SECRET: secret }, now: () => new Date(clockMs), client, provider })
+  const create = async (): Promise<PulldService> => {
+    const created = await createPulld({ config, env: { APP_KEY: 'fixture-private-key', ...(!options.omitProviderKey ? { API_KEY: 'fixture-api-key' } : {}), WEBHOOK_SECRET: secret }, now: () => new Date(clockMs), client, provider })
     if (created._tag === 'Err')
       throw new Error(created.error.message)
     return created.value
@@ -158,7 +158,7 @@ it('keeps Claude readiness on the login environment selected when the controller
   await copyFile(new URL('./fixtures/claude-package.ts', import.meta.url), command)
   await chmod(command, 0o700)
   const env = { APP_KEY: 'synthetic-key', HOME: test.config.stateDir, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` }
-  const created = await createOctorun({ config: { ...test.config, stateDir: join(test.config.stateDir, 'builtin'), provider: { _tag: 'Claude', command, model: 'test-model', timeoutMs: 1000, maxResponseBytes: 1024, maxInputBytes: 1024 } }, env, client: test.client })
+  const created = await createPulld({ config: { ...test.config, stateDir: join(test.config.stateDir, 'builtin'), provider: { _tag: 'Claude', command, model: 'test-model', timeoutMs: 1000, maxResponseBytes: 1024, maxInputBytes: 1024 } }, env, client: test.client })
   if (created._tag === 'Err')
     throw new Error(created.error.message)
   cleanup.push(() => created.value.close())
@@ -188,8 +188,8 @@ describe('reactive service composition', () => {
 
   it('requires the HTTP provider key when no provider is injected', async () => {
     const test = await setup()
-    const result = await createOctorun({ config: test.config, env: { APP_KEY: 'fixture-private-key' }, client: test.client })
-    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: 'Set API_KEY before starting Octorun.' } })
+    const result = await createPulld({ config: test.config, env: { APP_KEY: 'fixture-private-key' }, client: test.client })
+    expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: 'Set API_KEY before starting Pulld.' } })
   })
 
   it('previews a selected workflow against its live pinned target without executing tasks or publishing', async () => {
@@ -242,13 +242,13 @@ describe('reactive service composition', () => {
 
   it('persists a signed webhook before network reads and resumes it after restart', async () => {
     const test = await setup()
-    expect(await test.webhook('issue_comment', issueComment('@octorun status'))).toMatchObject({ _tag: 'Ok', value: { accepted: true } })
+    expect(await test.webhook('issue_comment', issueComment('@pulld status'))).toMatchObject({ _tag: 'Ok', value: { accepted: true } })
     expect(test.reads()).toBe(0)
     await test.restart()
     await test.service().settle()
     expect(test.providerCalls()).toBe(0)
     expect(test.service().runner.runs().map(run => run.state)).toEqual([{ _tag: 'Succeeded' }])
-    expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Octorun has no workflow runs here yet.')])
+    expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Pulld has no workflow runs here yet.')])
     expect(test.service().store.pendingDeliveries()).toEqual([])
   })
 
@@ -287,7 +287,7 @@ describe('reactive service composition', () => {
     test.client.request = async (repository, access, path, options) => path.includes('/compare/')
       ? ok({ status: 'ahead', base_commit: { sha: head }, merge_base_commit: { sha: head }, files: [] })
       : request(repository, access, path, options)
-    await test.webhook('issue_comment', issueComment('@octorun review full'), 'full-review-command')
+    await test.webhook('issue_comment', issueComment('@pulld review full'), 'full-review-command')
     await test.service().settle()
     expect(test.providerCalls()).toBe(2)
     expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Compared with the base branch.')])
@@ -326,7 +326,7 @@ describe('reactive service composition', () => {
     const test = await setup()
     const workflow = adversarialReviewPreset()
     test.config.repositories[0]!.workflowSource = { _tag: 'Inline', definitions: [workflow] }
-    await test.webhook('issue_comment', issueComment('@octorun review full'), 'full-before-configuration-change')
+    await test.webhook('issue_comment', issueComment('@pulld review full'), 'full-before-configuration-change')
     await test.service().settle()
     workflow.tasks.find(task => task.uses === 'review.adversarial')!.with.roles = ['security']
     test.moveHead('c'.repeat(40))
@@ -411,29 +411,29 @@ describe('reactive service composition', () => {
 
   it('routes help and unknown commands without an agent turn', async () => {
     const test = await setup()
-    await test.webhook('issue_comment', issueComment('@octorun help'), 'help-one')
-    await test.webhook('issue_comment', issueComment('@octorun repair everything now', 2), 'unknown-two')
+    await test.webhook('issue_comment', issueComment('@pulld help'), 'help-one')
+    await test.webhook('issue_comment', issueComment('@pulld repair everything now', 2), 'unknown-two')
     await test.service().settle()
     expect(test.providerCalls()).toBe(0)
-    expect(test.comments.map(comment => comment.body)).toEqual(expect.arrayContaining([expect.stringContaining('Start a comment with `@octorun`'), expect.stringContaining('Unknown command')]))
+    expect(test.comments.map(comment => comment.body)).toEqual(expect.arrayContaining([expect.stringContaining('Start a comment with `@pulld`'), expect.stringContaining('Unknown command')]))
   })
 
   it('denies model spending by a reader and allows information commands', async () => {
     const test = await setup()
     test.setPermission('read')
-    await test.webhook('issue_comment', issueComment('@octorun review'), 'denied-review')
-    await test.webhook('issue_comment', issueComment('@octorun status', 2), 'allowed-status')
+    await test.webhook('issue_comment', issueComment('@pulld review'), 'denied-review')
+    await test.webhook('issue_comment', issueComment('@pulld status', 2), 'allowed-status')
     await test.service().settle()
     expect(test.providerCalls()).toBe(0)
-    expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Octorun has no workflow runs here yet.')])
+    expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Pulld has no workflow runs here yet.')])
   })
 
   it('acknowledges pause and still runs an explicit review request', async () => {
     const test = await setup()
-    await test.webhook('issue_comment', issueComment('@octorun pause'), 'pause-one')
+    await test.webhook('issue_comment', issueComment('@pulld pause'), 'pause-one')
     await test.service().settle()
     expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Automatic workflow runs are paused')])
-    await test.webhook('issue_comment', issueComment('@octorun review', 2), 'review-two')
+    await test.webhook('issue_comment', issueComment('@pulld review', 2), 'review-two')
     await test.service().settle()
     expect(test.providerCalls()).toBe(2)
     expect(test.service().runner.runs().filter(run => run.definition.id === 'adversarial-review').map(run => run.state._tag)).toEqual(['Succeeded'])
@@ -441,7 +441,7 @@ describe('reactive service composition', () => {
 
   it('revokes paid execution when the command actor loses write access', async () => {
     const test = await setup()
-    await test.webhook('issue_comment', issueComment('@octorun review'), 'revoked-one')
+    await test.webhook('issue_comment', issueComment('@pulld review'), 'revoked-one')
     await test.service().tick()
     test.setPermission('read')
     await test.service().settle()
@@ -464,7 +464,7 @@ describe('reactive service composition', () => {
     test.setDraft(true)
     expect(await test.service().command('poll', {})).toMatchObject({ _tag: 'Ok' })
     test.setDraft(false)
-    test.inputComments.push({ id: 999, body: '@octorun status', user: { ...actor, type: 'User' }, issue_url: 'https://api.github.com/repos/acme/project/issues/1', created_at: test.snapshot().updatedAt, updated_at: test.snapshot().updatedAt })
+    test.inputComments.push({ id: 999, body: '@pulld status', user: { ...actor, type: 'User' }, issue_url: 'https://api.github.com/repos/acme/project/issues/1', created_at: test.snapshot().updatedAt, updated_at: test.snapshot().updatedAt })
     expect(await test.service().command('poll', {})).toMatchObject({ _tag: 'Ok', value: { accepted: 2 } })
     expect(await test.service().command('poll', {})).toMatchObject({ _tag: 'Ok', value: { accepted: 0 } })
     expect(test.service().runner.runs().find(run => run.definition.id === 'command-response')?.state._tag).toBe('Succeeded')
@@ -514,7 +514,7 @@ describe('reactive service composition', () => {
       throw new Error('Expected both workflows to be accepted.')
     await test.service().tick()
     const runId = (review.value as { runId: string }).runId
-    const check = test.checkRuns.find(value => value.external_id === `octorun:${runId}`)!
+    const check = test.checkRuns.find(value => value.external_id === `pulld:${runId}`)!
     await test.webhook('check_run', checkAction(check, 'cancel'), 'cancel-one')
     await test.service().settle()
     expect(test.service().runner.inspect(runId)?.state._tag).toBe('Cancelled')

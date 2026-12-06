@@ -60,7 +60,7 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
       continue
     }
     if (!valueOptions.has(key))
-      return failure(`Unknown option --${key}. Run octorun help for supported commands.`)
+      return failure(`Unknown option --${key}. Run pulld help for supported commands.`)
     const value = split < 0 ? args[++index] : argument.slice(split + 1)
     if (!value || value.startsWith('--'))
       return failure(`Option --${key} needs a value.`)
@@ -104,13 +104,13 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
     models: ['query'],
   }
   if (!command || !allowed[command])
-    return failure('Unknown command. Run octorun help for supported commands.')
+    return failure('Unknown command. Run pulld help for supported commands.')
   const unexpected = [...Object.keys(values), ...flags].find(key => !['config', 'json'].includes(key) && !allowed[command]!.includes(key))
   if (unexpected)
     return failure(`Option --${unexpected} does not apply to ${command}.`)
   const positional = positionals.shift()
   if (positionals.length > 0 || (positional && !['inspect', 'logs', 'cancel', 'backup', 'restore', 'models', 'auth'].includes(command)))
-    return failure(`Unexpected argument for ${command}. Run octorun help for its syntax.`)
+    return failure(`Unexpected argument for ${command}. Run pulld help for its syntax.`)
   if (command === 'init') {
     if (flags.has('manifest')) {
       return ok({
@@ -169,7 +169,7 @@ export function parseCliArguments(args: string[]): Result<CliCommand> {
   }
   if (command === 'bridge') {
     if (!values.relay)
-      return failure('bridge needs --relay URL pointing to an octorun bridge relay.')
+      return failure('bridge needs --relay URL pointing to a pulld bridge relay.')
     const allowedProviders: readonly BridgeProviderKind[] = ['http', 'claude', 'codex', 'agy', 'ollama', 'acp']
     let providersList: BridgeProviderKind[] | undefined
     if (values.providers) {

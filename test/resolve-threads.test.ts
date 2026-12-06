@@ -22,7 +22,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
 })
 
-function octorunThreadBody(text: string, fingerprint: string, publicationId = 'pub-1'): string {
+function pulldThreadBody(text: string, fingerprint: string, publicationId = 'pub-1'): string {
   return `${text}\n\n${findingMarker(fingerprint)}\n${publicationMarker(publicationId)}`
 }
 
@@ -30,7 +30,7 @@ function makeAuth(token = 'ghs_test_token'): GitHubAppAuth {
   return {
     appId: 7,
     async identity() {
-      return ok({ id: 7, slug: 'octorun' })
+      return ok({ id: 7, slug: 'pulld' })
     },
     async token() {
       return ok({ token, expiresAt: '2099-01-01T00:00:00.000Z', installationId: 20 })
@@ -159,7 +159,7 @@ describe('gitHubClient.graphql', () => {
     expect(publicMock.calls[0]?.headers.get('authorization')).toBe('Bearer tok-public')
     expect(publicMock.calls[0]?.headers.get('accept')).toBe('application/vnd.github+json')
     expect(publicMock.calls[0]?.headers.get('content-type')).toBe('application/json')
-    expect(publicMock.calls[0]?.headers.get('user-agent')).toBe('octorun')
+    expect(publicMock.calls[0]?.headers.get('user-agent')).toBe('pulld')
     expect(publicMock.calls[0]?.variables).toEqual({ n: 1 })
 
     const gheMock = createGraphQLFetch(() => new Response(JSON.stringify({ data: { ok: true } }), { status: 200 }))
@@ -265,7 +265,7 @@ function publicationFixture(threadHead = headSha, fork = false) {
               isResolved: false,
               path: 'src/auth.ts',
               comments: { nodes: [{
-                body: octorunThreadBody('Existing defect', existingFingerprint),
+                body: pulldThreadBody('Existing defect', existingFingerprint),
                 author: { login: 'github-actions' },
                 databaseId: 501,
                 originalCommit: { oid: threadHead },
@@ -286,7 +286,7 @@ function publicationFixture(threadHead = headSha, fork = false) {
 }
 
 async function publishReport(report: ReviewReport, fixture: ReturnType<typeof publicationFixture>) {
-  const dir = await mkdtemp(join(tmpdir(), 'octorun-resolution-boundary-'))
+  const dir = await mkdtemp(join(tmpdir(), 'pulld-resolution-boundary-'))
   dirs.push(dir)
   const artifactPath = join(dir, 'review.json')
   expect(await writeActionArtifact(artifactPath, {

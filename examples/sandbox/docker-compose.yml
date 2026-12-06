@@ -1,7 +1,7 @@
-# Hardened Docker Compose config for `octorun bridge`.
+# Hardened Docker Compose config for `pulld bridge`.
 #
 # Prerequisites:
-#   1. Create ~/.config/octorun/bridge.env (`octorun setup --mode bridge --relay <relay-url> --write-env`).
+#   1. Create ~/.config/pulld/bridge.env (`pulld setup --mode bridge --relay <relay-url> --write-env`).
 #   2. Authenticate on the host (`claude auth login` and/or `codex login`).
 #   3. Ensure mounted auth directories exist on the host (`mkdir -p ~/.claude ~/.codex`).
 #
@@ -10,14 +10,14 @@
 #   docker compose up -d
 
 services:
-  octorun-bridge:
+  pulld-bridge:
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        UID: ${OCTORUN_UID:-10001}
-        GID: ${OCTORUN_GID:-10001}
-    image: octorun-bridge:latest
+        UID: ${PULLD_UID:-10001}
+        GID: ${PULLD_GID:-10001}
+    image: pulld-bridge:latest
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -26,9 +26,9 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid
-      - /home/octorun/.local/state:rw,nosuid,uid=${OCTORUN_UID:-10001},gid=${OCTORUN_GID:-10001},mode=0700
+      - /home/pulld/.local/state:rw,nosuid,uid=${PULLD_UID:-10001},gid=${PULLD_GID:-10001},mode=0700
     env_file:
-      - ${HOME}/.config/octorun/bridge.env
+      - ${HOME}/.config/pulld/bridge.env
     volumes:
-      - ${HOME}/.claude:/home/octorun/.claude
-      - ${HOME}/.codex:/home/octorun/.codex
+      - ${HOME}/.claude:/home/pulld/.claude
+      - ${HOME}/.codex:/home/pulld/.codex

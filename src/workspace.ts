@@ -220,7 +220,7 @@ export async function prepareGitWorktree(options: {
     .catch(() => err({ _tag: 'Transient', message: `Commit ${options.commitSha.slice(0, 12)} is not present in the local checkout.` }))
   if (verify._tag === 'Err')
     return verify
-  const tempRoot = await mkdtemp(join(tmpdir(), options.prefix ?? 'octorun-wt-'))
+  const tempRoot = await mkdtemp(join(tmpdir(), options.prefix ?? 'pulld-wt-'))
   const worktreePath = join(tempRoot, 'worktree')
   const added = await execute('git', ['-C', repoRoot, 'worktree', 'add', '--detach', worktreePath, options.commitSha], { timeout: 30_000 })
     .then(() => ok(undefined))

@@ -14,7 +14,7 @@ afterEach(async () => {
 })
 
 async function createTempRepo(): Promise<{ repoPath: string, headSha: string }> {
-  const dir = await mkdtemp(join(tmpdir(), 'octorun-repo-'))
+  const dir = await mkdtemp(join(tmpdir(), 'pulld-repo-'))
   dirs.push(dir)
   await execute('git', ['init', '-b', 'main'], { cwd: dir })
   await execute('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
@@ -31,7 +31,7 @@ async function createTempRepo(): Promise<{ repoPath: string, headSha: string }> 
 describe('workspace read/search tools and sandboxed proof execution', () => {
   it('prepares a detached git worktree, enforces path containment, and verifies cleanliness', async () => {
     const { repoPath, headSha } = await createTempRepo()
-    const outside = join(tmpdir(), `octorun-outside-${Date.now()}.txt`)
+    const outside = join(tmpdir(), `pulld-outside-${Date.now()}.txt`)
     await writeFile(outside, 'secret-outside-data', 'utf8')
     dirs.push(outside)
 

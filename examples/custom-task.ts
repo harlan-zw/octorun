@@ -1,5 +1,5 @@
-import type { EventEnvelope, TaskType } from '@harlan-zw/octorun'
-import { createRunner, digest, openStore, parseJsonValue, parseWorkflow } from '@harlan-zw/octorun'
+import type { EventEnvelope, TaskType } from 'pulld'
+import { createRunner, digest, openStore, parseJsonValue, parseWorkflow } from 'pulld'
 
 const describeTarget: TaskType = {
   id: 'example.describe-target',

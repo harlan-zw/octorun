@@ -28,13 +28,13 @@ const err = <E>(error: E): Result<never, E> => ({ _tag: 'Err', error })
 
 export interface Env {
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
-  OCTORUN_CLIENT_TOKEN?: string
-  OCTORUN_BRIDGE_SECRET?: string
-  OCTORUN_OIDC_ALLOWED_OWNERS?: string
-  OCTORUN_OIDC_ALLOWED_REPOS?: string
-  OCTORUN_OIDC_AUDIENCE?: string
-  OCTORUN_OIDC_ISSUER?: string
-  OCTORUN_OIDC_JWKS_URL?: string
+  PULLD_CLIENT_TOKEN?: string
+  PULLD_BRIDGE_SECRET?: string
+  PULLD_OIDC_ALLOWED_OWNERS?: string
+  PULLD_OIDC_ALLOWED_REPOS?: string
+  PULLD_OIDC_AUDIENCE?: string
+  PULLD_OIDC_ISSUER?: string
+  PULLD_OIDC_JWKS_URL?: string
   WAIT_FOR_WORKER_MS?: string
   JOB_TIMEOUT_MS?: string
   FALLBACK_BASE_URL?: string
@@ -131,7 +131,7 @@ function parsePoolName(header: string | null): Result<string, string> {
   if (trimmed.length === 0)
     return ok(DEFAULT_POOL_NAME)
   if (!POOL_NAME_PATTERN.test(trimmed))
-    return err('Invalid X-Octorun-Pool header. Use 1 to 64 letters, digits, dots, underscores, or hyphens.')
+    return err('Invalid X-Pulld-Pool header. Use 1 to 64 letters, digits, dots, underscores, or hyphens.')
   return ok(trimmed)
 }
 
@@ -390,7 +390,7 @@ export class BridgeRelay extends DurableObject<Env> {
         return
       }
 
-      const secret = this.env.OCTORUN_BRIDGE_SECRET ?? ''
+      const secret = this.env.PULLD_BRIDGE_SECRET ?? ''
       const valid = await timingSafeTokenEqual(parsed.value.token, secret)
       if (!valid) {
         sendMessage(ws, { _tag: 'Error', message: 'Invalid bridge secret.' })
@@ -480,16 +480,16 @@ export class BridgeRelay extends DurableObject<Env> {
     if (!bearer)
       return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
 
-    const expectedToken = this.env.OCTORUN_CLIENT_TOKEN ?? ''
+    const expectedToken = this.env.PULLD_CLIENT_TOKEN ?? ''
     if (expectedToken && await timingSafeTokenEqual(bearer, expectedToken))
       return ok({ _tag: 'StaticToken' })
 
     const oidcPolicy = buildOidcPolicy({
-      ...(this.env.OCTORUN_OIDC_ALLOWED_OWNERS ? { allowedOwners: this.env.OCTORUN_OIDC_ALLOWED_OWNERS } : {}),
-      ...(this.env.OCTORUN_OIDC_ALLOWED_REPOS ? { allowedRepos: this.env.OCTORUN_OIDC_ALLOWED_REPOS } : {}),
-      ...(this.env.OCTORUN_OIDC_AUDIENCE ? { audience: this.env.OCTORUN_OIDC_AUDIENCE } : {}),
-      ...(this.env.OCTORUN_OIDC_ISSUER ? { issuer: this.env.OCTORUN_OIDC_ISSUER } : {}),
-      ...(this.env.OCTORUN_OIDC_JWKS_URL ? { jwksUrl: this.env.OCTORUN_OIDC_JWKS_URL } : {}),
+      ...(this.env.PULLD_OIDC_ALLOWED_OWNERS ? { allowedOwners: this.env.PULLD_OIDC_ALLOWED_OWNERS } : {}),
+      ...(this.env.PULLD_OIDC_ALLOWED_REPOS ? { allowedRepos: this.env.PULLD_OIDC_ALLOWED_REPOS } : {}),
+      ...(this.env.PULLD_OIDC_AUDIENCE ? { audience: this.env.PULLD_OIDC_AUDIENCE } : {}),
+      ...(this.env.PULLD_OIDC_ISSUER ? { issuer: this.env.PULLD_OIDC_ISSUER } : {}),
+      ...(this.env.PULLD_OIDC_JWKS_URL ? { jwksUrl: this.env.PULLD_OIDC_JWKS_URL } : {}),
       requestOrigin: new URL(request.url).origin,
     })
 
@@ -512,7 +512,7 @@ export class BridgeRelay extends DurableObject<Env> {
 
   private async handleChatCompletions(request: Request): Promise<Response> {
     const bearer = parseBearerToken(request.headers.get('authorization'))
-    const expectedToken = this.env.OCTORUN_CLIENT_TOKEN ?? ''
+    const expectedToken = this.env.PULLD_CLIENT_TOKEN ?? ''
     if (!bearer || !(await timingSafeTokenEqual(bearer, expectedToken)))
       return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
 
@@ -609,7 +609,7 @@ export class BridgeRelay extends DurableObject<Env> {
       return errorResponse(
         503,
         'worker_unavailable',
-        'No local Octorun review worker is online.',
+        'No local Pulld review worker is online.',
         { 'retry-after': RETRY_AFTER_SECONDS },
       )
     }
@@ -882,7 +882,7 @@ export default {
     if (url.pathname !== '/health' && url.pathname !== '/worker/connect' && url.pathname !== '/v1/chat/completions' && url.pathname !== '/v1/jobs/review' && url.pathname !== '/v1/jobs/conversation')
       return errorResponse(404, 'not_found', 'Not found.')
 
-    const pool = parsePoolName(request.headers.get('x-octorun-pool'))
+    const pool = parsePoolName(request.headers.get('x-pulld-pool'))
     if (pool._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', pool.error)
 

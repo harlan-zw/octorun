@@ -25,7 +25,7 @@ describe('standalone bundled dist/action.mjs', () => {
     for (const specifier of imports)
       expect(specifier.startsWith('node:')).toBe(true)
 
-    const isolatedDir = await mkdtemp(join(tmpdir(), 'octorun-action-bundle-'))
+    const isolatedDir = await mkdtemp(join(tmpdir(), 'pulld-action-bundle-'))
     tempDirs.push(isolatedDir)
     const isolatedBundle = join(isolatedDir, 'action.mjs')
     await copyFile(bundlePath, isolatedBundle)
@@ -43,6 +43,6 @@ describe('standalone bundled dist/action.mjs', () => {
     )
 
     expect(result.code).toBe(1)
-    expect(result.stderr).toContain('octorun action requires GITHUB_TOKEN.')
+    expect(result.stderr).toContain('pulld action requires GITHUB_TOKEN.')
   })
 })

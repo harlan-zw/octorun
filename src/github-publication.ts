@@ -4,16 +4,16 @@ import { githubId, githubObject } from './github-auth.ts'
 import { githubDigest, githubRepositoryPath } from './github.ts'
 import { err, ok } from './types.ts'
 
-export const publicationMarker = (key: string): string => `<!-- octorun:publication:${githubDigest(key)} -->`
-export const overviewMarker = (namespace: string): string => `<!-- octorun:overview:${githubDigest(namespace)} -->`
-export const findingMarker = (fingerprint: string): string => `<!-- octorun:finding:${githubDigest(fingerprint)} -->`
+export const publicationMarker = (key: string): string => `<!-- pulld:publication:${githubDigest(key)} -->`
+export const overviewMarker = (namespace: string): string => `<!-- pulld:overview:${githubDigest(namespace)} -->`
+export const findingMarker = (fingerprint: string): string => `<!-- pulld:finding:${githubDigest(fingerprint)} -->`
 
 const bodyWith = (body: string, ...markers: string[]): string => `${body.trim()}\n\n${markers.join('\n')}`
 const ownedBy = (value: unknown, actorId: number): boolean => githubObject(githubObject(value)?.user)?.id === actorId
-export function isOctorunFinding(value: unknown, actorId: number): boolean {
+export function isPulldFinding(value: unknown, actorId: number): boolean {
   const comment = githubObject(value)
   return ownedBy(value, actorId) && !githubId(comment?.in_reply_to_id) && typeof comment?.body === 'string'
-    && /\n<!-- octorun:finding:[a-f0-9]{64} -->\n<!-- octorun:publication:[a-f0-9]{64} -->$/.test(comment.body.trimEnd())
+    && /\n<!-- pulld:finding:[a-f0-9]{64} -->\n<!-- pulld:publication:[a-f0-9]{64} -->$/.test(comment.body.trimEnd())
 }
 function hasFinding(value: unknown, actorId: number, fingerprint: string, path: string, headSha: string): boolean {
   const object = githubObject(value)
@@ -64,7 +64,7 @@ export function createGitHubPublisher(options: { client: GitHubClient, nativeChe
     const marker = publicationMarker(context.publication.id)
     if (effect._tag === 'Check') {
       const output = githubObject(value?.output)
-      return githubObject(value?.app)?.id === client.auth.appId && value?.external_id === `octorun:${context.run.id}` && value?.name === effect.name && value?.head_sha === effect.headSha && value?.status === effect.phase.status && (effect.phase.status !== 'completed' || value?.conclusion === effect.phase.conclusion) && typeof output?.text === 'string' && output.text.includes(marker)
+      return githubObject(value?.app)?.id === client.auth.appId && value?.external_id === `pulld:${context.run.id}` && value?.name === effect.name && value?.head_sha === effect.headSha && value?.status === effect.phase.status && (effect.phase.status !== 'completed' || value?.conclusion === effect.phase.conclusion) && typeof output?.text === 'string' && output.text.includes(marker)
     }
     return ownedBy(object, botId) && typeof value?.body === 'string' && value.body.trimEnd().endsWith(marker) && (effect._tag !== 'Review' || value.commit_id === effect.headSha)
   }
@@ -167,14 +167,14 @@ export function createGitHubPublisher(options: { client: GitHubClient, nativeChe
       const existing = await checkRuns(context)
       if (existing._tag === 'Err')
         return existing
-      const previous = existing.value.find(raw => githubObject(githubObject(raw)?.app)?.id === client.auth.appId && githubObject(raw)?.external_id === `octorun:${context.run.id}` && githubObject(raw)?.name === effect.name && githubObject(raw)?.head_sha === effect.headSha)
+      const previous = existing.value.find(raw => githubObject(githubObject(raw)?.app)?.id === client.auth.appId && githubObject(raw)?.external_id === `pulld:${context.run.id}` && githubObject(raw)?.name === effect.name && githubObject(raw)?.head_sha === effect.headSha)
       const id = githubObject(previous)?.id
       path = githubId(id) ? `${root}/check-runs/${id}` : `${root}/check-runs`
       method = githubId(id) ? 'PATCH' : 'POST'
       const actions = effect.phase.status === 'completed'
         ? [{ label: 'Run again', description: 'Run this workflow again.', identifier: 'rerun' }]
         : [{ label: 'Cancel', description: 'Cancel this workflow run.', identifier: 'cancel' }]
-      body = { name: effect.name, head_sha: effect.headSha, external_id: `octorun:${context.run.id}`, ...effect.phase, ...(options.nativeCheckActions === true ? { actions } : {}), output: { title: effect.name.slice(0, 255), summary: effect.summary, text: marker }, ...(effect.detailsUrl === undefined ? {} : { details_url: effect.detailsUrl }) }
+      body = { name: effect.name, head_sha: effect.headSha, external_id: `pulld:${context.run.id}`, ...effect.phase, ...(options.nativeCheckActions === true ? { actions } : {}), output: { title: effect.name.slice(0, 255), summary: effect.summary, text: marker }, ...(effect.detailsUrl === undefined ? {} : { details_url: effect.detailsUrl }) }
     }
     else if (effect._tag === 'Reply') {
       access = 'review'
@@ -190,7 +190,7 @@ export function createGitHubPublisher(options: { client: GitHubClient, nativeChe
       if (bot._tag === 'Err')
         return bot
       const pullRequestUrl = String(githubObject(parent.value)?.pull_request_url)
-      if (!isOctorunFinding(parent.value, bot.value.id) || !pullRequestUrl.endsWith(`${root}/pulls/${effect.number}`))
+      if (!isPulldFinding(parent.value, bot.value.id) || !pullRequestUrl.endsWith(`${root}/pulls/${effect.number}`))
         return err({ _tag: 'Authorization', message: 'Replies require an App-owned finding in this pull request.' })
       path = `${root}/pulls/${effect.number}/comments/${rootId}/replies`
       body = { body: bodyWith(effect.body, marker) }

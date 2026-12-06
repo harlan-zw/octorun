@@ -791,8 +791,8 @@ export async function startBridgeRelay(options: BridgeRelayOptions): Promise<Bri
           503,
           formatOpenAIError(
             dispatchRequest._tag === 'Chat'
-              ? 'No local Octorun bridge worker is online.'
-              : 'No local Octorun review worker is online.',
+              ? 'No local Pulld bridge worker is online.'
+              : 'No local Pulld review worker is online.',
             'worker_unavailable',
           ),
           { 'retry-after': '30' },

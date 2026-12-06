@@ -128,7 +128,7 @@ export function openStore(options: StoreOptions) {
   try {
     const openedVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version)
     if (openedVersion > schemaVersion) {
-      throw new Error(`State schema ${openedVersion} requires a newer Octorun version. Restore a compatible backup before rollback.`)
+      throw new Error(`State schema ${openedVersion} requires a newer Pulld version. Restore a compatible backup before rollback.`)
     }
     db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;')
     db.exec(`

@@ -61,7 +61,7 @@ describe('cloudflare Worker relay /v1/jobs/conversation routing', () => {
 
   function makeConversationBody() {
     return {
-      repository: 'harlan-zw/octorun',
+      repository: 'harlan-zw/pulld',
       pullRequestNumber: 42,
       headSha: HEAD_SHA,
       baseSha: BASE_SHA,
@@ -95,8 +95,8 @@ describe('cloudflare Worker relay /v1/jobs/conversation routing', () => {
       getWebSockets: () => sockets,
     }
     const env = {
-      OCTORUN_CLIENT_TOKEN: CLIENT_TOKEN,
-      OCTORUN_BRIDGE_SECRET: BRIDGE_SECRET,
+      PULLD_CLIENT_TOKEN: CLIENT_TOKEN,
+      PULLD_BRIDGE_SECRET: BRIDGE_SECRET,
       WAIT_FOR_WORKER_MS: '50',
       JOB_TIMEOUT_MS: '5000',
       BRIDGE_RELAY: {

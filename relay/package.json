@@ -1,9 +1,9 @@
 {
-  "name": "octorun-relay",
+  "name": "pulld-relay",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Cloudflare Worker and Durable Object WebSocket relay for Octorun bridge.",
+  "description": "Cloudflare Worker and Durable Object WebSocket relay for Pulld bridge.",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",

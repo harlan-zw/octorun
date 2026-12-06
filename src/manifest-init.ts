@@ -61,7 +61,7 @@ export async function exchangeAppManifestCode(options: {
   const transport = options.fetch ?? globalThis.fetch
   const response = await transport(`${apiUrl}/app-manifests/${encodeURIComponent(options.code)}/conversions`, {
     method: 'POST',
-    headers: { 'accept': 'application/vnd.github+json', 'user-agent': 'octorun', 'x-github-api-version': '2022-11-28' },
+    headers: { 'accept': 'application/vnd.github+json', 'user-agent': 'pulld', 'x-github-api-version': '2022-11-28' },
     redirect: 'error',
   }).then(ok, () => err({ _tag: 'Transient', message: 'GitHub App Manifest conversion request failed.' }))
   if (response._tag === 'Err')
@@ -131,14 +131,14 @@ export async function startManifestSetupServer(options: {
 
     if (req.method === 'GET' && parsed.pathname === '/') {
       const manifest = buildGitHubAppManifest({
-        name: options.appName ?? 'octorun-reviewer',
+        name: options.appName ?? 'pulld-reviewer',
         url: origin,
         callbackUrl: `${origin}/callback`,
         ...(options.webhookUrl ? { webhookUrl: options.webhookUrl } : {}),
         ...(options.presets ? { presets: options.presets } : {}),
         ...(options.enableWrite ? { enableWrite: options.enableWrite } : {}),
       })
-      const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Create Octorun GitHub App</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:64px auto;padding:0 16px"><h1>Create Octorun GitHub App</h1><p>One click creates a private GitHub App with least-privilege permissions for Octorun.</p><form method="post" action="${escapeHtml(actionUrl)}"><input type="hidden" name="manifest" value="${escapeHtml(JSON.stringify(manifest))}"><button type="submit" style="padding:10px 18px;font-size:15px;cursor:pointer">Create GitHub App</button></form></body></html>`
+      const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Create Pulld GitHub App</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:64px auto;padding:0 16px"><h1>Create Pulld GitHub App</h1><p>One click creates a private GitHub App with least-privilege permissions for Pulld.</p><form method="post" action="${escapeHtml(actionUrl)}"><input type="hidden" name="manifest" value="${escapeHtml(JSON.stringify(manifest))}"><button type="submit" style="padding:10px 18px;font-size:15px;cursor:pointer">Create GitHub App</button></form></body></html>`
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
       res.end(html)
       return
@@ -154,7 +154,7 @@ export async function startManifestSetupServer(options: {
           return
         }
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-        res.end(`<!doctype html><html lang="en"><body style="font-family:system-ui,sans-serif;max-width:520px;margin:64px auto"><h1>Octorun App Created</h1><p>App ID: <code>${result.value.appId}</code>. Install the App on your repository at <a href="${escapeHtml(result.value.htmlUrl)}">${escapeHtml(result.value.htmlUrl)}</a>, then return to your terminal.</p></body></html>`)
+        res.end(`<!doctype html><html lang="en"><body style="font-family:system-ui,sans-serif;max-width:520px;margin:64px auto"><h1>Pulld App Created</h1><p>App ID: <code>${result.value.appId}</code>. Install the App on your repository at <a href="${escapeHtml(result.value.htmlUrl)}">${escapeHtml(result.value.htmlUrl)}</a>, then return to your terminal.</p></body></html>`)
         settle(result)
       })
       return

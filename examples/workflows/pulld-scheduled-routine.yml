@@ -5,7 +5,7 @@
 # GitHub pauses `on: schedule` workflows automatically after 60 days without commits.
 # Trigger `workflow_dispatch` manually or re-enable the workflow in the Actions tab if paused.
 
-name: Octorun Scheduled Routine
+name: Pulld Scheduled Routine
 
 on:
   schedule:
@@ -18,7 +18,7 @@ on:
         default: ''
 
 concurrency:
-  group: octorun-scheduled-routine
+  group: pulld-scheduled-routine
   cancel-in-progress: false
 
 permissions:
@@ -59,14 +59,14 @@ jobs:
       - name: Checkout default branch
         uses: actions/checkout@v4
 
-      - name: Run Octorun review via Job-Dispatch relay
-        uses: harlan-zw/octorun@v0.3.0
+      - name: Run Pulld review via Job-Dispatch relay
+        uses: harlan-zw/pulld@v0.4.0
         with:
           pull-request-number: ${{ matrix.pr_number }}
-          relay-url: ${{ vars.OCTORUN_RELAY_URL }}
+          relay-url: ${{ vars.PULLD_RELAY_URL }}
           relay-mode: job
-          # Or leave OCTORUN_RELAY_URL unset and pass api-key: ${{ secrets.OCTORUN_API_KEY }} + model.
+          # Or leave PULLD_RELAY_URL unset and pass api-key: ${{ secrets.PULLD_API_KEY }} + model.
           proof-mode: off
           github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
-          OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}
+          PULLD_CLIENT_TOKEN: ${{ secrets.PULLD_CLIENT_TOKEN }}

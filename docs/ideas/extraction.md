@@ -1,6 +1,6 @@
 # Package extraction
 
-Extract one headless package into `packages/octorun` first.
+Extract one headless package into `packages/pulld` first.
 Make Harlan Agent Kit consume it through explicit adapters.
 Prove the packed artifact before moving it into a separate repository.
 
@@ -23,7 +23,7 @@ The [source audit](source-audit.md) pins the inspected revision.
 | Later workflows | Issue work, Batch, Routines, release, Baseline repair, Take Ownership | Register individually after the generic runtime works. |
 
 Do not copy the entire store or expose its application-wide interface.
-Start a small Octorun schema for events, definitions, runs, attempts, waits, and publications.
+Start a small Pulld schema for events, definitions, runs, attempts, waits, and publications.
 Put review-specific records behind the review preset's store interface.
 Keep personal host records in the existing service database.
 
@@ -105,7 +105,7 @@ Do not garbage-collect active run inputs or unknown publication outcomes.
 Treat legacy comment markers, check names, finding IDs, and approvals as authority-bearing data.
 Do not adopt another App's comments by matching visible text.
 Preserve Harlan's namespace through an adapter during migration.
-Use a distinct namespace for new Octorun installations.
+Use a distinct namespace for new Pulld installations.
 
 Rollback needs the same ownership transfer and drain.
 Never run both controllers as publishers for the same workflow.

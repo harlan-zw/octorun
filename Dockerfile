@@ -14,12 +14,12 @@ WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-RUN useradd --create-home --uid 10001 octorun \
+RUN useradd --create-home --uid 10001 pulld \
   && mkdir -p /config /state /repos \
-  && chown -R octorun:octorun /config /state /repos /app
-USER octorun
+  && chown -R pulld:pulld /config /state /repos /app
+USER pulld
 ENV XDG_CONFIG_HOME=/config
 ENV XDG_STATE_HOME=/state
 EXPOSE 3333
 ENTRYPOINT ["node", "/app/dist/cli.mjs"]
-CMD ["serve", "--config", "/config/octorun/config.yaml"]
+CMD ["serve", "--config", "/config/pulld/config.yaml"]

@@ -42,7 +42,7 @@ function buildCleanReport(headSha: string, baseSha: string): ReviewReport {
   }
 }
 
-function makeOctorunFindingBody(): string {
+function makePulldFindingBody(): string {
   const fp = findingFingerprint({ path: 'src/auth.ts', side: 'RIGHT', evidence: 'if (!token) return true' })
   return `**Empty token bypass** (high, 95% confidence)\n\nReturning true on empty token bypasses auth.\n\n${findingMarker(fp)}\n${publicationMarker('pub-1')}`
 }
@@ -166,7 +166,7 @@ function createActionMockFetch(options: {
 }
 
 async function writeEvent(payload: Record<string, unknown>): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'octorun-trigger-'))
+  const dir = await mkdtemp(join(tmpdir(), 'pulld-trigger-'))
   dirs.push(dir)
   const filePath = join(dir, 'event.json')
   await writeFile(filePath, JSON.stringify(payload), 'utf8')
@@ -174,8 +174,8 @@ async function writeEvent(payload: Record<string, unknown>): Promise<string> {
 }
 
 describe('gitHub Action comment, label, and review-thread triggers', () => {
-  it('handles @octorun review and @octorun review full on issue_comment with Job-Dispatch full forwarding', async () => {
-    for (const [commentBody, expectedFull] of [['@octorun review', undefined], ['@octorun review full', true]] as const) {
+  it('handles @pulld review and @pulld review full on issue_comment with Job-Dispatch full forwarding', async () => {
+    for (const [commentBody, expectedFull] of [['@pulld review', undefined], ['@pulld review full', true]] as const) {
       const eventPath = await writeEvent({
         action: 'created',
         repository: { full_name: 'acme/repo' },
@@ -195,7 +195,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
         GITHUB_EVENT_NAME: 'issue_comment',
         GITHUB_EVENT_PATH: eventPath,
         INPUT_RELAY_URL: 'https://relay.example.net',
-        OCTORUN_CLIENT_TOKEN: 'oct_client',
+        PULLD_CLIENT_TOKEN: 'oct_client',
       }, { fetch: mock.fetch })
 
       expect(result._tag).toBe('Ok')
@@ -212,12 +212,12 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     }
   })
 
-  it('handles @octorun help with zero LLM calls and posts concise help comment', async () => {
+  it('handles @pulld help with zero LLM calls and posts concise help comment', async () => {
     const eventPath = await writeEvent({
       action: 'created',
       repository: { full_name: 'acme/repo' },
       issue: { number: 14, pull_request: { url: 'https://api.github.com/repos/acme/repo/pulls/14' } },
-      comment: { id: 502, body: '@octorun help', user: { id: 11, login: 'reader', type: 'User' } },
+      comment: { id: 502, body: '@pulld help', user: { id: 11, login: 'reader', type: 'User' } },
       sender: { id: 11, login: 'reader', type: 'User' },
     })
     const mock = createActionMockFetch({
@@ -240,7 +240,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       return
     expect(result.value.published).toBe(true)
     expect(result.value.shouldFail).toBe(false)
-    expect(result.value.reply).toContain('`@octorun`')
+    expect(result.value.reply).toContain('`@pulld`')
     expect(result.value.reply).toContain('`review full`')
     expect(mock.externalRequests).toHaveLength(0)
 
@@ -262,21 +262,21 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
         action: 'created',
         repository: { full_name: 'acme/repo' },
         issue: { number: 14, pull_request: {} },
-        comment: { id: 2, body: '@octorun review' },
+        comment: { id: 2, body: '@pulld review' },
         sender: { id: BOT_ID, login: 'github-actions[bot]', type: 'Bot' },
       },
       {
         action: 'created',
         repository: { full_name: 'acme/repo' },
         issue: { number: 14 },
-        comment: { id: 3, body: '@octorun review' },
+        comment: { id: 3, body: '@pulld review' },
         sender: { id: 10, login: 'dev', type: 'User' },
       },
       {
         action: 'created',
         repository: { full_name: 'acme/repo' },
         issue: { number: 14, pull_request: {} },
-        comment: { id: 4, body: '@octorun pause' },
+        comment: { id: 4, body: '@pulld pause' },
         sender: { id: 10, login: 'dev', type: 'User' },
       },
     ]
@@ -304,12 +304,12 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     }
   })
 
-  it('rejects unauthorized users requesting @octorun review before calling LLM or relay', async () => {
+  it('rejects unauthorized users requesting @pulld review before calling LLM or relay', async () => {
     const eventPath = await writeEvent({
       action: 'created',
       repository: { full_name: 'acme/repo' },
       issue: { number: 14, pull_request: {} },
-      comment: { id: 503, body: '@octorun review', user: { id: 99, login: 'outsider', type: 'User' } },
+      comment: { id: 503, body: '@pulld review', user: { id: 99, login: 'outsider', type: 'User' } },
       sender: { id: 99, login: 'outsider', type: 'User' },
     })
     const mock = createActionMockFetch({
@@ -326,7 +326,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       GITHUB_EVENT_NAME: 'issue_comment',
       GITHUB_EVENT_PATH: eventPath,
       INPUT_RELAY_URL: 'https://relay.example.net',
-      OCTORUN_CLIENT_TOKEN: 'oct_client',
+      PULLD_CLIENT_TOKEN: 'oct_client',
     }, { fetch: mock.fetch })
 
     expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
@@ -375,7 +375,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
             : {
                 INPUT_RELAY_URL: 'https://relay.example.net',
                 INPUT_RELAY_MODE: transport,
-                OCTORUN_CLIENT_TOKEN: 'fixture-client',
+                PULLD_CLIENT_TOKEN: 'fixture-client',
               }),
         }, { fetch: mock.fetch })
 
@@ -423,7 +423,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       action: 'labeled',
       repository: { full_name: 'acme/repo' },
       pull_request: { number: 14, head: { sha: HEAD_SHA } },
-      label: { name: '  Octorun:Review  ' },
+      label: { name: '  Pulld:Review  ' },
       sender: { id: 10, login: 'maintainer', type: 'User' },
     })
     const matchMock = createActionMockFetch({
@@ -436,9 +436,9 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       GITHUB_TOKEN: 'ghs_test',
       GITHUB_EVENT_NAME: 'pull_request_target',
       GITHUB_EVENT_PATH: matchingPath,
-      INPUT_TRIGGER_LABEL: 'octorun:review',
+      INPUT_TRIGGER_LABEL: 'pulld:review',
       INPUT_RELAY_URL: 'https://relay.example.net',
-      OCTORUN_CLIENT_TOKEN: 'oct_client',
+      PULLD_CLIENT_TOKEN: 'oct_client',
       INPUT_DRY_RUN: 'true',
     }, { fetch: matchMock.fetch })
 
@@ -449,11 +449,11 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     expect(matchMock.externalRequests[0]!.url).toBe('https://relay.example.net/v1/jobs/review')
   })
 
-  it('replies to an Octorun review-thread finding over Job-Dispatch POST /v1/jobs/conversation', async () => {
+  it('replies to a Pulld review-thread finding over Job-Dispatch POST /v1/jobs/conversation', async () => {
     const rootComment = {
       id: 700,
       user: { id: BOT_ID, login: 'github-actions[bot]', type: 'Bot' },
-      body: makeOctorunFindingBody(),
+      body: makePulldFindingBody(),
       path: 'src/auth.ts',
       line: 2,
       original_commit_id: HEAD_SHA,
@@ -499,7 +499,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       GITHUB_EVENT_NAME: 'pull_request_review_comment',
       GITHUB_EVENT_PATH: eventPath,
       INPUT_RELAY_URL: 'https://relay.example.net',
-      OCTORUN_CLIENT_TOKEN: 'oct_client',
+      PULLD_CLIENT_TOKEN: 'oct_client',
     }, { fetch: mock.fetch })
 
     expect(result._tag).toBe('Ok')
@@ -526,11 +526,11 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     expect(String(replyPost?.body?.body ?? '')).toContain('accepts missing credentials')
   })
 
-  it('replies to an Octorun review-thread finding using local direct provider mode', async () => {
+  it('replies to a Pulld review-thread finding using local direct provider mode', async () => {
     const rootComment = {
       id: 800,
       user: { id: BOT_ID, login: 'github-actions[bot]', type: 'Bot' },
-      body: makeOctorunFindingBody(),
+      body: makePulldFindingBody(),
       path: 'src/auth.ts',
       line: 2,
       original_commit_id: HEAD_SHA,
@@ -584,7 +584,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     expect(String(replyPost?.body?.body ?? '')).toContain('Yes, return false when token is empty.')
   })
 
-  it('cleanly ignores replies to non-Octorun review threads without invoking LLM or posting', async () => {
+  it('cleanly ignores replies to non-Pulld review threads without invoking LLM or posting', async () => {
     const humanRoot = {
       id: 900,
       user: { id: 55, login: 'reviewer', type: 'User' },
@@ -611,7 +611,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       pullRequestNumber: 14,
       rootComments: { 900: humanRoot },
       onExternalRequest: () => {
-        throw new Error('Non-Octorun thread must not invoke LLM or relay')
+        throw new Error('Non-Pulld thread must not invoke LLM or relay')
       },
     })
 
@@ -620,7 +620,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       GITHUB_EVENT_NAME: 'pull_request_review_comment',
       GITHUB_EVENT_PATH: eventPath,
       INPUT_RELAY_URL: 'https://relay.example.net',
-      OCTORUN_CLIENT_TOKEN: 'oct_client',
+      PULLD_CLIENT_TOKEN: 'oct_client',
     }, { fetch: mock.fetch })
 
     expect(result._tag).toBe('Ok')
@@ -637,7 +637,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     const rootComment = {
       id: 950,
       user: { id: BOT_ID, login: 'github-actions[bot]', type: 'Bot' },
-      body: makeOctorunFindingBody(),
+      body: makePulldFindingBody(),
       path: 'src/auth.ts',
       line: 2,
       original_commit_id: HEAD_SHA,
@@ -675,7 +675,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       GITHUB_EVENT_NAME: 'pull_request_review_comment',
       GITHUB_EVENT_PATH: eventPath,
       INPUT_RELAY_URL: 'https://relay.example.net',
-      OCTORUN_CLIENT_TOKEN: 'oct_client',
+      PULLD_CLIENT_TOKEN: 'oct_client',
     }, { fetch: mock.fetch })
 
     expect(result).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
@@ -686,7 +686,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
     const rootComment = {
       id: 960,
       user: { id: BOT_ID, login: 'github-actions[bot]', type: 'Bot' },
-      body: makeOctorunFindingBody(),
+      body: makePulldFindingBody(),
       path: 'src/auth.ts',
       line: 2,
       original_commit_id: HEAD_SHA,
@@ -710,7 +710,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       issue: { number: 14, state: 'closed', pull_request: { url: 'https://api.github.com/repos/acme/repo/pulls/14' } },
       comment: {
         id: 962,
-        body: '@octorun review',
+        body: '@pulld review',
         user: { id: 10, login: 'maintainer', type: 'User' },
       },
       sender: { id: 10, login: 'maintainer', type: 'User' },
@@ -733,7 +733,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       GITHUB_EVENT_NAME: 'pull_request_review_comment',
       GITHUB_EVENT_PATH: replyEventPath,
       INPUT_RELAY_URL: 'https://relay.example.net',
-      OCTORUN_CLIENT_TOKEN: 'oct_client',
+      PULLD_CLIENT_TOKEN: 'oct_client',
     }, { fetch: mock.fetch })
 
     expect(replyResult._tag).toBe('Ok')
@@ -748,7 +748,7 @@ describe('gitHub Action comment, label, and review-thread triggers', () => {
       GITHUB_EVENT_NAME: 'issue_comment',
       GITHUB_EVENT_PATH: reviewEventPath,
       INPUT_RELAY_URL: 'https://relay.example.net',
-      OCTORUN_CLIENT_TOKEN: 'oct_client',
+      PULLD_CLIENT_TOKEN: 'oct_client',
     }, { fetch: mock.fetch })
 
     expect(reviewResult._tag).toBe('Ok')

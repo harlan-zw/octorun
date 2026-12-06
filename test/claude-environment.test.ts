@@ -8,11 +8,11 @@ import { checkClaudeAuthentication, createClaudeProvider } from '../src/provider
 const roots: string[] = []
 const fixture = fileURLToPath(new URL('./fixtures/claude-environment.ts', import.meta.url))
 const controllerVariables = [
-  'OCTORUN_GITHUB_PRIVATE_KEY',
+  'PULLD_GITHUB_PRIVATE_KEY',
   'GH_TOKEN',
   'GITHUB_TOKEN',
   'APP_KEY',
-  'OCTORUN_API_KEY',
+  'PULLD_API_KEY',
   'NODE_OPTIONS',
   'LD_PRELOAD',
   'CLAUDE_CODE_OAUTH_TOKEN',
@@ -33,7 +33,7 @@ afterEach(async () => {
 })
 
 async function setup() {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-claude-env-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-claude-env-'))
   roots.push(root)
   const record = join(root, 'environment.json')
   const env = {
