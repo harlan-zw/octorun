@@ -293,6 +293,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     const env = {
       PULLD_BRIDGE_SECRET: 'bridge-secret',
       PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld,harlan-zw/mdream',
+      PULLD_OIDC_ALLOWED_WORKFLOW_REFS: 'harlan-zw/pulld/.github/workflows/reusable-review.yml@,harlan-zw/pulld/.github/workflows/pulld-review.yml@',
       WAIT_FOR_WORKER_MS: '50',
       JOB_TIMEOUT_MS: '5000',
       BRIDGE_RELAY: {
@@ -302,6 +303,16 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     const relay = new BridgeRelay(ctx as never, env as never)
 
     const validJwt = await signJwt(key.privateKey, { alg: 'RS256', kid: key.kid }, makeClaims())
+    const wrongWorkflowJwt = await signJwt(
+      key.privateKey,
+      { alg: 'RS256', kid: key.kid },
+      makeClaims({ job_workflow_ref: 'harlan-zw/pulld/.github/workflows/publish.yml@refs/heads/main' }),
+    )
+    const missingWorkflowJwt = await signJwt(
+      key.privateKey,
+      { alg: 'RS256', kid: key.kid },
+      makeClaims({ job_workflow_ref: undefined }),
+    )
 
     // 1. OIDC JWT must NEVER unlock /v1/chat/completions
     const chatRes = await workerHandler.fetch(
@@ -317,7 +328,34 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     )
     expect(chatRes.status).toBe(401)
 
-    // 2. OIDC JWT for harlan-zw/pulld cannot submit a review job claiming harlan-zw/mdream
+    // 2. OIDC JWT from a disallowed or missing job_workflow_ref returns 403
+    const wrongWorkflowRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'authorization': `Bearer ${wrongWorkflowJwt}`,
+        },
+        body: JSON.stringify(makeReviewBody('harlan-zw/pulld')),
+      }),
+      env as never,
+    )
+    expect(wrongWorkflowRes.status).toBe(403)
+    const missingWorkflowRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'authorization': `Bearer ${missingWorkflowJwt}`,
+        },
+        body: JSON.stringify(makeReviewBody('harlan-zw/pulld')),
+      }),
+      env as never,
+    )
+    expect(missingWorkflowRes.status).toBe(403)
+    expect(sockets[0]!.sent).toHaveLength(0)
+
+    // 3. OIDC JWT for harlan-zw/pulld cannot submit a review job claiming harlan-zw/mdream
     const spoofRes = await workerHandler.fetch(
       new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
         method: 'POST',

@@ -40,6 +40,7 @@ pnpm exec wrangler secret put PULLD_CLIENT_TOKEN
 - `PULLD_BRIDGE_SECRET`: Shared secret required by the `GET /worker/connect` handshake.
 - `PULLD_OIDC_ALLOWED_REPOS`: Comma-separated `owner/repo` allowlist verified against GitHub's JWKS and bound to each job payload's `repository`.
 - `PULLD_OIDC_ALLOWED_OWNERS`: Optional comma-separated GitHub owner allowlist for GitHub Actions OIDC JWTs.
+- `PULLD_OIDC_ALLOWED_WORKFLOW_REFS`: Optional comma-separated `job_workflow_ref` allowlist (exact ref or `<owner>/<repo>/.github/workflows/<file>.yml@` prefix) so only approved Pulld workflows can call the relay.
 - `PULLD_OIDC_AUDIENCE`: Optional expected JWT audience (defaults to the relay origin URL).
 - `PULLD_CLIENT_TOKEN`: Optional static bearer token accepted by `POST /v1/jobs/review`, `POST /v1/jobs/conversation`, and `POST /v1/chat/completions`.
 

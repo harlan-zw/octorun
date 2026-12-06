@@ -32,6 +32,7 @@ export interface Env {
   PULLD_BRIDGE_SECRET?: string
   PULLD_OIDC_ALLOWED_OWNERS?: string
   PULLD_OIDC_ALLOWED_REPOS?: string
+  PULLD_OIDC_ALLOWED_WORKFLOW_REFS?: string
   PULLD_OIDC_AUDIENCE?: string
   PULLD_OIDC_ISSUER?: string
   PULLD_OIDC_JWKS_URL?: string
@@ -487,6 +488,7 @@ export class BridgeRelay extends DurableObject<Env> {
     const oidcPolicy = buildOidcPolicy({
       ...(this.env.PULLD_OIDC_ALLOWED_OWNERS ? { allowedOwners: this.env.PULLD_OIDC_ALLOWED_OWNERS } : {}),
       ...(this.env.PULLD_OIDC_ALLOWED_REPOS ? { allowedRepos: this.env.PULLD_OIDC_ALLOWED_REPOS } : {}),
+      ...(this.env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS ? { allowedWorkflowRefs: this.env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS } : {}),
       ...(this.env.PULLD_OIDC_AUDIENCE ? { audience: this.env.PULLD_OIDC_AUDIENCE } : {}),
       ...(this.env.PULLD_OIDC_ISSUER ? { issuer: this.env.PULLD_OIDC_ISSUER } : {}),
       ...(this.env.PULLD_OIDC_JWKS_URL ? { jwksUrl: this.env.PULLD_OIDC_JWKS_URL } : {}),

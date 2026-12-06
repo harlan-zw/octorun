@@ -25,9 +25,10 @@
   // Required secrets (set with `wrangler secret put <NAME>`):
   //   PULLD_BRIDGE_SECRET: Shared secret for GET /worker/connect Hello handshakes.
   //
-  // Client authentication (configure GitHub Actions OIDC allowlists and/or static client token):
+  // Client authentication (OIDC-only recommended for GitHub Actions):
   //   PULLD_OIDC_ALLOWED_REPOS: Comma-separated owner/repo allowlist for GitHub Actions OIDC JWTs.
   //   PULLD_OIDC_ALLOWED_OWNERS: Comma-separated GitHub owner allowlist for GitHub Actions OIDC JWTs.
+  //   PULLD_OIDC_ALLOWED_WORKFLOW_REFS: Optional comma-separated job_workflow_ref exact refs or prefix@ allowlist.
   //   PULLD_OIDC_AUDIENCE: Optional expected OIDC audience (defaults to the relay origin).
   //   PULLD_CLIENT_TOKEN: Optional static bearer token for non-GitHub callers and POST /v1/chat/completions.
   //

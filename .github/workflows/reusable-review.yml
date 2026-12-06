@@ -27,10 +27,6 @@ on:
         required: false
         default: ''
         type: string
-    secrets:
-      PULLD_CLIENT_TOKEN:
-        description: Optional static relay client token when not using GitHub Actions OIDC.
-        required: false
 
 jobs:
   review:
@@ -60,5 +56,3 @@ jobs:
           fail-on-actionable: ${{ inputs.fail-on-actionable }}
           oidc-audience: ${{ inputs.oidc-audience }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-        env:
-          PULLD_CLIENT_TOKEN: ${{ secrets.PULLD_CLIENT_TOKEN }}
