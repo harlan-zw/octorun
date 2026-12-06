@@ -10,7 +10,8 @@ function writeResult(result: Result<JsonValue>, json: boolean): number {
     process.stderr.write(`${text}\n`)
     return 1
   }
-  process.stdout.write(`${json ? JSON.stringify(result.value) : JSON.stringify(result.value, null, 2)}\n`)
+  if (json)
+    process.stdout.write(`${JSON.stringify(result.value)}\n`)
   return 0
 }
 
@@ -19,26 +20,38 @@ async function main(args: string[]): Promise<number> {
   const parsed = parseCliArguments(effectiveArgs)
   if (parsed._tag === 'Err')
     return writeResult(parsed, args.includes('--json'))
+
   const command = parsed.value
-  if (command._tag !== 'Action')
-    return writeResult(err({ _tag: 'Configuration', message: 'The standalone Pulld action bundle only supports the action command.' }), args.includes('--json'))
+  if (command._tag !== 'Action') {
+    return writeResult(
+      err({ _tag: 'Configuration', message: 'The standalone Pulld action bundle only supports the action command.' }),
+      args.includes('--json'),
+    )
+  }
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    ...(command.relayUrl ? { INPUT_RELAY_URL: command.relayUrl } : {}),
-    ...(command.relayMode ? { INPUT_RELAY_MODE: command.relayMode } : {}),
+    ...(command.promptFile ? { INPUT_PROMPT_FILE: command.promptFile } : {}),
   }
+
   const outcome = await runActionFromEnv(env, {
-    dryRun: command.dryRun,
-    failOnActionable: command.failOnActionable,
-    proofMode: command.proofMode,
-    ...(command.outputFile ? { outputFile: command.outputFile } : {}),
-    ...(command.publishFile ? { publishFile: command.publishFile } : {}),
     ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
-    ...(command.relayMode ? { relayMode: command.relayMode } : {}),
+    ...(command.token ? { relayToken: command.token } : {}),
+    ...(command.prompt ? { prompt: command.prompt } : {}),
+    ...(command.agent ? { agent: command.agent } : {}),
+    ...(command.model ? { model: command.model } : {}),
+    ...(command.allowedOutputs ? { allowedOutputs: command.allowedOutputs } : {}),
+    ...(command.verifyCommand ? { verifyCommand: command.verifyCommand } : {}),
+    ...(command.maxVerifyRounds !== undefined ? { maxVerifyRounds: command.maxVerifyRounds } : {}),
+    ...(command.trustTier ? { trustTier: command.trustTier } : {}),
+    ...(command.waitForDaemonSec !== undefined ? { waitForDaemonSec: command.waitForDaemonSec } : {}),
+    ...(command.skipSnapshot ? { skipSnapshot: true } : {}),
+    ...(command.dryRun ? { dryRun: true } : {}),
   })
+
   if (outcome._tag === 'Err')
     return writeResult(outcome, command.json)
+
   const code = writeResult(ok(outcome.value as unknown as JsonValue), command.json)
   return outcome.value.shouldFail ? 1 : code
 }

@@ -22,22 +22,24 @@
       ]
     }
   ],
-  // Required secrets (set with `wrangler secret put <NAME>`):
-  //   PULLD_BRIDGE_SECRET: Shared secret for GET /worker/connect Hello handshakes.
+  // Optional R2 bucket for large repository snapshots (when omitted, snapshots are chunked in DO SQLite):
+  // "r2_buckets": [
+  //   {
+  //     "binding": "SNAPSHOTS",
+  //     "bucket_name": "pulld-snapshots"
+  //   }
+  // ],
   //
-  // Client authentication (OIDC-only recommended for GitHub Actions):
+  // Required secrets (set with `wrangler secret put <NAME>`):
+  //   PULLD_BRIDGE_SECRET: Shared secret for daemon /ws/daemon Hello handshakes and local owner CLI access.
+  //
+  // GitHub Actions OIDC authentication:
   //   PULLD_OIDC_ALLOWED_REPOS: Comma-separated owner/repo allowlist for GitHub Actions OIDC JWTs.
   //   PULLD_OIDC_ALLOWED_OWNERS: Comma-separated GitHub owner allowlist for GitHub Actions OIDC JWTs.
   //   PULLD_OIDC_ALLOWED_WORKFLOW_REFS: Optional comma-separated job_workflow_ref exact refs or prefix@ allowlist.
+  //   PULLD_OIDC_ALLOWED_TRUSTED_ACTORS: Optional comma-separated GitHub logins permitted to run trusted-tier jobs.
   //   PULLD_OIDC_AUDIENCE: Optional expected OIDC audience (defaults to the relay origin).
-  //   PULLD_CLIENT_TOKEN: Optional static bearer token for non-GitHub callers and POST /v1/chat/completions.
-  //
-  // Optional fallback secrets (used when no bridge connects within WAIT_FOR_WORKER_MS):
-  //   FALLBACK_BASE_URL: OpenAI-compatible API base URL (for example https://api.openai.com/v1).
-  //   FALLBACK_API_KEY: Bearer API key for the fallback provider.
-  //   FALLBACK_MODEL: Optional model override applied to forwarded fallback requests.
-  "vars": {
-    "WAIT_FOR_WORKER_MS": "15000",
-    "JOB_TIMEOUT_MS": "300000"
-  }
+  //   PULLD_OIDC_ISSUER: Optional OIDC issuer override (defaults to https://token.actions.githubusercontent.com).
+  //   PULLD_OIDC_JWKS_URL: Optional OIDC JWKS URL override.
+  "vars": {}
 }

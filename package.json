@@ -2,32 +2,36 @@
   "name": "pulld",
   "type": "module",
   "version": "0.4.0",
-  "description": "Run reactive GitHub workflows with your own agent provider.",
+  "description": "Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub primitives.",
   "license": "MIT",
   "exports": {
     ".": {
       "types": "./dist/types/index.d.ts",
       "import": "./dist/index.mjs"
     },
-    "./config": {
-      "types": "./dist/types/config.d.ts",
-      "import": "./dist/config.mjs"
+    "./protocol": {
+      "types": "./dist/types/protocol.d.ts",
+      "import": "./dist/protocol.mjs"
     },
-    "./server": {
-      "types": "./dist/types/server.d.ts",
-      "import": "./dist/server.mjs"
+    "./profile": {
+      "types": "./dist/types/profile.d.ts",
+      "import": "./dist/profile.mjs"
+    },
+    "./daemon": {
+      "types": "./dist/types/daemon.d.ts",
+      "import": "./dist/daemon.mjs"
+    },
+    "./drivers": {
+      "types": "./dist/types/drivers/index.d.ts",
+      "import": "./dist/drivers/index.mjs"
+    },
+    "./publisher": {
+      "types": "./dist/types/publisher.d.ts",
+      "import": "./dist/publisher.mjs"
     },
     "./github": {
       "types": "./dist/types/github.d.ts",
       "import": "./dist/github.mjs"
-    },
-    "./review": {
-      "types": "./dist/types/review.d.ts",
-      "import": "./dist/review.mjs"
-    },
-    "./providers": {
-      "types": "./dist/types/providers.d.ts",
-      "import": "./dist/providers.mjs"
     }
   },
   "bin": {
@@ -53,8 +57,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "prepack": "pnpm build",
-    "check": "pnpm lint && pnpm typecheck && pnpm test:run && pnpm build",
-    "export": "node --experimental-strip-types scripts/export.ts"
+    "check": "pnpm lint && pnpm typecheck && pnpm test:run && pnpm build"
   },
   "dependencies": {
     "yaml": "2.9.1"

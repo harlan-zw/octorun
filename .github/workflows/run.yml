@@ -1,0 +1,132 @@
+name: Pulld Run
+
+on:
+  workflow_call:
+    inputs:
+      relay-url:
+        description: URL of the Pulld relay Worker.
+        required: true
+        type: string
+      prompt:
+        description: Inline task prompt for the agent.
+        required: false
+        default: ''
+        type: string
+      prompt-file:
+        description: Repository-relative path to a Markdown prompt file.
+        required: false
+        default: ''
+        type: string
+      agent:
+        description: Agent backend (auto, claude, codex, agy, or opencode).
+        required: false
+        default: auto
+        type: string
+      model:
+        description: Optional explicit model override.
+        required: false
+        default: ''
+        type: string
+      allowed-outputs:
+        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue).
+        required: false
+        default: comment,post_review
+        type: string
+      verify:
+        description: Optional shell command run in-runner to verify agent patches before publishing.
+        required: false
+        default: ''
+        type: string
+      max-verify-rounds:
+        description: Maximum warm verify rounds for proposed patches.
+        required: false
+        default: 2
+        type: number
+      trust-tier:
+        description: Trust tier (trusted or untrusted).
+        required: false
+        default: trusted
+        type: string
+      wait-for-daemon:
+        description: Seconds to wait for an online daemon before exiting neutrally.
+        required: false
+        default: 30
+        type: number
+      app-id:
+        description: Optional GitHub App ID for bot-attributed publishing (e.g. harlan-github-agent).
+        required: false
+        default: ''
+        type: string
+      bot-name:
+        description: Optional git commit author and bot display name.
+        required: false
+        default: ''
+        type: string
+      bot-email:
+        description: Optional git commit author email.
+        required: false
+        default: ''
+        type: string
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+      metadata-json:
+        description: Optional JSON object passed as JobSpec.metadata for downstream plugins.
+        required: false
+        default: ''
+        type: string
+    secrets:
+      app-private-key:
+        description: Optional GitHub App PEM private key for bot-attributed publishing.
+        required: false
+      github-token:
+        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        required: false
+
+jobs:
+  pulld:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+      - name: Run Pulld Action
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.github-token || github.token }}
+          INPUT_RELAY_URL: ${{ inputs.relay-url }}
+          INPUT_PROMPT: ${{ inputs.prompt }}
+          INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
+          INPUT_AGENT: ${{ inputs.agent }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
+          INPUT_VERIFY: ${{ inputs.verify }}
+          INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
+          INPUT_TRUST_TIER: ${{ inputs.trust-tier }}
+          INPUT_WAIT_FOR_DAEMON: ${{ inputs.wait-for-daemon }}
+          INPUT_APP_ID: ${{ inputs.app-id }}
+          INPUT_APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
+          INPUT_BOT_NAME: ${{ inputs.bot-name }}
+          INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
+          INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+          INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
+        run: |
+          if [ -f dist/action.mjs ]; then
+            node dist/action.mjs action
+          else
+            npm exec --yes -- pulld action
+          fi

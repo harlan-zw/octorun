@@ -1,138 +1,199 @@
 import type {
-  BridgeCapability,
-  BridgeProviderStatus,
-  ConversationJobRequestPayload,
-  OpenAIChatRequest,
-  RelayFrame,
-  ReviewJobRequestPayload,
-} from '../../src/bridge-protocol.ts'
+  AgentBackend,
+  ClientToRelayFrame,
+  DaemonDriverStatus,
+  DaemonStatus,
+  DaemonToRelayFrame,
+  JobEvent,
+  JobEventPayload,
+  JobSpec,
+  JobState,
+  JobSummary,
+  JobTrigger,
+  RelayToClientFrame,
+  RelayToDaemonFrame,
+  TrustTier,
+} from '../../src/protocol.ts'
 import type { JsonObject, JsonValue, Result } from '../../src/types.ts'
-import type { VerifiedOidcIdentity } from './oidc.ts'
+import type { OidcPolicy, VerifiedOidcIdentity } from './oidc.ts'
 import { DurableObject } from 'cloudflare:workers'
 import {
-  formatOpenAIError,
-  parseBridgeCapabilities,
-  parseBridgeProviderStatuses,
-  parseConversationJobRequestPayload,
-  parseOpenAIChatRequest,
-  parseReviewJobRequestPayload,
-  parseWorkerFrame,
-} from '../../src/bridge-protocol.ts'
-import { buildOidcPolicy, looksLikeJwt, verifyGitHubOidcJwt } from './oidc.ts'
+  clampAllowedOutputsForTrustTier,
+  MAX_SNAPSHOT_BYTES,
+  parseClientFrame,
+  parseDaemonFrame,
+  parseDriverStatuses,
+  parseJobEventPayload,
+  parseJobSpec,
+  PROTOCOL_VERSION,
+  SNAPSHOT_TTL_MS,
+} from '../../src/protocol.ts'
+import { err, isPlainObject, ok } from '../../src/types.ts'
+import { buildOidcPolicy, deriveMaxTrustTier, looksLikeJwt, verifyGitHubOidcJwt } from './oidc.ts'
 
-export type { BridgeCapability, BridgeProviderKind, BridgeProviderStatus, ConversationJobRequestPayload, ReviewJobRequestPayload } from '../../src/bridge-protocol.ts'
+export type {
+  AgentBackend,
+  ClientToRelayFrame,
+  DaemonDriverStatus,
+  DaemonStatus,
+  DaemonToRelayFrame,
+  JobEvent,
+  JobEventPayload,
+  JobSpec,
+  JobState,
+  JobSummary,
+  RelayToClientFrame,
+  RelayToDaemonFrame,
+  TrustTier,
+} from '../../src/protocol.ts'
 export type { JsonObject, JsonValue, Result } from '../../src/types.ts'
-
-const ok = <T>(value: T): Result<T, never> => ({ _tag: 'Ok', value })
-const err = <E>(error: E): Result<never, E> => ({ _tag: 'Err', error })
 
 export interface Env {
   BRIDGE_RELAY: DurableObjectNamespace<BridgeRelay>
-  PULLD_CLIENT_TOKEN?: string
+  SNAPSHOTS?: R2Bucket
   PULLD_BRIDGE_SECRET?: string
   PULLD_OIDC_ALLOWED_OWNERS?: string
   PULLD_OIDC_ALLOWED_REPOS?: string
   PULLD_OIDC_ALLOWED_WORKFLOW_REFS?: string
+  PULLD_OIDC_ALLOWED_TRUSTED_ACTORS?: string
   PULLD_OIDC_AUDIENCE?: string
   PULLD_OIDC_ISSUER?: string
   PULLD_OIDC_JWKS_URL?: string
-  WAIT_FOR_WORKER_MS?: string
-  JOB_TIMEOUT_MS?: string
-  FALLBACK_BASE_URL?: string
-  FALLBACK_API_KEY?: string
-  FALLBACK_MODEL?: string
 }
 
-type WorkerAttachment
-  = | { authenticated: false }
-    | {
-      authenticated: true
-      workerId: string
-      providerId: string
-      maxConcurrency: number
-      capabilities: BridgeCapability[]
-      providers: BridgeProviderStatus[]
-    }
+type DaemonSocketAttachment
+  = | {
+    role: 'daemon'
+    authenticated: false
+    pool: string
+  }
+  | {
+    role: 'daemon'
+    authenticated: true
+    pool: string
+    daemonId: string
+    hostname?: string
+    maxConcurrency: number
+    drivers: DaemonDriverStatus[]
+    connectedAt: number
+  }
 
-type AuthenticatedAttachment = Extract<WorkerAttachment, { authenticated: true }>
+type AuthenticatedDaemonAttachment = Extract<DaemonSocketAttachment, { authenticated: true }>
 
-type JobAuthIdentity
-  = | { _tag: 'StaticToken' }
-    | VerifiedOidcIdentity
+interface ClientSocketAttachment {
+  role: 'client'
+  authenticated: true
+  authKind: 'secret' | 'oidc'
+  repo?: string
+  jobId?: string
+  cancelOnDisconnect: boolean
+}
 
-type DispatchRequest
-  = | { _tag: 'Chat', body: OpenAIChatRequest }
-    | { _tag: 'ReviewJob', payload: ReviewJobRequestPayload }
-    | { _tag: 'ConversationJob', payload: ConversationJobRequestPayload }
+type SocketAttachment = DaemonSocketAttachment | ClientSocketAttachment
 
-type JobOutcome
-  = | { _tag: 'Completed', status: number, body: JsonValue }
-    | { _tag: 'TimedOut' }
-    | { _tag: 'ClientAborted' }
-    | { _tag: 'WorkerDisconnected', reason: string }
+type CallerIdentity
+  = | { _tag: 'BridgeSecret' }
+    | { _tag: 'Oidc', identity: VerifiedOidcIdentity, policy: OidcPolicy }
 
 type ReadBodyError
   = | { _tag: 'PayloadTooLarge' }
     | { _tag: 'InvalidJson', message: string }
     | { _tag: 'ReadFailed', message: string }
 
-interface PendingJob {
-  readonly jobId: string
-  readonly kind: DispatchRequest['_tag']
-  readonly worker: WebSocket
-  readonly resolve: (outcome: JobOutcome) => void
-  readonly cleanup: () => void
-}
-
-interface WorkerCandidate {
+interface DaemonCandidate {
   readonly socket: WebSocket
-  readonly attachment: AuthenticatedAttachment
-  readonly active: number
+  readonly attachment: AuthenticatedDaemonAttachment
 }
 
-const MAX_BODY_BYTES = 2 * 1024 * 1024
-const DEFAULT_WAIT_FOR_WORKER_MS = 15_000
-const DEFAULT_JOB_TIMEOUT_MS = 300_000
+interface JobRow extends Record<string, SqlStorageValue> {
+  id: string
+  repo: string
+  trigger: string
+  trust_tier: string
+  backend: string
+  state: string
+  daemon_id: string | null
+  spec_json: string
+  created_at: number
+  updated_at: number
+  last_seq: number
+}
+
+interface EventRow extends Record<string, SqlStorageValue> {
+  job_id: string
+  seq: number
+  ts: number
+  payload_json: string
+}
+
+interface SnapshotChunkRow extends Record<string, SqlStorageValue> {
+  chunk_index: number
+  data: ArrayBuffer
+  content_type: string
+  repo: string | null
+  expires_at: number
+}
+
+interface CountRow extends Record<string, SqlStorageValue> {
+  count: number
+}
+
+interface DaemonActiveRow extends Record<string, SqlStorageValue> {
+  daemon_id: string
+  count: number
+}
+
+interface MinTsRow extends Record<string, SqlStorageValue> {
+  min_ts: number | null
+}
+
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+const SNAPSHOT_CHUNK_BYTES = 512 * 1024
+const COMPLETED_JOB_TTL_MS = 24 * 60 * 60 * 1000
 const DEFAULT_POOL_NAME = 'default'
 const POOL_NAME_PATTERN = /^[\w.-]{1,64}$/
+const ID_PATTERN = /^[\w-]{4,128}$/
+const SNAPSHOT_ROUTE_PATTERN = /^\/v1\/snapshots\/([^/]+)$/
+const JOB_CANCEL_ROUTE_PATTERN = /^\/v1\/jobs\/([^/]+)\/cancel$/
 const UNAUTHORIZED_CLOSE_CODE = 4001
-const RETRY_AFTER_SECONDS = '30'
+const MAX_PS_JOBS = 200
 
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder()
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value))
-    return false
-  const proto = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
 }
 
-function isPositiveInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 1
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
 }
 
-function parsePositiveInt(raw: string | undefined, fallback: number): number {
-  if (!raw)
-    return fallback
-  const parsed = Number(raw)
-  if (!Number.isFinite(parsed) || parsed < 1)
-    return fallback
-  return Math.floor(parsed)
+function isTerminalState(state: string): state is 'succeeded' | 'failed' | 'cancelled' {
+  return state === 'succeeded' || state === 'failed' || state === 'cancelled'
 }
 
-function parsePoolName(header: string | null): Result<string, string> {
-  if (header === null)
+function isKnownRoute(pathname: string): boolean {
+  if (
+    pathname === '/health'
+    || pathname === '/v1/ps'
+    || pathname === '/v1/jobs'
+    || pathname === '/ws/daemon'
+    || pathname === '/ws/client'
+  ) {
+    return true
+  }
+  return SNAPSHOT_ROUTE_PATTERN.test(pathname) || JOB_CANCEL_ROUTE_PATTERN.test(pathname)
+}
+
+function parsePoolName(raw: string | null): Result<string, string> {
+  if (raw === null)
     return ok(DEFAULT_POOL_NAME)
-  const trimmed = header.trim()
+  const trimmed = raw.trim()
   if (trimmed.length === 0)
     return ok(DEFAULT_POOL_NAME)
   if (!POOL_NAME_PATTERN.test(trimmed))
-    return err('Invalid X-Pulld-Pool header. Use 1 to 64 letters, digits, dots, underscores, or hyphens.')
+    return err('Invalid pool name. Use 1 to 64 letters, digits, dots, underscores, or hyphens.')
   return ok(trimmed)
 }
 
@@ -141,66 +202,6 @@ function parseBearerToken(header: string | null): string | null {
     return null
   const match = /^Bearer\s+(\S+)$/i.exec(header.trim())
   return match?.[1] ?? null
-}
-
-function aggregateProviders(lists: Iterable<readonly BridgeProviderStatus[]>): BridgeProviderStatus[] {
-  const byKey = new Map<string, BridgeProviderStatus>()
-  for (const list of lists) {
-    for (const provider of list) {
-      const key = `${provider.kind}:${provider.id}`
-      const existing = byKey.get(key)
-      if (!existing || (!existing.ready && provider.ready))
-        byKey.set(key, provider)
-    }
-  }
-  return [...byKey.values()]
-}
-
-function providerStatusToJson(provider: BridgeProviderStatus): JsonObject {
-  return {
-    kind: provider.kind,
-    id: provider.id,
-    ready: provider.ready,
-    ...(provider.detail !== undefined ? { detail: provider.detail } : {}),
-  }
-}
-
-function parseWorkerAttachment(raw: unknown): WorkerAttachment {
-  if (!isPlainObject(raw) || raw.authenticated !== true)
-    return { authenticated: false }
-  if (!isNonEmptyString(raw.workerId) || !isNonEmptyString(raw.providerId) || !isPositiveInteger(raw.maxConcurrency))
-    return { authenticated: false }
-  const parsedCaps = raw.capabilities !== undefined ? parseBridgeCapabilities(raw.capabilities) : null
-  const capabilities: BridgeCapability[] = parsedCaps && parsedCaps._tag === 'Ok' ? parsedCaps.value : ['chat']
-  const parsedProviders = raw.providers !== undefined ? parseBridgeProviderStatuses(raw.providers) : null
-  const providers: BridgeProviderStatus[] = parsedProviders && parsedProviders._tag === 'Ok' ? parsedProviders.value : []
-  return {
-    authenticated: true,
-    workerId: raw.workerId,
-    providerId: raw.providerId,
-    maxConcurrency: raw.maxConcurrency,
-    capabilities,
-    providers,
-  }
-}
-
-function selectIdleWorker(candidates: readonly WorkerCandidate[], capability: BridgeCapability): WorkerCandidate | null {
-  let selected: WorkerCandidate | null = null
-  let selectedLoad = Number.POSITIVE_INFINITY
-
-  for (const candidate of candidates) {
-    if (!candidate.attachment.capabilities.includes(capability))
-      continue
-    if (candidate.active >= candidate.attachment.maxConcurrency)
-      continue
-    const load = candidate.active / candidate.attachment.maxConcurrency
-    if (load < selectedLoad) {
-      selected = candidate
-      selectedLoad = load
-    }
-  }
-
-  return selected
 }
 
 async function timingSafeTokenEqual(provided: string, expected: string): Promise<boolean> {
@@ -218,7 +219,96 @@ async function timingSafeTokenEqual(provided: string, expected: string): Promise
   return diff === 0
 }
 
-async function readBoundedJsonObject(request: Request, maxBytes: number): Promise<Result<JsonObject, ReadBodyError>> {
+function toUint8Array(blob: unknown): Uint8Array {
+  if (blob instanceof Uint8Array)
+    return blob
+  if (blob instanceof ArrayBuffer)
+    return new Uint8Array(blob)
+  if (ArrayBuffer.isView(blob))
+    return new Uint8Array(blob.buffer, blob.byteOffset, blob.byteLength)
+  return new Uint8Array(0)
+}
+
+function aggregateDrivers(lists: Iterable<readonly DaemonDriverStatus[]>): DaemonDriverStatus[] {
+  const byKey = new Map<string, DaemonDriverStatus>()
+  for (const list of lists) {
+    for (const driver of list) {
+      const key = `${driver.kind}:${driver.id}`
+      const existing = byKey.get(key)
+      if (!existing || (!existing.ready && driver.ready))
+        byKey.set(key, driver)
+    }
+  }
+  return [...byKey.values()]
+}
+
+function driverStatusToJson(driver: DaemonDriverStatus): JsonObject {
+  return {
+    kind: driver.kind,
+    id: driver.id,
+    ready: driver.ready,
+    ...(driver.detail !== undefined ? { detail: driver.detail } : {}),
+  }
+}
+
+function jobRowToSummary(row: JobRow): JobSummary {
+  return {
+    id: row.id,
+    repo: row.repo,
+    trigger: row.trigger as JobTrigger,
+    trustTier: row.trust_tier as TrustTier,
+    backend: row.backend as AgentBackend,
+    state: row.state as JobState,
+    ...(row.daemon_id !== null ? { daemonId: row.daemon_id } : {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastSeq: row.last_seq,
+  }
+}
+
+function parseSocketAttachment(raw: unknown): SocketAttachment | null {
+  if (!isPlainObject(raw))
+    return null
+  if (raw.role === 'daemon') {
+    const pool = isNonEmptyString(raw.pool) ? raw.pool : DEFAULT_POOL_NAME
+    if (raw.authenticated !== true)
+      return { role: 'daemon', authenticated: false, pool }
+    if (
+      !isNonEmptyString(raw.daemonId)
+      || !isPositiveInt(raw.maxConcurrency)
+      || typeof raw.connectedAt !== 'number'
+      || !Number.isFinite(raw.connectedAt)
+    ) {
+      return { role: 'daemon', authenticated: false, pool }
+    }
+    const parsedDrivers = raw.drivers !== undefined ? parseDriverStatuses(raw.drivers) : null
+    const drivers: DaemonDriverStatus[] = parsedDrivers && parsedDrivers._tag === 'Ok' ? parsedDrivers.value : []
+    return {
+      role: 'daemon',
+      authenticated: true,
+      pool,
+      daemonId: raw.daemonId,
+      ...(isNonEmptyString(raw.hostname) ? { hostname: raw.hostname } : {}),
+      maxConcurrency: raw.maxConcurrency,
+      drivers,
+      connectedAt: raw.connectedAt,
+    }
+  }
+  if (raw.role === 'client' && raw.authenticated === true) {
+    const authKind = raw.authKind === 'oidc' ? 'oidc' : 'secret'
+    return {
+      role: 'client',
+      authenticated: true,
+      authKind,
+      ...(isNonEmptyString(raw.repo) ? { repo: raw.repo } : {}),
+      ...(isNonEmptyString(raw.jobId) ? { jobId: raw.jobId } : {}),
+      cancelOnDisconnect: raw.cancelOnDisconnect === true,
+    }
+  }
+  return null
+}
+
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Result<Uint8Array<ArrayBuffer>, ReadBodyError>> {
   const contentLengthHeader = request.headers.get('content-length')
   if (contentLengthHeader !== null) {
     const declaredLength = Number(contentLengthHeader)
@@ -227,7 +317,7 @@ async function readBoundedJsonObject(request: Request, maxBytes: number): Promis
   }
 
   if (!request.body)
-    return err({ _tag: 'InvalidJson', message: 'Request body is required.' })
+    return ok(new Uint8Array(new ArrayBuffer(0)))
 
   const reader = request.body.getReader()
   const chunks: Uint8Array[] = []
@@ -257,16 +347,26 @@ async function readBoundedJsonObject(request: Request, maxBytes: number): Promis
     reader.releaseLock()
   }
 
-  const combined = new Uint8Array(totalBytes)
+  const combined = new Uint8Array(new ArrayBuffer(totalBytes))
   let offset = 0
   for (const chunk of chunks) {
     combined.set(chunk, offset)
     offset += chunk.byteLength
   }
+  return ok(combined)
+}
+
+async function readBoundedJsonObject(request: Request, maxBytes: number): Promise<Result<JsonObject, ReadBodyError>> {
+  if (!request.body)
+    return err({ _tag: 'InvalidJson', message: 'Request body is required.' })
+
+  const bytesResult = await readBoundedBytes(request, maxBytes)
+  if (bytesResult._tag === 'Err')
+    return bytesResult
 
   let parsed: unknown
   try {
-    parsed = JSON.parse(textDecoder.decode(combined))
+    parsed = JSON.parse(textDecoder.decode(bytesResult.value))
   }
   catch {
     return err({ _tag: 'InvalidJson', message: 'Request body must be valid JSON.' })
@@ -284,18 +384,8 @@ function jsonResponse(body: JsonValue, status: number, extraHeaders?: Record<str
   return new Response(JSON.stringify(body), { status, headers })
 }
 
-function errorResponse(status: number, type: string, message: string, extraHeaders?: Record<string, string>): Response {
-  return jsonResponse(formatOpenAIError(message, type) as unknown as JsonValue, status, extraHeaders)
-}
-
-function chatResultToResponse(status: number, body: JsonValue): Response {
-  if (status === 204 || status === 304)
-    return new Response(null, { status })
-  const serialized = typeof body === 'string' ? body : JSON.stringify(body)
-  return new Response(serialized, {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
-  })
+function errorResponse(status: number, code: string, message: string, extraHeaders?: Record<string, string>): Response {
+  return jsonResponse({ ok: false, error: { code, message } }, status, extraHeaders)
 }
 
 function normalizeCloseCode(code: number): number {
@@ -313,9 +403,9 @@ function safeClose(ws: WebSocket, code: number, reason: string): void {
   }
 }
 
-function sendMessage(ws: WebSocket, message: RelayFrame): boolean {
+function sendDaemonFrame(ws: WebSocket, frame: RelayToDaemonFrame): boolean {
   try {
-    ws.send(JSON.stringify(message))
+    ws.send(JSON.stringify(frame))
     return true
   }
   catch {
@@ -323,185 +413,321 @@ function sendMessage(ws: WebSocket, message: RelayFrame): boolean {
   }
 }
 
+function sendClientFrame(ws: WebSocket, frame: RelayToClientFrame): boolean {
+  try {
+    ws.send(JSON.stringify(frame))
+    return true
+  }
+  catch {
+    return false
+  }
+}
+
+function daemonMatchesBackend(drivers: readonly DaemonDriverStatus[], backend: AgentBackend): boolean {
+  if (backend === 'auto')
+    return drivers.some(driver => driver.ready)
+  return drivers.some(driver => driver.kind === backend && driver.ready)
+}
+
+function selectBestDaemon(
+  candidates: readonly DaemonCandidate[],
+  activeCounts: ReadonlyMap<string, number>,
+  backend: AgentBackend,
+): DaemonCandidate | null {
+  let selected: DaemonCandidate | null = null
+  let selectedLoad = Number.POSITIVE_INFINITY
+  let selectedConnectedAt = Number.POSITIVE_INFINITY
+
+  for (const candidate of candidates) {
+    const { daemonId, maxConcurrency, drivers, connectedAt } = candidate.attachment
+    if (!daemonMatchesBackend(drivers, backend))
+      continue
+    const active = activeCounts.get(daemonId) ?? 0
+    if (active >= maxConcurrency)
+      continue
+    const load = active / maxConcurrency
+    if (load < selectedLoad || (load === selectedLoad && connectedAt < selectedConnectedAt)) {
+      selected = candidate
+      selectedLoad = load
+      selectedConnectedAt = connectedAt
+    }
+  }
+
+  return selected
+}
+
 export class BridgeRelay extends DurableObject<Env> {
-  private readonly pendingJobs = new Map<string, PendingJob>()
-  private readonly activeJobsBySocket = new Map<WebSocket, Set<string>>()
-  private readonly workerWaiters = new Set<() => void>()
+  private schemaReady = false
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
-    // Reply to exact Ping frames without waking the Durable Object from hibernation.
-    this.ctx.setWebSocketAutoResponse(
-      new WebSocketRequestResponsePair('{"_tag":"Ping"}', '{"_tag":"Pong"}'),
-    )
+  }
+
+  private ensureSchema(): void {
+    if (this.schemaReady)
+      return
+    const sql = this.ctx.storage.sql
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        trigger TEXT NOT NULL,
+        trust_tier TEXT NOT NULL,
+        backend TEXT NOT NULL,
+        state TEXT NOT NULL,
+        daemon_id TEXT,
+        spec_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS events (
+        job_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (job_id, seq)
+      )
+    `)
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS snapshots (
+        id TEXT NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        content_type TEXT NOT NULL,
+        repo TEXT,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (id, chunk_index)
+      )
+    `)
+    sql.exec('CREATE INDEX IF NOT EXISTS idx_jobs_state_created ON jobs (state, created_at)')
+    sql.exec('CREATE INDEX IF NOT EXISTS idx_snapshots_expires ON snapshots (expires_at)')
+    this.schemaReady = true
   }
 
   override async fetch(request: Request): Promise<Response> {
+    this.ensureSchema()
     const url = new URL(request.url)
 
     if (url.pathname === '/health') {
       if (request.method !== 'GET')
-        return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'GET' })
-      const workers = this.listAuthenticatedWorkers()
-      return jsonResponse({
-        ok: true,
-        connectedWorkers: workers.length,
-        activeJobs: this.pendingJobs.size,
-        providers: aggregateProviders(workers.map(worker => worker.attachment.providers)).map(providerStatusToJson),
-      }, 200)
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'GET' })
+      return this.handleHealth()
     }
 
-    if (url.pathname === '/worker/connect') {
+    if (url.pathname === '/v1/ps') {
       if (request.method !== 'GET')
-        return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'GET' })
-      return this.handleWorkerConnect(request)
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'GET' })
+      return this.handlePs(request)
     }
 
-    if (url.pathname === '/v1/chat/completions') {
+    if (url.pathname === '/v1/jobs') {
       if (request.method !== 'POST')
-        return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'POST' })
-      return this.handleChatCompletions(request)
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      return this.handleCreateJob(request)
     }
 
-    if (url.pathname === '/v1/jobs/review') {
+    const cancelMatch = JOB_CANCEL_ROUTE_PATTERN.exec(url.pathname)
+    if (cancelMatch) {
       if (request.method !== 'POST')
-        return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'POST' })
-      return this.handleJobDispatch(request, 'review')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'POST' })
+      const jobId = decodeURIComponent(cancelMatch[1] ?? '')
+      return this.handleCancelJob(request, jobId)
     }
 
-    if (url.pathname === '/v1/jobs/conversation') {
-      if (request.method !== 'POST')
-        return errorResponse(405, 'invalid_request_error', 'Method not allowed.', { allow: 'POST' })
-      return this.handleJobDispatch(request, 'conversation')
+    const snapshotMatch = SNAPSHOT_ROUTE_PATTERN.exec(url.pathname)
+    if (snapshotMatch) {
+      const snapshotId = decodeURIComponent(snapshotMatch[1] ?? '')
+      if (request.method === 'PUT')
+        return this.handlePutSnapshot(request, snapshotId)
+      if (request.method === 'GET')
+        return this.handleGetSnapshot(request, snapshotId)
+      return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'GET, PUT' })
+    }
+
+    if (url.pathname === '/ws/daemon') {
+      if (request.method !== 'GET')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'GET' })
+      return this.handleDaemonConnect(request)
+    }
+
+    if (url.pathname === '/ws/client') {
+      if (request.method !== 'GET')
+        return errorResponse(405, 'method_not_allowed', 'Method not allowed.', { allow: 'GET' })
+      return this.handleClientConnect(request)
     }
 
     return errorResponse(404, 'not_found', 'Not found.')
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const raw = typeof message === 'string' ? message : textDecoder.decode(message)
-    const attachment = parseWorkerAttachment(ws.deserializeAttachment())
-    const parsed = parseWorkerFrame(raw)
-
-    if (!attachment.authenticated) {
-      if (parsed._tag === 'Err' || parsed.value._tag !== 'Hello') {
-        const reason = parsed._tag === 'Err' ? parsed.error.message : 'Expected Hello handshake.'
-        sendMessage(ws, { _tag: 'Error', message: reason })
-        safeClose(ws, UNAUTHORIZED_CLOSE_CODE, reason)
-        return
-      }
-
-      const secret = this.env.PULLD_BRIDGE_SECRET ?? ''
-      const valid = await timingSafeTokenEqual(parsed.value.token, secret)
-      if (!valid) {
-        sendMessage(ws, { _tag: 'Error', message: 'Invalid bridge secret.' })
-        safeClose(ws, UNAUTHORIZED_CLOSE_CODE, 'Invalid bridge secret.')
-        return
-      }
-
-      const authenticatedAttachment: WorkerAttachment = {
-        authenticated: true,
-        workerId: parsed.value.workerId,
-        providerId: parsed.value.providerId,
-        maxConcurrency: parsed.value.maxConcurrency,
-        capabilities: parsed.value.capabilities ?? ['chat'],
-        providers: parsed.value.providers ?? [],
-      }
-      ws.serializeAttachment(authenticatedAttachment)
-
-      if (!sendMessage(ws, { _tag: 'Welcome', workerId: parsed.value.workerId })) {
-        safeClose(ws, 1011, 'Failed to send Welcome.')
-        return
-      }
-
-      this.notifyWorkerWaiters()
+    this.ensureSchema()
+    const rawText = typeof message === 'string' ? message : textDecoder.decode(message)
+    const attachment = parseSocketAttachment(ws.deserializeAttachment())
+    if (!attachment) {
+      safeClose(ws, UNAUTHORIZED_CLOSE_CODE, 'Unknown socket attachment.')
       return
     }
 
-    if (parsed._tag === 'Err')
-      return
-
-    switch (parsed.value._tag) {
-      case 'Ping':
-        sendMessage(ws, { _tag: 'Pong' })
-        return
-      case 'Pong':
-      case 'Hello':
-        return
-      case 'ChatResponse':
-      case 'ReviewJobResponse':
-      case 'ConversationJobResponse': {
-        const pending = this.pendingJobs.get(parsed.value.jobId)
-        const expectedKind: DispatchRequest['_tag'] = parsed.value._tag === 'ChatResponse'
-          ? 'Chat'
-          : parsed.value._tag === 'ReviewJobResponse'
-            ? 'ReviewJob'
-            : 'ConversationJob'
-        if (!pending || pending.kind !== expectedKind || pending.worker !== ws)
-          return
-        this.unregisterJob(pending.jobId, ws)
-        pending.cleanup()
-        pending.resolve({
-          _tag: 'Completed',
-          status: parsed.value.status,
-          body: parsed.value.body,
-        })
-        this.notifyWorkerWaiters()
-      }
+    let parsedJson: unknown
+    try {
+      parsedJson = JSON.parse(rawText)
     }
+    catch {
+      if (attachment.role === 'daemon') {
+        sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Frame must be valid JSON.' })
+        if (!attachment.authenticated)
+          safeClose(ws, UNAUTHORIZED_CLOSE_CODE, 'Frame must be valid JSON.')
+      }
+      else {
+        sendClientFrame(ws, { _tag: 'RelayError', message: 'Frame must be valid JSON.' })
+      }
+      return
+    }
+
+    if (attachment.role === 'daemon') {
+      await this.handleDaemonMessage(ws, attachment, parsedJson)
+      return
+    }
+
+    await this.handleClientMessage(ws, attachment, parsedJson)
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
-    this.failJobsForSocket(ws, reason || 'Worker WebSocket closed.', false)
+    this.ensureSchema()
+    const attachment = parseSocketAttachment(ws.deserializeAttachment())
+    if (attachment?.role === 'daemon' && attachment.authenticated) {
+      await this.failJobsForDaemon(attachment.daemonId, 'Daemon disconnected.')
+    }
+    else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
+      await this.cancelJob(attachment.jobId, 'Client disconnected.')
+    }
     safeClose(ws, code, reason)
   }
 
   override async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
-    this.failJobsForSocket(ws, 'Worker WebSocket error.', true)
+    this.ensureSchema()
+    const attachment = parseSocketAttachment(ws.deserializeAttachment())
+    if (attachment?.role === 'daemon' && attachment.authenticated) {
+      await this.failJobsForDaemon(attachment.daemonId, 'Daemon disconnected.')
+    }
+    else if (attachment?.role === 'client' && attachment.cancelOnDisconnect && attachment.jobId) {
+      await this.cancelJob(attachment.jobId, 'Client disconnected.')
+    }
     safeClose(ws, 1011, 'WebSocket error.')
   }
 
-  private handleWorkerConnect(request: Request): Response {
-    const upgrade = request.headers.get('upgrade')
-    if (upgrade?.toLowerCase() !== 'websocket')
-      return errorResponse(426, 'invalid_request_error', 'Expected WebSocket upgrade.')
+  override async alarm(): Promise<void> {
+    this.ensureSchema()
+    const now = Date.now()
 
-    const pair = new WebSocketPair()
-    const client = pair[0]
-    const server = pair[1]
+    // 1. Purge expired SQLite snapshots.
+    this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE expires_at <= ?', now)
 
-    this.ctx.acceptWebSocket(server)
-    server.serializeAttachment({ authenticated: false } satisfies WorkerAttachment)
+    // 2. Purge expired R2 snapshots if an R2 bucket is bound.
+    if (this.env.SNAPSHOTS)
+      await this.purgeExpiredR2Snapshots(this.env.SNAPSHOTS, now)
 
-    return new Response(null, { status: 101, webSocket: client })
+    // 3. Purge terminal jobs older than 24h and their orphaned events.
+    const jobCutoff = now - COMPLETED_JOB_TTL_MS
+    this.ctx.storage.sql.exec(
+      'DELETE FROM jobs WHERE state IN (\'succeeded\', \'failed\', \'cancelled\') AND updated_at <= ?',
+      jobCutoff,
+    )
+    this.ctx.storage.sql.exec('DELETE FROM events WHERE job_id NOT IN (SELECT id FROM jobs)')
+
+    // 4. Reschedule next cleanup alarm if snapshots or completed jobs remain.
+    const nextSnapshot = this.ctx.storage.sql
+      .exec<MinTsRow>('SELECT MIN(expires_at) AS min_ts FROM snapshots')
+      .toArray()[0]
+      ?.min_ts ?? null
+    const nextCompletedJobUpdated = this.ctx.storage.sql
+      .exec<MinTsRow>(
+        'SELECT MIN(updated_at) AS min_ts FROM jobs WHERE state IN (\'succeeded\', \'failed\', \'cancelled\')',
+      )
+      .toArray()[0]
+      ?.min_ts ?? null
+
+    const candidates: number[] = []
+    if (nextSnapshot !== null)
+      candidates.push(nextSnapshot)
+    if (nextCompletedJobUpdated !== null)
+      candidates.push(nextCompletedJobUpdated + COMPLETED_JOB_TTL_MS)
+
+    if (candidates.length > 0) {
+      const nextAlarm = Math.max(now + 1_000, Math.min(...candidates))
+      await this.ctx.storage.setAlarm(nextAlarm)
+    }
   }
 
-  private async authenticateJobRequest(request: Request): Promise<Result<JobAuthIdentity, Response>> {
-    const bearer = parseBearerToken(request.headers.get('authorization'))
-    if (!bearer)
-      return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
+  private async purgeExpiredR2Snapshots(bucket: R2Bucket, now: number): Promise<void> {
+    let cursor: string | undefined
+    while (true) {
+      const listed = await bucket.list(cursor !== undefined ? { cursor } : undefined)
+      const expiredKeys: string[] = []
+      for (const obj of listed.objects) {
+        const rawExp = obj.customMetadata?.expiresAt
+        const parsedExp = rawExp ? Number(rawExp) : Number.NaN
+        const expiresAt = Number.isFinite(parsedExp) ? parsedExp : obj.uploaded.getTime() + SNAPSHOT_TTL_MS
+        if (expiresAt <= now)
+          expiredKeys.push(obj.key)
+      }
+      if (expiredKeys.length > 0)
+        await bucket.delete(expiredKeys)
+      if (!listed.truncated)
+        break
+      cursor = listed.cursor
+    }
+  }
 
-    const expectedToken = this.env.PULLD_CLIENT_TOKEN ?? ''
-    if (expectedToken && await timingSafeTokenEqual(bearer, expectedToken))
-      return ok({ _tag: 'StaticToken' })
+  private async scheduleCleanupAlarm(targetMs: number): Promise<void> {
+    const existing = await this.ctx.storage.getAlarm()
+    if (existing === null || existing > targetMs)
+      await this.ctx.storage.setAlarm(targetMs)
+  }
 
-    const oidcPolicy = buildOidcPolicy({
+  private buildOidcPolicyForOrigin(requestOrigin: string): OidcPolicy | null {
+    return buildOidcPolicy({
       ...(this.env.PULLD_OIDC_ALLOWED_OWNERS ? { allowedOwners: this.env.PULLD_OIDC_ALLOWED_OWNERS } : {}),
       ...(this.env.PULLD_OIDC_ALLOWED_REPOS ? { allowedRepos: this.env.PULLD_OIDC_ALLOWED_REPOS } : {}),
       ...(this.env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS ? { allowedWorkflowRefs: this.env.PULLD_OIDC_ALLOWED_WORKFLOW_REFS } : {}),
+      ...(this.env.PULLD_OIDC_ALLOWED_TRUSTED_ACTORS ? { allowedTrustedActors: this.env.PULLD_OIDC_ALLOWED_TRUSTED_ACTORS } : {}),
       ...(this.env.PULLD_OIDC_AUDIENCE ? { audience: this.env.PULLD_OIDC_AUDIENCE } : {}),
       ...(this.env.PULLD_OIDC_ISSUER ? { issuer: this.env.PULLD_OIDC_ISSUER } : {}),
       ...(this.env.PULLD_OIDC_JWKS_URL ? { jwksUrl: this.env.PULLD_OIDC_JWKS_URL } : {}),
-      requestOrigin: new URL(request.url).origin,
+      requestOrigin,
     })
+  }
 
-    if (oidcPolicy && looksLikeJwt(bearer)) {
+  private async authenticateRequest(
+    request: Request,
+    options?: { allowQueryToken?: boolean },
+  ): Promise<Result<CallerIdentity, Response>> {
+    const url = new URL(request.url)
+    let token = parseBearerToken(request.headers.get('authorization'))
+    if (!token && options?.allowQueryToken) {
+      const queryToken = url.searchParams.get('token')?.trim()
+      if (queryToken)
+        token = queryToken
+    }
+
+    if (!token)
+      return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
+
+    const secret = this.env.PULLD_BRIDGE_SECRET ?? ''
+    if (secret && await timingSafeTokenEqual(token, secret))
+      return ok({ _tag: 'BridgeSecret' })
+
+    const oidcPolicy = this.buildOidcPolicyForOrigin(url.origin)
+    if (oidcPolicy && looksLikeJwt(token)) {
       const verified = await verifyGitHubOidcJwt({
-        token: bearer,
+        token,
         policy: oidcPolicy,
       })
       if (verified._tag === 'Ok')
-        return ok(verified.value)
+        return ok({ _tag: 'Oidc', identity: verified.value, policy: oidcPolicy })
       if (verified.error._tag === 'Forbidden')
         return err(errorResponse(403, 'authorization_error', verified.error.message))
       if (verified.error._tag === 'JwksUnavailable')
@@ -512,368 +738,853 @@ export class BridgeRelay extends DurableObject<Env> {
     return err(errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.'))
   }
 
-  private async handleChatCompletions(request: Request): Promise<Response> {
-    const bearer = parseBearerToken(request.headers.get('authorization'))
-    const expectedToken = this.env.PULLD_CLIENT_TOKEN ?? ''
-    if (!bearer || !(await timingSafeTokenEqual(bearer, expectedToken)))
-      return errorResponse(401, 'authentication_error', 'Invalid or missing bearer token.')
-
-    const bodyResult = await readBoundedJsonObject(request, MAX_BODY_BYTES)
-    if (bodyResult._tag === 'Err') {
-      switch (bodyResult.error._tag) {
-        case 'PayloadTooLarge':
-          return errorResponse(413, 'invalid_request_error', 'Request body exceeds 2 MiB limit.')
-        case 'InvalidJson':
-        case 'ReadFailed':
-          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
-      }
-    }
-
-    const validatedBody = parseOpenAIChatRequest(bodyResult.value)
-    if (validatedBody._tag === 'Err')
-      return errorResponse(400, 'invalid_request_error', validatedBody.error.message)
-
-    const waitMs = parsePositiveInt(this.env.WAIT_FOR_WORKER_MS, DEFAULT_WAIT_FOR_WORKER_MS)
-    const jobTimeoutMs = parsePositiveInt(this.env.JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
-    const waitDeadline = Date.now() + waitMs
-
-    const dispatched = await this.acquireAndDispatch({ _tag: 'Chat', body: validatedBody.value }, 'chat', waitDeadline, jobTimeoutMs, request.signal)
-
-    if (dispatched === null) {
-      if (request.signal.aborted)
-        return errorResponse(499, 'client_closed_request', 'Client closed the request before dispatch.')
-      return this.handleNoWorkerAvailable(validatedBody.value as unknown as JsonObject, jobTimeoutMs, request.signal)
-    }
-
-    const outcome = await dispatched
-    switch (outcome._tag) {
-      case 'Completed':
-        return chatResultToResponse(outcome.status, outcome.body)
-      case 'TimedOut':
-        return errorResponse(504, 'timeout_error', 'Bridge worker timed out before responding.')
-      case 'ClientAborted':
-        return errorResponse(499, 'client_closed_request', 'Client closed the request.')
-      case 'WorkerDisconnected':
-        return errorResponse(502, 'bad_gateway', `Bridge worker disconnected: ${outcome.reason}`)
-    }
+  private handleHealth(): Response {
+    const daemons = this.listAuthenticatedDaemons()
+    const activeJobs = this.ctx.storage.sql
+      .exec<CountRow>('SELECT COUNT(*) AS count FROM jobs WHERE state = \'running\'')
+      .toArray()[0]
+      ?.count ?? 0
+    const providers = aggregateDrivers(daemons.map(d => d.attachment.drivers)).map(driverStatusToJson)
+    return jsonResponse({
+      ok: true,
+      connectedWorkers: daemons.length,
+      activeJobs,
+      providers,
+    }, 200)
   }
 
-  private async handleJobDispatch(request: Request, kind: 'review' | 'conversation'): Promise<Response> {
-    const auth = await this.authenticateJobRequest(request)
+  private async handlePs(request: Request): Promise<Response> {
+    const auth = await this.authenticateRequest(request)
     if (auth._tag === 'Err')
       return auth.error
 
-    const bodyResult = await readBoundedJsonObject(request, MAX_BODY_BYTES)
+    const activeCounts = this.getActiveJobCountsByDaemon()
+    const daemons: DaemonStatus[] = this.listAuthenticatedDaemons().map(({ attachment }) => ({
+      daemonId: attachment.daemonId,
+      ...(attachment.hostname !== undefined ? { hostname: attachment.hostname } : {}),
+      maxConcurrency: attachment.maxConcurrency,
+      activeJobs: activeCounts.get(attachment.daemonId) ?? 0,
+      drivers: attachment.drivers,
+      connectedAt: attachment.connectedAt,
+    }))
+
+    const jobRows = auth.value._tag === 'Oidc'
+      ? this.ctx.storage.sql
+          .exec<JobRow>(
+            'SELECT * FROM jobs WHERE LOWER(repo) = ? ORDER BY created_at DESC LIMIT ?',
+            auth.value.identity.repository.toLowerCase(),
+            MAX_PS_JOBS,
+          )
+          .toArray()
+      : this.ctx.storage.sql
+          .exec<JobRow>('SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?', MAX_PS_JOBS)
+          .toArray()
+
+    const jobs: JobSummary[] = jobRows.map(jobRowToSummary)
+    return jsonResponse({
+      ok: true,
+      daemons: daemons as unknown as JsonValue,
+      jobs: jobs as unknown as JsonValue,
+    }, 200)
+  }
+
+  private async handlePutSnapshot(request: Request, snapshotId: string): Promise<Response> {
+    const auth = await this.authenticateRequest(request)
+    if (auth._tag === 'Err')
+      return auth.error
+
+    if (!ID_PATTERN.test(snapshotId))
+      return errorResponse(400, 'invalid_request_error', 'Snapshot id must be 4 to 128 alphanumeric, underscore, or hyphen characters.')
+
+    const bodyResult = await readBoundedBytes(request, MAX_SNAPSHOT_BYTES)
     if (bodyResult._tag === 'Err') {
-      switch (bodyResult.error._tag) {
-        case 'PayloadTooLarge':
-          return errorResponse(413, 'invalid_request_error', 'Request body exceeds 2 MiB limit.')
-        case 'InvalidJson':
-        case 'ReadFailed':
-          return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+      if (bodyResult.error._tag === 'PayloadTooLarge')
+        return errorResponse(413, 'payload_too_large', `Snapshot exceeds ${MAX_SNAPSHOT_BYTES} byte limit.`)
+      return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+    }
+
+    const bytes = bodyResult.value
+    const contentType = request.headers.get('content-type')?.trim() || 'application/octet-stream'
+    const now = Date.now()
+    const expiresAt = now + SNAPSHOT_TTL_MS
+    const ownerRepo = auth.value._tag === 'Oidc' ? auth.value.identity.repository.toLowerCase() : null
+
+    if (this.env.SNAPSHOTS) {
+      await this.env.SNAPSHOTS.put(snapshotId, bytes, {
+        httpMetadata: { contentType },
+        customMetadata: {
+          expiresAt: String(expiresAt),
+          ...(ownerRepo !== null ? { repo: ownerRepo } : {}),
+        },
+      })
+    }
+    else {
+      this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE id = ?', snapshotId)
+      if (bytes.byteLength === 0) {
+        this.ctx.storage.sql.exec(
+          'INSERT INTO snapshots (id, chunk_index, data, content_type, repo, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+          snapshotId,
+          0,
+          new Uint8Array(0),
+          contentType,
+          ownerRepo,
+          expiresAt,
+        )
+      }
+      else {
+        let chunkIndex = 0
+        for (let offset = 0; offset < bytes.byteLength; offset += SNAPSHOT_CHUNK_BYTES) {
+          const chunk = bytes.subarray(offset, Math.min(offset + SNAPSHOT_CHUNK_BYTES, bytes.byteLength))
+          this.ctx.storage.sql.exec(
+            'INSERT INTO snapshots (id, chunk_index, data, content_type, repo, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
+            snapshotId,
+            chunkIndex,
+            chunk,
+            contentType,
+            ownerRepo,
+            expiresAt,
+          )
+          chunkIndex++
+        }
       }
     }
 
-    let dispatchRequest: DispatchRequest
-    let payloadRepository: string
-    if (kind === 'review') {
-      const validated = parseReviewJobRequestPayload(bodyResult.value)
-      if (validated._tag === 'Err')
-        return errorResponse(400, 'invalid_request_error', validated.error.message)
-      payloadRepository = validated.value.repository
-      dispatchRequest = { _tag: 'ReviewJob', payload: validated.value }
-    }
-    else {
-      const validated = parseConversationJobRequestPayload(bodyResult.value)
-      if (validated._tag === 'Err')
-        return errorResponse(400, 'invalid_request_error', validated.error.message)
-      payloadRepository = validated.value.repository
-      dispatchRequest = { _tag: 'ConversationJob', payload: validated.value }
+    await this.scheduleCleanupAlarm(expiresAt)
+
+    return jsonResponse({
+      ok: true,
+      id: snapshotId,
+      bytes: bytes.byteLength,
+      expiresAt,
+    }, 201)
+  }
+
+  private async handleGetSnapshot(request: Request, snapshotId: string): Promise<Response> {
+    const auth = await this.authenticateRequest(request)
+    if (auth._tag === 'Err')
+      return auth.error
+
+    if (!ID_PATTERN.test(snapshotId))
+      return errorResponse(400, 'invalid_request_error', 'Invalid snapshot id.')
+
+    const now = Date.now()
+
+    if (this.env.SNAPSHOTS) {
+      const obj = await this.env.SNAPSHOTS.get(snapshotId)
+      if (!obj)
+        return errorResponse(404, 'not_found', 'Snapshot not found.')
+
+      const expiresAt = Number(obj.customMetadata?.expiresAt ?? '0')
+      if (!Number.isFinite(expiresAt) || expiresAt <= now) {
+        await this.env.SNAPSHOTS.delete(snapshotId)
+        return errorResponse(404, 'not_found', 'Snapshot has expired.')
+      }
+
+      const storedRepo = obj.customMetadata?.repo?.toLowerCase() ?? null
+      if (auth.value._tag === 'Oidc' && !this.oidcCanAccessSnapshot(auth.value.identity.repository, snapshotId, storedRepo))
+        return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to read this snapshot.')
+
+      const data = await obj.arrayBuffer()
+      return new Response(data, {
+        status: 200,
+        headers: {
+          'content-type': obj.httpMetadata?.contentType || 'application/octet-stream',
+          'cache-control': 'no-store',
+        },
+      })
     }
 
-    if (auth.value._tag === 'Oidc' && auth.value.repository.toLowerCase() !== payloadRepository.toLowerCase()) {
-      return errorResponse(
-        403,
-        'authorization_error',
-        `OIDC token repository ${auth.value.repository} does not match job payload repository ${payloadRepository}.`,
+    const rows = this.ctx.storage.sql
+      .exec<SnapshotChunkRow>(
+        'SELECT chunk_index, data, content_type, repo, expires_at FROM snapshots WHERE id = ? ORDER BY chunk_index ASC',
+        snapshotId,
       )
+      .toArray()
+
+    const first = rows[0]
+    if (!first)
+      return errorResponse(404, 'not_found', 'Snapshot not found.')
+
+    if (first.expires_at <= now) {
+      this.ctx.storage.sql.exec('DELETE FROM snapshots WHERE id = ?', snapshotId)
+      return errorResponse(404, 'not_found', 'Snapshot has expired.')
     }
 
-    const waitMs = parsePositiveInt(this.env.WAIT_FOR_WORKER_MS, DEFAULT_WAIT_FOR_WORKER_MS)
-    const jobTimeoutMs = parsePositiveInt(this.env.JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
-    const waitDeadline = Date.now() + waitMs
+    if (auth.value._tag === 'Oidc' && !this.oidcCanAccessSnapshot(auth.value.identity.repository, snapshotId, first.repo))
+      return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to read this snapshot.')
 
-    const dispatched = await this.acquireAndDispatch(dispatchRequest, 'review-job', waitDeadline, jobTimeoutMs, request.signal)
+    const chunks = rows.map(row => toUint8Array(row.data))
+    let totalBytes = 0
+    for (const chunk of chunks)
+      totalBytes += chunk.byteLength
 
-    if (dispatched === null) {
-      if (request.signal.aborted)
-        return errorResponse(499, 'client_closed_request', 'Client closed the request before dispatch.')
-      return errorResponse(
-        503,
-        'worker_unavailable',
-        'No local Pulld review worker is online.',
-        { 'retry-after': RETRY_AFTER_SECONDS },
-      )
+    const combined = new Uint8Array(new ArrayBuffer(totalBytes))
+    let offset = 0
+    for (const chunk of chunks) {
+      combined.set(chunk, offset)
+      offset += chunk.byteLength
     }
 
-    const outcome = await dispatched
-    switch (outcome._tag) {
-      case 'Completed':
-        return chatResultToResponse(outcome.status, outcome.body)
-      case 'TimedOut':
-        return errorResponse(504, 'timeout_error', 'Bridge worker timed out before responding.')
-      case 'ClientAborted':
-        return errorResponse(499, 'client_closed_request', 'Client closed the request.')
-      case 'WorkerDisconnected':
-        return errorResponse(502, 'bad_gateway', `Bridge worker disconnected: ${outcome.reason}`)
+    return new Response(combined, {
+      status: 200,
+      headers: {
+        'content-type': first.content_type || 'application/octet-stream',
+        'cache-control': 'no-store',
+      },
+    })
+  }
+
+  private oidcCanAccessSnapshot(oidcRepo: string, snapshotId: string, storedRepo: string | null): boolean {
+    const repoLower = oidcRepo.toLowerCase()
+    if (storedRepo !== null)
+      return storedRepo.toLowerCase() === repoLower
+
+    // Fallback: permit OIDC caller if a job for that repo explicitly references this snapshot id.
+    const rows = this.ctx.storage.sql
+      .exec<Pick<JobRow, 'spec_json'>>('SELECT spec_json FROM jobs WHERE LOWER(repo) = ?', repoLower)
+      .toArray()
+    const suffix = `/v1/snapshots/${snapshotId}`
+    return rows.some(row => row.spec_json.includes(suffix))
+  }
+
+  private async handleCreateJob(request: Request): Promise<Response> {
+    const auth = await this.authenticateRequest(request)
+    if (auth._tag === 'Err')
+      return auth.error
+
+    const bodyResult = await readBoundedJsonObject(request, MAX_JSON_BODY_BYTES)
+    if (bodyResult._tag === 'Err') {
+      if (bodyResult.error._tag === 'PayloadTooLarge')
+        return errorResponse(413, 'payload_too_large', 'Request body exceeds 2 MiB limit.')
+      return errorResponse(400, 'invalid_request_error', bodyResult.error.message)
+    }
+
+    const parsedSpec = parseJobSpec(bodyResult.value)
+    if (parsedSpec._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', parsedSpec.error.message)
+
+    let spec: JobSpec = parsedSpec.value
+    const repoFull = `${spec.repo.owner}/${spec.repo.name}`
+
+    if (auth.value._tag === 'Oidc') {
+      if (auth.value.identity.repository.toLowerCase() !== repoFull.toLowerCase()) {
+        return errorResponse(
+          403,
+          'authorization_error',
+          `OIDC token repository ${auth.value.identity.repository} does not match job repository ${repoFull}.`,
+        )
+      }
+
+      const maxTier = deriveMaxTrustTier(auth.value.identity, auth.value.policy)
+      if (spec.trustTier === 'trusted' && maxTier === 'untrusted') {
+        spec = {
+          ...spec,
+          trustTier: 'untrusted',
+          allowedOutputs: clampAllowedOutputsForTrustTier(spec.allowedOutputs, 'untrusted'),
+        }
+      }
+    }
+
+    spec = {
+      ...spec,
+      allowedOutputs: clampAllowedOutputsForTrustTier(spec.allowedOutputs, spec.trustTier),
+    }
+
+    const existing = this.getJob(spec.id)
+    if (existing)
+      return errorResponse(409, 'conflict', `Job ${spec.id} already exists.`)
+
+    const now = Date.now()
+    const queuedEvent: JobEventPayload = {
+      type: 'job.queued',
+      repo: repoFull,
+      trigger: spec.trigger,
+      trustTier: spec.trustTier,
+    }
+
+    this.ctx.storage.sql.exec(
+      `INSERT INTO jobs (id, repo, trigger, trust_tier, backend, state, daemon_id, spec_json, created_at, updated_at, last_seq)
+       VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, 1)`,
+      spec.id,
+      repoFull,
+      spec.trigger,
+      spec.trustTier,
+      spec.backend,
+      JSON.stringify(spec),
+      now,
+      now,
+    )
+    this.ctx.storage.sql.exec(
+      'INSERT INTO events (job_id, seq, ts, payload_json) VALUES (?, 1, ?, ?)',
+      spec.id,
+      now,
+      JSON.stringify(queuedEvent),
+    )
+
+    this.dispatchQueuedJobs()
+
+    const current = this.getJob(spec.id)
+    const state = (current?.state ?? 'queued') as JobState
+
+    return jsonResponse({
+      ok: true,
+      jobId: spec.id,
+      state,
+      trustTier: spec.trustTier,
+      allowedOutputs: spec.allowedOutputs,
+      wsPath: `/ws/client?jobId=${encodeURIComponent(spec.id)}`,
+    }, 201)
+  }
+
+  private async handleCancelJob(request: Request, jobId: string): Promise<Response> {
+    const auth = await this.authenticateRequest(request)
+    if (auth._tag === 'Err')
+      return auth.error
+
+    if (!ID_PATTERN.test(jobId))
+      return errorResponse(400, 'invalid_request_error', 'Invalid job id.')
+
+    const job = this.getJob(jobId)
+    if (!job)
+      return errorResponse(404, 'not_found', 'Job not found.')
+
+    if (auth.value._tag === 'Oidc' && job.repo.toLowerCase() !== auth.value.identity.repository.toLowerCase())
+      return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to cancel this job.')
+
+    let reason = 'Cancelled by client.'
+    if (request.body) {
+      const bodyResult = await readBoundedBytes(request, 16_384)
+      if (bodyResult._tag === 'Ok' && bodyResult.value.byteLength > 0) {
+        try {
+          const parsed: unknown = JSON.parse(textDecoder.decode(bodyResult.value))
+          if (isPlainObject(parsed) && isNonEmptyString(parsed.reason))
+            reason = parsed.reason.trim().slice(0, 512)
+        }
+        catch {
+          // Non-JSON cancel body is ignorable; default cancel reason applies.
+        }
+      }
+    }
+
+    const finalState = await this.cancelJob(jobId, reason)
+    return jsonResponse({
+      ok: true,
+      jobId,
+      state: finalState ?? (job.state as JobState),
+    }, 200)
+  }
+
+  private handleDaemonConnect(request: Request): Response {
+    const upgrade = request.headers.get('upgrade')
+    if (upgrade?.toLowerCase() !== 'websocket')
+      return errorResponse(426, 'upgrade_required', 'Expected WebSocket upgrade.')
+
+    const url = new URL(request.url)
+    const poolResult = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
+    if (poolResult._tag === 'Err')
+      return errorResponse(400, 'invalid_request_error', poolResult.error)
+
+    const pair = new WebSocketPair()
+    const client = pair[0]
+    const server = pair[1]
+
+    this.ctx.acceptWebSocket(server, ['daemon'])
+    server.serializeAttachment({
+      role: 'daemon',
+      authenticated: false,
+      pool: poolResult.value,
+    } satisfies DaemonSocketAttachment)
+
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  private async handleClientConnect(request: Request): Promise<Response> {
+    const upgrade = request.headers.get('upgrade')
+    if (upgrade?.toLowerCase() !== 'websocket')
+      return errorResponse(426, 'upgrade_required', 'Expected WebSocket upgrade.')
+
+    const auth = await this.authenticateRequest(request, { allowQueryToken: true })
+    if (auth._tag === 'Err')
+      return auth.error
+
+    const url = new URL(request.url)
+    const rawJobId = url.searchParams.get('jobId')?.trim()
+    const jobId = rawJobId || undefined
+    const rawAfterSeq = url.searchParams.get('afterSeq')
+    let afterSeq = 0
+
+    if (rawAfterSeq !== null && rawAfterSeq.trim() !== '') {
+      const parsedSeq = Number(rawAfterSeq)
+      if (!Number.isSafeInteger(parsedSeq) || parsedSeq < 0)
+        return errorResponse(400, 'invalid_request_error', 'afterSeq must be a non-negative integer.')
+      afterSeq = parsedSeq
+    }
+
+    const cancelOnDisconnect = url.searchParams.get('cancelOnDisconnect') === 'true'
+      || url.searchParams.get('cancelOnDisconnect') === '1'
+
+    let initialJob: JobRow | null = null
+    if (jobId !== undefined) {
+      if (!ID_PATTERN.test(jobId))
+        return errorResponse(400, 'invalid_request_error', 'Invalid jobId.')
+      initialJob = this.getJob(jobId)
+      if (!initialJob)
+        return errorResponse(404, 'not_found', 'Job not found.')
+      if (auth.value._tag === 'Oidc' && initialJob.repo.toLowerCase() !== auth.value.identity.repository.toLowerCase())
+        return errorResponse(403, 'authorization_error', 'OIDC token is not authorized to subscribe to this job.')
+    }
+
+    const pair = new WebSocketPair()
+    const client = pair[0]
+    const server = pair[1]
+
+    this.ctx.acceptWebSocket(server, ['client'])
+    const attachment: ClientSocketAttachment = {
+      role: 'client',
+      authenticated: true,
+      authKind: auth.value._tag === 'Oidc' ? 'oidc' : 'secret',
+      ...(auth.value._tag === 'Oidc' ? { repo: auth.value.identity.repository.toLowerCase() } : {}),
+      ...(jobId !== undefined ? { jobId } : {}),
+      cancelOnDisconnect,
+    }
+    server.serializeAttachment(attachment)
+
+    if (initialJob)
+      this.replayJobEventsToClient(server, initialJob, afterSeq)
+
+    return new Response(null, { status: 101, webSocket: client })
+  }
+
+  private async handleDaemonMessage(
+    ws: WebSocket,
+    attachment: DaemonSocketAttachment,
+    parsedJson: unknown,
+  ): Promise<void> {
+    const frameResult = parseDaemonFrame(parsedJson)
+
+    if (!attachment.authenticated) {
+      if (frameResult._tag === 'Err' || frameResult.value._tag !== 'DaemonHello') {
+        const reason = frameResult._tag === 'Err' ? frameResult.error.message : 'Expected DaemonHello handshake.'
+        sendDaemonFrame(ws, { _tag: 'RelayError', message: reason })
+        safeClose(ws, UNAUTHORIZED_CLOSE_CODE, reason)
+        return
+      }
+
+      const hello = frameResult.value
+      const secret = this.env.PULLD_BRIDGE_SECRET ?? ''
+      const valid = await timingSafeTokenEqual(hello.token, secret)
+      if (!valid) {
+        sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid bridge secret.' })
+        safeClose(ws, UNAUTHORIZED_CLOSE_CODE, 'Invalid bridge secret.')
+        return
+      }
+
+      const nextAttachment: AuthenticatedDaemonAttachment = {
+        role: 'daemon',
+        authenticated: true,
+        pool: attachment.pool,
+        daemonId: hello.daemonId,
+        ...(hello.hostname !== undefined ? { hostname: hello.hostname } : {}),
+        maxConcurrency: hello.maxConcurrency,
+        drivers: hello.drivers,
+        connectedAt: Date.now(),
+      }
+      ws.serializeAttachment(nextAttachment)
+
+      if (!sendDaemonFrame(ws, {
+        _tag: 'RelayWelcome',
+        version: PROTOCOL_VERSION,
+        daemonId: hello.daemonId,
+        pool: attachment.pool,
+      })) {
+        safeClose(ws, 1011, 'Failed to send RelayWelcome.')
+        return
+      }
+
+      this.dispatchQueuedJobs()
+      return
+    }
+
+    if (frameResult._tag === 'Err') {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: frameResult.error.message })
+      return
+    }
+
+    const frame: DaemonToRelayFrame = frameResult.value
+    switch (frame._tag) {
+      case 'DaemonPong':
+        return
+      case 'DaemonHello': {
+        const secret = this.env.PULLD_BRIDGE_SECRET ?? ''
+        if (!(await timingSafeTokenEqual(frame.token, secret))) {
+          sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Invalid bridge secret.' })
+          return
+        }
+        ws.serializeAttachment({
+          role: 'daemon',
+          authenticated: true,
+          pool: attachment.pool,
+          daemonId: frame.daemonId,
+          ...(frame.hostname !== undefined ? { hostname: frame.hostname } : {}),
+          maxConcurrency: frame.maxConcurrency,
+          drivers: frame.drivers,
+          connectedAt: attachment.connectedAt,
+        } satisfies AuthenticatedDaemonAttachment)
+        this.dispatchQueuedJobs()
+        return
+      }
+      case 'DaemonEvent': {
+        await this.handleDaemonEvent(ws, attachment, frame.jobId, frame.event)
+      }
     }
   }
 
-  private async acquireAndDispatch(
-    dispatchRequest: DispatchRequest,
-    capability: BridgeCapability,
-    waitDeadline: number,
-    jobTimeoutMs: number,
-    signal: AbortSignal,
-  ): Promise<Promise<JobOutcome> | null> {
-    while (!signal.aborted) {
-      const candidate = selectIdleWorker(this.listAuthenticatedWorkers(), capability)
-      if (candidate !== null) {
-        // Reserve the slot synchronously before sending so concurrent requests cannot oversubscribe.
-        const dispatched = this.tryDispatchToWorker(candidate.socket, dispatchRequest, jobTimeoutMs, signal)
-        if (dispatched !== null)
-          return dispatched
-        // Socket failed synchronously on send; close it and try another worker immediately.
-        const frameName = dispatchRequest._tag === 'Chat'
-          ? 'ChatRequest'
-          : dispatchRequest._tag === 'ReviewJob'
-            ? 'ReviewJobRequest'
-            : 'ConversationJobRequest'
-        safeClose(candidate.socket, 1011, `Failed to send ${frameName}.`)
-        continue
-      }
-
-      const remainingMs = waitDeadline - Date.now()
-      if (remainingMs <= 0)
-        return null
-
-      await this.waitForWorkerSignal(remainingMs, signal)
+  private async handleDaemonEvent(
+    ws: WebSocket,
+    attachment: AuthenticatedDaemonAttachment,
+    jobId: string,
+    payload: JobEventPayload,
+  ): Promise<void> {
+    const job = this.getJob(jobId)
+    if (!job) {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Unknown job.', jobId })
+      return
     }
 
+    if (job.daemon_id !== null && job.daemon_id !== attachment.daemonId) {
+      sendDaemonFrame(ws, { _tag: 'RelayError', message: 'Job is owned by another daemon.', jobId })
+      return
+    }
+
+    if (isTerminalState(job.state))
+      return
+
+    let nextState = job.state as JobState
+    let nextDaemonId = job.daemon_id ?? attachment.daemonId
+    if (payload.type === 'job.claimed') {
+      nextState = 'running'
+      nextDaemonId = attachment.daemonId
+    }
+    else if (payload.type === 'job.completed') {
+      nextState = payload.status
+    }
+
+    const event = this.appendJobEvent(job, payload, nextState, nextDaemonId)
+    this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
+
+    if (payload.type === 'job.completed') {
+      await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
+      this.dispatchQueuedJobs()
+    }
+  }
+
+  private async handleClientMessage(
+    ws: WebSocket,
+    attachment: ClientSocketAttachment,
+    parsedJson: unknown,
+  ): Promise<void> {
+    const frameResult = parseClientFrame(parsedJson)
+    if (frameResult._tag === 'Err') {
+      sendClientFrame(ws, { _tag: 'RelayError', message: frameResult.error.message })
+      return
+    }
+
+    const frame: ClientToRelayFrame = frameResult.value
+    switch (frame._tag) {
+      case 'ClientPing':
+        sendClientFrame(ws, { _tag: 'RelayPong', ts: frame.ts })
+        return
+      case 'ClientSubscribe': {
+        const job = this.getJob(frame.jobId)
+        if (!job) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Job not found.', jobId: frame.jobId })
+          return
+        }
+        if (attachment.authKind === 'oidc' && attachment.repo !== job.repo.toLowerCase()) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized for this job.', jobId: frame.jobId })
+          return
+        }
+
+        const nextAttachment: ClientSocketAttachment = {
+          ...attachment,
+          jobId: frame.jobId,
+          cancelOnDisconnect: frame.cancelOnDisconnect ?? attachment.cancelOnDisconnect,
+        }
+        ws.serializeAttachment(nextAttachment)
+        this.replayJobEventsToClient(ws, job, frame.afterSeq)
+        return
+      }
+      case 'ClientVerifyResult': {
+        const job = this.getJob(frame.jobId)
+        if (!job) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Job not found.', jobId: frame.jobId })
+          return
+        }
+        if (attachment.authKind === 'oidc' && attachment.repo !== job.repo.toLowerCase()) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized for this job.', jobId: frame.jobId })
+          return
+        }
+        if (isTerminalState(job.state)) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Job is already completed.', jobId: frame.jobId })
+          return
+        }
+
+        const payload: JobEventPayload = {
+          type: 'job.verify_result',
+          round: frame.round,
+          passed: frame.passed,
+          outputTail: frame.outputTail,
+        }
+        const event = this.appendJobEvent(job, payload, job.state as JobState, job.daemon_id)
+        this.broadcastToClients(frame.jobId, { _tag: 'RelayEvent', event })
+
+        if (job.daemon_id !== null) {
+          const daemon = this.findDaemonSocket(job.daemon_id)
+          if (daemon) {
+            sendDaemonFrame(daemon.socket, {
+              _tag: 'JobVerifyFeedback',
+              jobId: frame.jobId,
+              round: frame.round,
+              passed: frame.passed,
+              outputTail: frame.outputTail,
+            })
+          }
+        }
+        return
+      }
+      case 'ClientCancel': {
+        const job = this.getJob(frame.jobId)
+        if (!job) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Job not found.', jobId: frame.jobId })
+          return
+        }
+        if (attachment.authKind === 'oidc' && attachment.repo !== job.repo.toLowerCase()) {
+          sendClientFrame(ws, { _tag: 'RelayError', message: 'Not authorized for this job.', jobId: frame.jobId })
+          return
+        }
+        await this.cancelJob(frame.jobId, frame.reason)
+      }
+    }
+  }
+
+  private replayJobEventsToClient(ws: WebSocket, job: JobRow, afterSeq: number): void {
+    const rows = this.ctx.storage.sql
+      .exec<EventRow>(
+        'SELECT job_id, seq, ts, payload_json FROM events WHERE job_id = ? AND seq > ? ORDER BY seq ASC',
+        job.id,
+        afterSeq,
+      )
+      .toArray()
+
+    for (const row of rows) {
+      let parsedRaw: unknown
+      try {
+        parsedRaw = JSON.parse(row.payload_json)
+      }
+      catch {
+        continue
+      }
+      const parsedPayload = parseJobEventPayload(parsedRaw)
+      if (parsedPayload._tag === 'Err')
+        continue
+      const event: JobEvent = {
+        ...parsedPayload.value,
+        seq: row.seq,
+        ts: row.ts,
+        jobId: row.job_id,
+      }
+      if (!sendClientFrame(ws, { _tag: 'RelayEvent', event }))
+        return
+    }
+
+    sendClientFrame(ws, {
+      _tag: 'RelayReplayDone',
+      jobId: job.id,
+      lastSeq: job.last_seq,
+      state: job.state as JobState,
+    })
+  }
+
+  private appendJobEvent(
+    job: JobRow,
+    payload: JobEventPayload,
+    nextState: JobState,
+    nextDaemonId: string | null,
+  ): JobEvent {
+    const seq = job.last_seq + 1
+    const ts = Date.now()
+    this.ctx.storage.sql.exec(
+      'INSERT INTO events (job_id, seq, ts, payload_json) VALUES (?, ?, ?, ?)',
+      job.id,
+      seq,
+      ts,
+      JSON.stringify(payload),
+    )
+    this.ctx.storage.sql.exec(
+      'UPDATE jobs SET state = ?, daemon_id = ?, last_seq = ?, updated_at = ? WHERE id = ?',
+      nextState,
+      nextDaemonId,
+      seq,
+      ts,
+      job.id,
+    )
+    return {
+      ...payload,
+      seq,
+      ts,
+      jobId: job.id,
+    }
+  }
+
+  private async cancelJob(jobId: string, reason: string): Promise<JobState | null> {
+    const job = this.getJob(jobId)
+    if (!job)
+      return null
+    if (isTerminalState(job.state))
+      return job.state
+
+    const event = this.appendJobEvent(
+      job,
+      { type: 'job.completed', status: 'cancelled', message: reason },
+      'cancelled',
+      job.daemon_id,
+    )
+    this.broadcastToClients(jobId, { _tag: 'RelayEvent', event })
+
+    if (job.daemon_id !== null) {
+      const daemon = this.findDaemonSocket(job.daemon_id)
+      if (daemon)
+        sendDaemonFrame(daemon.socket, { _tag: 'JobCancel', jobId, reason })
+    }
+
+    await this.scheduleCleanupAlarm(event.ts + COMPLETED_JOB_TTL_MS)
+    this.dispatchQueuedJobs()
+    return 'cancelled'
+  }
+
+  private async failJobsForDaemon(daemonId: string, message: string): Promise<void> {
+    const runningJobs = this.ctx.storage.sql
+      .exec<JobRow>('SELECT * FROM jobs WHERE daemon_id = ? AND state = \'running\'', daemonId)
+      .toArray()
+
+    if (runningJobs.length === 0)
+      return
+
+    let latestTs = Date.now()
+    for (const job of runningJobs) {
+      const event = this.appendJobEvent(
+        job,
+        { type: 'job.completed', status: 'failed', message },
+        'failed',
+        job.daemon_id,
+      )
+      latestTs = event.ts
+      this.broadcastToClients(job.id, { _tag: 'RelayEvent', event })
+    }
+
+    await this.scheduleCleanupAlarm(latestTs + COMPLETED_JOB_TTL_MS)
+  }
+
+  private dispatchQueuedJobs(): void {
+    const queuedJobs = this.ctx.storage.sql
+      .exec<JobRow>('SELECT * FROM jobs WHERE state = \'queued\' ORDER BY created_at ASC')
+      .toArray()
+    if (queuedJobs.length === 0)
+      return
+
+    let candidates = this.listAuthenticatedDaemons()
+    if (candidates.length === 0)
+      return
+
+    const activeCounts = this.getActiveJobCountsByDaemon()
+
+    const parsedQueue: Array<{ row: JobRow, spec: JobSpec }> = []
+    for (const row of queuedJobs) {
+      let parsedJson: unknown
+      try {
+        parsedJson = JSON.parse(row.spec_json)
+      }
+      catch {
+        continue
+      }
+      const specResult = parseJobSpec(parsedJson)
+      if (specResult._tag === 'Err')
+        continue
+      parsedQueue.push({ row, spec: specResult.value })
+    }
+    parsedQueue.sort((a, b) => (b.spec.priority ?? 0) - (a.spec.priority ?? 0) || a.row.created_at - b.row.created_at)
+
+    for (const { row, spec } of parsedQueue) {
+      while (candidates.length > 0) {
+        const chosen = selectBestDaemon(candidates, activeCounts, spec.backend)
+        if (!chosen)
+          break
+
+        if (sendDaemonFrame(chosen.socket, { _tag: 'JobAssign', job: spec })) {
+          const now = Date.now()
+          this.ctx.storage.sql.exec(
+            'UPDATE jobs SET state = \'running\', daemon_id = ?, updated_at = ? WHERE id = ?',
+            chosen.attachment.daemonId,
+            now,
+            row.id,
+          )
+          activeCounts.set(chosen.attachment.daemonId, (activeCounts.get(chosen.attachment.daemonId) ?? 0) + 1)
+          break
+        }
+
+        // Socket failed synchronously on send; close it and try another eligible daemon.
+        safeClose(chosen.socket, 1011, 'Failed to send JobAssign.')
+        candidates = candidates.filter(c => c.socket !== chosen.socket)
+      }
+    }
+  }
+
+  private getJob(jobId: string): JobRow | null {
+    return this.ctx.storage.sql
+      .exec<JobRow>('SELECT * FROM jobs WHERE id = ?', jobId)
+      .toArray()[0] ?? null
+  }
+
+  private getActiveJobCountsByDaemon(): Map<string, number> {
+    const counts = new Map<string, number>()
+    const rows = this.ctx.storage.sql
+      .exec<DaemonActiveRow>('SELECT daemon_id, COUNT(*) AS count FROM jobs WHERE state = \'running\' AND daemon_id IS NOT NULL GROUP BY daemon_id')
+      .toArray()
+    for (const row of rows)
+      counts.set(row.daemon_id, row.count)
+    return counts
+  }
+
+  private listAuthenticatedDaemons(): DaemonCandidate[] {
+    const daemons: DaemonCandidate[] = []
+    for (const socket of this.ctx.getWebSockets('daemon')) {
+      if (socket.readyState !== WebSocket.OPEN)
+        continue
+      const attachment = parseSocketAttachment(socket.deserializeAttachment())
+      if (attachment?.role !== 'daemon' || !attachment.authenticated)
+        continue
+      daemons.push({ socket, attachment })
+    }
+    return daemons
+  }
+
+  private findDaemonSocket(daemonId: string): DaemonCandidate | null {
+    for (const candidate of this.listAuthenticatedDaemons()) {
+      if (candidate.attachment.daemonId === daemonId)
+        return candidate
+    }
     return null
   }
 
-  private tryDispatchToWorker(
-    worker: WebSocket,
-    dispatchRequest: DispatchRequest,
-    jobTimeoutMs: number,
-    signal: AbortSignal,
-  ): Promise<JobOutcome> | null {
-    const jobId = crypto.randomUUID()
-    const cancelMessage: RelayFrame = dispatchRequest._tag === 'Chat'
-      ? { _tag: 'ChatCancel', jobId }
-      : { _tag: 'JobCancel', jobId }
-    const requestMessage: RelayFrame = dispatchRequest._tag === 'Chat'
-      ? { _tag: 'ChatRequest', jobId, body: dispatchRequest.body }
-      : dispatchRequest._tag === 'ReviewJob'
-        ? { _tag: 'ReviewJobRequest', jobId, payload: dispatchRequest.payload }
-        : { _tag: 'ConversationJobRequest', jobId, payload: dispatchRequest.payload }
-    let settled = false
-    let resolveOutcome!: (outcome: JobOutcome) => void
-
-    const promise = new Promise<JobOutcome>((resolve) => {
-      resolveOutcome = (outcome) => {
-        if (settled)
-          return
-        settled = true
-        resolve(outcome)
-      }
-    })
-
-    const onAbort = (): void => {
-      this.unregisterJob(jobId, worker)
-      cleanup()
-      sendMessage(worker, cancelMessage)
-      resolveOutcome({ _tag: 'ClientAborted' })
-      this.notifyWorkerWaiters()
-    }
-
-    const timer = setTimeout(() => {
-      this.unregisterJob(jobId, worker)
-      cleanup()
-      sendMessage(worker, cancelMessage)
-      resolveOutcome({ _tag: 'TimedOut' })
-      this.notifyWorkerWaiters()
-    }, jobTimeoutMs)
-
-    const cleanup = (): void => {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-    }
-
-    signal.addEventListener('abort', onAbort, { once: true })
-    this.registerJob({ jobId, kind: dispatchRequest._tag, worker, resolve: resolveOutcome, cleanup })
-
-    if (!sendMessage(worker, requestMessage)) {
-      this.unregisterJob(jobId, worker)
-      cleanup()
-      return null
-    }
-
-    return promise
-  }
-
-  private async handleNoWorkerAvailable(
-    body: JsonObject,
-    timeoutMs: number,
-    signal: AbortSignal,
-  ): Promise<Response> {
-    const fallbackBaseUrl = this.env.FALLBACK_BASE_URL?.trim() ?? ''
-    const fallbackApiKey = this.env.FALLBACK_API_KEY?.trim() ?? ''
-
-    if (!fallbackBaseUrl || !fallbackApiKey) {
-      return errorResponse(
-        503,
-        'service_unavailable',
-        'No bridge worker is currently available.',
-        { 'retry-after': RETRY_AFTER_SECONDS },
-      )
-    }
-
-    const endpoint = `${fallbackBaseUrl.replace(/\/+$/, '')}/chat/completions`
-    const fallbackModel = this.env.FALLBACK_MODEL?.trim() ?? ''
-    const forwardedBody: JsonObject = fallbackModel ? { ...body, model: fallbackModel } : body
-
-    const controller = new AbortController()
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      controller.abort()
-    }, timeoutMs)
-
-    const onClientAbort = (): void => {
-      controller.abort()
-    }
-    signal.addEventListener('abort', onClientAbort, { once: true })
-
-    try {
-      const upstream = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'authorization': `Bearer ${fallbackApiKey}`,
-          'content-type': 'application/json',
-          'accept': 'application/json',
-        },
-        body: JSON.stringify(forwardedBody),
-        signal: controller.signal,
-      })
-
-      const headers = new Headers()
-      headers.set('content-type', upstream.headers.get('content-type') ?? 'application/json; charset=utf-8')
-      return new Response(upstream.body, {
-        status: upstream.status,
-        headers,
-      })
-    }
-    catch (cause) {
-      if (timedOut)
-        return errorResponse(504, 'timeout_error', 'Fallback upstream timed out.')
-      if (signal.aborted)
-        return errorResponse(499, 'client_closed_request', 'Client closed the request.')
-      const message = cause instanceof Error ? cause.message : 'Fallback request failed.'
-      return errorResponse(502, 'bad_gateway', `Fallback upstream failed: ${message}`)
-    }
-    finally {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', onClientAbort)
-    }
-  }
-
-  private listAuthenticatedWorkers(): WorkerCandidate[] {
-    const candidates: WorkerCandidate[] = []
-    for (const socket of this.ctx.getWebSockets()) {
+  private broadcastToClients(jobId: string, frame: RelayToClientFrame): void {
+    for (const socket of this.ctx.getWebSockets('client')) {
       if (socket.readyState !== WebSocket.OPEN)
         continue
-      const attachment = parseWorkerAttachment(socket.deserializeAttachment())
-      if (!attachment.authenticated)
+      const attachment = parseSocketAttachment(socket.deserializeAttachment())
+      if (attachment?.role !== 'client' || attachment.jobId !== jobId)
         continue
-      candidates.push({
-        socket,
-        attachment,
-        active: this.activeJobsBySocket.get(socket)?.size ?? 0,
-      })
+      sendClientFrame(socket, frame)
     }
-    return candidates
-  }
-
-  private registerJob(job: PendingJob): void {
-    this.pendingJobs.set(job.jobId, job)
-    let active = this.activeJobsBySocket.get(job.worker)
-    if (!active) {
-      active = new Set<string>()
-      this.activeJobsBySocket.set(job.worker, active)
-    }
-    active.add(job.jobId)
-  }
-
-  private unregisterJob(jobId: string, worker: WebSocket): void {
-    this.pendingJobs.delete(jobId)
-    const active = this.activeJobsBySocket.get(worker)
-    if (!active)
-      return
-    active.delete(jobId)
-    if (active.size === 0)
-      this.activeJobsBySocket.delete(worker)
-  }
-
-  private failJobsForSocket(ws: WebSocket, reason: string, sendCancel: boolean): void {
-    const active = this.activeJobsBySocket.get(ws)
-    if (!active)
-      return
-
-    const jobIds = [...active]
-    this.activeJobsBySocket.delete(ws)
-
-    for (const jobId of jobIds) {
-      const pending = this.pendingJobs.get(jobId)
-      if (!pending)
-        continue
-      this.pendingJobs.delete(jobId)
-      pending.cleanup()
-      if (sendCancel && ws.readyState === WebSocket.OPEN) {
-        sendMessage(ws, pending.kind === 'Chat'
-          ? { _tag: 'ChatCancel', jobId }
-          : { _tag: 'JobCancel', jobId })
-      }
-      pending.resolve({ _tag: 'WorkerDisconnected', reason })
-    }
-  }
-
-  private notifyWorkerWaiters(): void {
-    if (this.workerWaiters.size === 0)
-      return
-    const waiters = [...this.workerWaiters]
-    this.workerWaiters.clear()
-    for (const wake of waiters)
-      wake()
-  }
-
-  private waitForWorkerSignal(timeoutMs: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted)
-      return Promise.resolve()
-
-    return new Promise<void>((resolve) => {
-      const done = (): void => {
-        clearTimeout(timer)
-        signal.removeEventListener('abort', done)
-        this.workerWaiters.delete(done)
-        resolve()
-      }
-
-      const timer = setTimeout(done, timeoutMs)
-      signal.addEventListener('abort', done, { once: true })
-      this.workerWaiters.add(done)
-    })
   }
 }
 
@@ -881,10 +1592,10 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
 
-    if (url.pathname !== '/health' && url.pathname !== '/worker/connect' && url.pathname !== '/v1/chat/completions' && url.pathname !== '/v1/jobs/review' && url.pathname !== '/v1/jobs/conversation')
+    if (!isKnownRoute(url.pathname))
       return errorResponse(404, 'not_found', 'Not found.')
 
-    const pool = parsePoolName(request.headers.get('x-pulld-pool'))
+    const pool = parsePoolName(request.headers.get('x-pulld-pool') ?? url.searchParams.get('pool'))
     if (pool._tag === 'Err')
       return errorResponse(400, 'invalid_request_error', pool.error)
 

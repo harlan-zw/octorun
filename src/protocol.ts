@@ -1,0 +1,664 @@
+import type { JsonObject, JsonValue, Result, TaskFailure, Usage } from './types.ts'
+import { err, isJsonValue, isPlainObject, ok } from './types.ts'
+
+export const PROTOCOL_VERSION = 1 as const
+export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024
+export const SNAPSHOT_TTL_MS = 15 * 60 * 1000
+export const MAX_PROMPT_CHARS = 200_000
+export const MAX_VERIFY_OUTPUT_CHARS = 32_000
+
+export type TrustTier = 'untrusted' | 'trusted'
+export type SafeOutputType = 'comment' | 'post_review' | 'set_labels' | 'propose_patch' | 'create_issue'
+export type JobTrigger = 'pr_review' | 'issue_comment' | 'issue_opened' | 'ci_failure' | 'schedule' | 'manual'
+export type AgentBackend = 'auto' | 'claude' | 'codex' | 'agy' | 'opencode'
+export type ConcreteAgentBackend = Exclude<AgentBackend, 'auto'>
+export type JobTerminalStatus = 'succeeded' | 'failed' | 'cancelled'
+export type JobState = 'queued' | 'running' | JobTerminalStatus
+
+export const VALID_TRUST_TIERS = new Set<TrustTier>(['untrusted', 'trusted'])
+export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_review', 'set_labels', 'propose_patch', 'create_issue'])
+export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'issue_opened', 'ci_failure', 'schedule', 'manual'])
+export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
+export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
+
+export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review']
+
+export interface JobRepoContext {
+  owner: string
+  name: string
+  headSha: string
+  baseRef?: string
+  prNumber?: number
+  issueNumber?: number
+}
+
+export interface JobLimits {
+  timeoutSec: number
+  maxTurns?: number
+  maxVerifyRounds?: number
+}
+
+export interface JobSpec {
+  id: string
+  repo: JobRepoContext
+  trigger: JobTrigger
+  trustTier: TrustTier
+  prompt: string
+  snapshotUrl?: string
+  backend: AgentBackend
+  model?: string
+  allowedOutputs: SafeOutputType[]
+  limits: JobLimits
+  /** Optional scheduling priority (higher claimed first; default 0). */
+  priority?: number
+  idempotencyKey?: string
+  metadata?: JsonObject
+}
+
+export interface ReviewCommentItem {
+  path: string
+  line: number
+  side?: 'LEFT' | 'RIGHT'
+  body: string
+}
+
+export type SafeOutputProposal
+  = | {
+    type: 'comment'
+    target: 'issue' | 'pr'
+    number: number
+    body: string
+  }
+  | {
+    type: 'post_review'
+    prNumber: number
+    event: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES'
+    body: string
+    comments: ReviewCommentItem[]
+  }
+  | {
+    type: 'set_labels'
+    number: number
+    add?: string[]
+    remove?: string[]
+  }
+  | {
+    type: 'propose_patch'
+    branchName?: string
+    title: string
+    body: string
+    diff: string
+    draft?: boolean
+    targetPrNumber?: number
+  }
+  | {
+    type: 'create_issue'
+    title: string
+    body: string
+    labels?: string[]
+  }
+
+export type JobEventPayload
+  = | {
+    type: 'job.queued'
+    repo: string
+    trigger: JobTrigger
+    trustTier: TrustTier
+  }
+  | {
+    type: 'job.claimed'
+    daemonId: string
+    backend: ConcreteAgentBackend
+    model?: string
+  }
+  | {
+    type: 'agent.log'
+    stream: 'thought' | 'tool' | 'text' | 'system'
+    summary: string
+  }
+  | {
+    type: 'job.proposal'
+    round: number
+    proposal: SafeOutputProposal
+  }
+  | {
+    type: 'job.verify_result'
+    round: number
+    passed: boolean
+    outputTail: string
+  }
+  | {
+    type: 'job.completed'
+    status: JobTerminalStatus
+    message?: string
+    usage?: Usage
+  }
+
+export type JobEvent = JobEventPayload & {
+  seq: number
+  ts: number
+  jobId: string
+}
+
+export interface DaemonDriverStatus {
+  kind: ConcreteAgentBackend
+  id: string
+  ready: boolean
+  detail?: string
+}
+
+export interface DaemonStatus {
+  daemonId: string
+  hostname?: string
+  maxConcurrency: number
+  activeJobs: number
+  drivers: DaemonDriverStatus[]
+  connectedAt: number
+}
+
+export interface JobSummary {
+  id: string
+  repo: string
+  trigger: JobTrigger
+  trustTier: TrustTier
+  backend: AgentBackend
+  state: JobState
+  daemonId?: string
+  createdAt: number
+  updatedAt: number
+  lastSeq: number
+}
+
+export type DaemonToRelayFrame
+  = | {
+    _tag: 'DaemonHello'
+    version: 1
+    token: string
+    daemonId: string
+    hostname?: string
+    maxConcurrency: number
+    drivers: DaemonDriverStatus[]
+  }
+  | {
+    _tag: 'DaemonEvent'
+    jobId: string
+    event: JobEventPayload
+  }
+  | {
+    _tag: 'DaemonPong'
+    ts: number
+  }
+
+export type RelayToDaemonFrame
+  = | {
+    _tag: 'RelayWelcome'
+    version: 1
+    daemonId: string
+    pool: string
+  }
+  | {
+    _tag: 'JobAssign'
+    job: JobSpec
+  }
+  | {
+    _tag: 'JobVerifyFeedback'
+    jobId: string
+    round: number
+    passed: boolean
+    outputTail: string
+  }
+  | {
+    _tag: 'JobCancel'
+    jobId: string
+    reason: string
+  }
+  | {
+    _tag: 'RelayPing'
+    ts: number
+  }
+  | {
+    _tag: 'RelayError'
+    message: string
+    jobId?: string
+  }
+
+export type ClientToRelayFrame
+  = | {
+    _tag: 'ClientSubscribe'
+    jobId: string
+    afterSeq: number
+    cancelOnDisconnect?: boolean
+  }
+  | {
+    _tag: 'ClientVerifyResult'
+    jobId: string
+    round: number
+    passed: boolean
+    outputTail: string
+  }
+  | {
+    _tag: 'ClientCancel'
+    jobId: string
+    reason: string
+  }
+  | {
+    _tag: 'ClientPing'
+    ts: number
+  }
+
+export type RelayToClientFrame
+  = | {
+    _tag: 'RelayEvent'
+    event: JobEvent
+  }
+  | {
+    _tag: 'RelayReplayDone'
+    jobId: string
+    lastSeq: number
+    state: JobState
+  }
+  | {
+    _tag: 'RelayPong'
+    ts: number
+  }
+  | {
+    _tag: 'RelayError'
+    message: string
+    jobId?: string
+  }
+
+function isNonEmptyString(value: unknown, maxLen = 1024): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLen
+}
+
+function isPositiveInt(value: unknown, max = 1_000_000_000): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= max
+}
+
+function isNonNegativeInt(value: unknown, max = 1_000_000_000): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max
+}
+
+const OWNER_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}$/i
+const REPO_NAME_PATTERN = /^[\w.-]{1,100}$/
+const SHA_PATTERN = /^[0-9a-f]{7,40}$/i
+const JOB_ID_PATTERN = /^[\w-]{4,128}$/
+
+export function clampAllowedOutputsForTrustTier(
+  outputs: readonly SafeOutputType[],
+  trustTier: TrustTier,
+): SafeOutputType[] {
+  const unique = [...new Set(outputs)]
+  if (trustTier === 'trusted')
+    return unique
+  return unique.filter(output => UNTRUSTED_ALLOWED_OUTPUTS.includes(output))
+}
+
+export function parseDriverStatuses(raw: unknown): Result<DaemonDriverStatus[], TaskFailure> {
+  if (!Array.isArray(raw) || raw.length > 32)
+    return err({ _tag: 'Configuration', message: 'drivers must be an array of at most 32 driver statuses.' })
+  const out: DaemonDriverStatus[] = []
+  for (const item of raw) {
+    if (!isPlainObject(item))
+      return err({ _tag: 'Configuration', message: 'Each driver status must be an object.' })
+    if (typeof item.kind !== 'string' || !VALID_CONCRETE_BACKENDS.has(item.kind as ConcreteAgentBackend))
+      return err({ _tag: 'Configuration', message: 'Driver kind must be claude, codex, agy, or opencode.' })
+    if (!isNonEmptyString(item.id, 128) || typeof item.ready !== 'boolean')
+      return err({ _tag: 'Configuration', message: 'Driver status requires non-empty id and boolean ready.' })
+    if (item.detail !== undefined && (typeof item.detail !== 'string' || item.detail.length > 512))
+      return err({ _tag: 'Configuration', message: 'Driver detail must be a string up to 512 chars.' })
+    out.push({
+      kind: item.kind as ConcreteAgentBackend,
+      id: item.id.trim(),
+      ready: item.ready,
+      ...(item.detail !== undefined ? { detail: item.detail } : {}),
+    })
+  }
+  return ok(out)
+}
+
+export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal, TaskFailure> {
+  if (!isPlainObject(raw) || typeof raw.type !== 'string')
+    return err({ _tag: 'Configuration', message: 'Proposal must be an object with a string type.' })
+
+  switch (raw.type) {
+    case 'comment': {
+      if ((raw.target !== 'issue' && raw.target !== 'pr') || !isPositiveInt(raw.number) || !isNonEmptyString(raw.body, 65_536))
+        return err({ _tag: 'Configuration', message: 'Invalid comment proposal.' })
+      return ok({ type: 'comment', target: raw.target, number: raw.number, body: raw.body })
+    }
+    case 'post_review': {
+      if (!isPositiveInt(raw.prNumber))
+        return err({ _tag: 'Configuration', message: 'post_review requires a positive prNumber.' })
+      if (raw.event !== 'COMMENT' && raw.event !== 'APPROVE' && raw.event !== 'REQUEST_CHANGES')
+        return err({ _tag: 'Configuration', message: 'post_review event must be COMMENT, APPROVE, or REQUEST_CHANGES.' })
+      if (typeof raw.body !== 'string' || raw.body.length > 65_536)
+        return err({ _tag: 'Configuration', message: 'post_review body must be a string up to 65536 chars.' })
+      if (!Array.isArray(raw.comments) || raw.comments.length > 100)
+        return err({ _tag: 'Configuration', message: 'post_review comments must be an array of at most 100 items.' })
+      const comments: ReviewCommentItem[] = []
+      for (const c of raw.comments) {
+        if (!isPlainObject(c) || !isNonEmptyString(c.path, 512) || !isPositiveInt(c.line) || !isNonEmptyString(c.body, 16_384))
+          return err({ _tag: 'Configuration', message: 'Invalid review comment item.' })
+        if (c.side !== undefined && c.side !== 'LEFT' && c.side !== 'RIGHT')
+          return err({ _tag: 'Configuration', message: 'Review comment side must be LEFT or RIGHT.' })
+        comments.push({
+          path: c.path,
+          line: c.line,
+          ...(c.side !== undefined ? { side: c.side } : {}),
+          body: c.body,
+        })
+      }
+      return ok({ type: 'post_review', prNumber: raw.prNumber, event: raw.event, body: raw.body, comments })
+    }
+    case 'set_labels': {
+      if (!isPositiveInt(raw.number))
+        return err({ _tag: 'Configuration', message: 'set_labels requires a positive number.' })
+      const parseLabels = (v: unknown): string[] | null => {
+        if (v === undefined)
+          return []
+        if (!Array.isArray(v) || v.length > 50 || v.some(x => !isNonEmptyString(x, 64)))
+          return null
+        return v.map(x => (x as string).trim())
+      }
+      const add = parseLabels(raw.add)
+      const remove = parseLabels(raw.remove)
+      if (!add || !remove || (add.length === 0 && remove.length === 0))
+        return err({ _tag: 'Configuration', message: 'set_labels requires non-empty add or remove labels.' })
+      return ok({
+        type: 'set_labels',
+        number: raw.number,
+        ...(add.length > 0 ? { add } : {}),
+        ...(remove.length > 0 ? { remove } : {}),
+      })
+    }
+    case 'propose_patch': {
+      if (!isNonEmptyString(raw.title, 256) || typeof raw.body !== 'string' || raw.body.length > 65_536)
+        return err({ _tag: 'Configuration', message: 'propose_patch requires title and body.' })
+      if (!isNonEmptyString(raw.diff, 2 * 1024 * 1024))
+        return err({ _tag: 'Configuration', message: 'propose_patch requires a non-empty unified diff up to 2MB.' })
+      if (raw.branchName !== undefined && !isNonEmptyString(raw.branchName, 128))
+        return err({ _tag: 'Configuration', message: 'propose_patch branchName must be a valid string.' })
+      if (raw.draft !== undefined && typeof raw.draft !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'propose_patch draft must be boolean.' })
+      if (raw.targetPrNumber !== undefined && !isPositiveInt(raw.targetPrNumber))
+        return err({ _tag: 'Configuration', message: 'propose_patch targetPrNumber must be a positive integer.' })
+      return ok({
+        type: 'propose_patch',
+        title: raw.title.trim(),
+        body: raw.body,
+        diff: raw.diff,
+        ...(raw.branchName !== undefined ? { branchName: raw.branchName.trim() } : {}),
+        ...(raw.draft !== undefined ? { draft: raw.draft } : {}),
+        ...(raw.targetPrNumber !== undefined ? { targetPrNumber: raw.targetPrNumber } : {}),
+      })
+    }
+    case 'create_issue': {
+      if (!isNonEmptyString(raw.title, 256) || typeof raw.body !== 'string' || raw.body.length > 65_536)
+        return err({ _tag: 'Configuration', message: 'create_issue requires title and body.' })
+      let labels: string[] | undefined
+      if (raw.labels !== undefined) {
+        if (!Array.isArray(raw.labels) || raw.labels.length > 20 || raw.labels.some(x => !isNonEmptyString(x, 64)))
+          return err({ _tag: 'Configuration', message: 'create_issue labels must be an array of strings.' })
+        labels = raw.labels.map(x => (x as string).trim())
+      }
+      return ok({
+        type: 'create_issue',
+        title: raw.title.trim(),
+        body: raw.body,
+        ...(labels !== undefined ? { labels } : {}),
+      })
+    }
+    default:
+      return err({ _tag: 'Configuration', message: `Unsupported proposal type: ${raw.type}.` })
+  }
+}
+
+export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
+  if (!isPlainObject(raw))
+    return err({ _tag: 'Configuration', message: 'Job spec must be a JSON object.' })
+
+  if (typeof raw.id !== 'string' || !JOB_ID_PATTERN.test(raw.id))
+    return err({ _tag: 'Configuration', message: 'Job id must be 4 to 128 alphanumeric, underscore, or hyphen characters.' })
+
+  if (!isPlainObject(raw.repo))
+    return err({ _tag: 'Configuration', message: 'Job spec requires a repo object.' })
+  if (typeof raw.repo.owner !== 'string' || !OWNER_PATTERN.test(raw.repo.owner))
+    return err({ _tag: 'Configuration', message: 'Invalid repo.owner.' })
+  if (typeof raw.repo.name !== 'string' || !REPO_NAME_PATTERN.test(raw.repo.name) || ['.', '..'].includes(raw.repo.name))
+    return err({ _tag: 'Configuration', message: 'Invalid repo.name.' })
+  if (typeof raw.repo.headSha !== 'string' || !SHA_PATTERN.test(raw.repo.headSha))
+    return err({ _tag: 'Configuration', message: 'Invalid repo.headSha.' })
+  if (raw.repo.baseRef !== undefined && !isNonEmptyString(raw.repo.baseRef, 256))
+    return err({ _tag: 'Configuration', message: 'Invalid repo.baseRef.' })
+  if (raw.repo.prNumber !== undefined && !isPositiveInt(raw.repo.prNumber))
+    return err({ _tag: 'Configuration', message: 'Invalid repo.prNumber.' })
+  if (raw.repo.issueNumber !== undefined && !isPositiveInt(raw.repo.issueNumber))
+    return err({ _tag: 'Configuration', message: 'Invalid repo.issueNumber.' })
+
+  if (typeof raw.trigger !== 'string' || !VALID_TRIGGERS.has(raw.trigger as JobTrigger))
+    return err({ _tag: 'Configuration', message: 'Invalid job trigger.' })
+  if (typeof raw.trustTier !== 'string' || !VALID_TRUST_TIERS.has(raw.trustTier as TrustTier))
+    return err({ _tag: 'Configuration', message: 'trustTier must be untrusted or trusted.' })
+  if (!isNonEmptyString(raw.prompt, MAX_PROMPT_CHARS))
+    return err({ _tag: 'Configuration', message: 'Job prompt must be a non-empty string.' })
+  if (raw.snapshotUrl !== undefined && !isNonEmptyString(raw.snapshotUrl, 2048))
+    return err({ _tag: 'Configuration', message: 'Invalid snapshotUrl.' })
+
+  const backend = raw.backend ?? 'auto'
+  if (typeof backend !== 'string' || !VALID_BACKENDS.has(backend as AgentBackend))
+    return err({ _tag: 'Configuration', message: 'Invalid agent backend.' })
+  if (raw.model !== undefined && !isNonEmptyString(raw.model, 128))
+    return err({ _tag: 'Configuration', message: 'Invalid model.' })
+
+  if (!Array.isArray(raw.allowedOutputs) || raw.allowedOutputs.length === 0 || raw.allowedOutputs.length > 10)
+    return err({ _tag: 'Configuration', message: 'allowedOutputs must be a non-empty array of SafeOutputType.' })
+  const allowedOutputs: SafeOutputType[] = []
+  for (const item of raw.allowedOutputs) {
+    if (typeof item !== 'string' || !VALID_SAFE_OUTPUTS.has(item as SafeOutputType))
+      return err({ _tag: 'Configuration', message: `Unsupported allowedOutput: ${String(item)}.` })
+    if (!allowedOutputs.includes(item as SafeOutputType))
+      allowedOutputs.push(item as SafeOutputType)
+  }
+
+  if (!isPlainObject(raw.limits) || !isPositiveInt(raw.limits.timeoutSec, 7200))
+    return err({ _tag: 'Configuration', message: 'limits.timeoutSec must be between 1 and 7200.' })
+  if (raw.limits.maxTurns !== undefined && !isPositiveInt(raw.limits.maxTurns, 100))
+    return err({ _tag: 'Configuration', message: 'limits.maxTurns must be between 1 and 100.' })
+  if (raw.limits.maxVerifyRounds !== undefined && !isNonNegativeInt(raw.limits.maxVerifyRounds, 5))
+    return err({ _tag: 'Configuration', message: 'limits.maxVerifyRounds must be between 0 and 5.' })
+
+  if (raw.priority !== undefined && (typeof raw.priority !== 'number' || !Number.isSafeInteger(raw.priority) || raw.priority < -1000 || raw.priority > 1000))
+    return err({ _tag: 'Configuration', message: 'priority must be an integer between -1000 and 1000.' })
+  if (raw.idempotencyKey !== undefined && !isNonEmptyString(raw.idempotencyKey, 256))
+    return err({ _tag: 'Configuration', message: 'Invalid idempotencyKey.' })
+  if (raw.metadata !== undefined && (!isPlainObject(raw.metadata) || !isJsonValue(raw.metadata)))
+    return err({ _tag: 'Configuration', message: 'metadata must be a JSON object.' })
+
+  return ok({
+    id: raw.id,
+    repo: {
+      owner: raw.repo.owner,
+      name: raw.repo.name,
+      headSha: raw.repo.headSha,
+      ...(raw.repo.baseRef !== undefined ? { baseRef: raw.repo.baseRef } : {}),
+      ...(raw.repo.prNumber !== undefined ? { prNumber: raw.repo.prNumber } : {}),
+      ...(raw.repo.issueNumber !== undefined ? { issueNumber: raw.repo.issueNumber } : {}),
+    },
+    trigger: raw.trigger as JobTrigger,
+    trustTier: raw.trustTier as TrustTier,
+    prompt: raw.prompt,
+    ...(raw.snapshotUrl !== undefined ? { snapshotUrl: raw.snapshotUrl } : {}),
+    backend: backend as AgentBackend,
+    ...(raw.model !== undefined ? { model: raw.model.trim() } : {}),
+    allowedOutputs,
+    limits: {
+      timeoutSec: raw.limits.timeoutSec,
+      ...(raw.limits.maxTurns !== undefined ? { maxTurns: raw.limits.maxTurns } : {}),
+      ...(raw.limits.maxVerifyRounds !== undefined ? { maxVerifyRounds: raw.limits.maxVerifyRounds } : {}),
+    },
+    ...(raw.priority !== undefined ? { priority: raw.priority } : {}),
+    ...(raw.idempotencyKey !== undefined ? { idempotencyKey: raw.idempotencyKey } : {}),
+    ...(raw.metadata !== undefined ? { metadata: raw.metadata as JsonObject } : {}),
+  })
+}
+
+export function parseJobEventPayload(raw: unknown): Result<JobEventPayload, TaskFailure> {
+  if (!isPlainObject(raw) || typeof raw.type !== 'string')
+    return err({ _tag: 'Configuration', message: 'Job event must be an object with string type.' })
+
+  switch (raw.type) {
+    case 'job.queued': {
+      if (!isNonEmptyString(raw.repo, 256) || typeof raw.trigger !== 'string' || !VALID_TRIGGERS.has(raw.trigger as JobTrigger) || typeof raw.trustTier !== 'string' || !VALID_TRUST_TIERS.has(raw.trustTier as TrustTier))
+        return err({ _tag: 'Configuration', message: 'Invalid job.queued event.' })
+      return ok({ type: 'job.queued', repo: raw.repo, trigger: raw.trigger as JobTrigger, trustTier: raw.trustTier as TrustTier })
+    }
+    case 'job.claimed': {
+      if (!isNonEmptyString(raw.daemonId, 128) || typeof raw.backend !== 'string' || !VALID_CONCRETE_BACKENDS.has(raw.backend as ConcreteAgentBackend))
+        return err({ _tag: 'Configuration', message: 'Invalid job.claimed event.' })
+      if (raw.model !== undefined && !isNonEmptyString(raw.model, 128))
+        return err({ _tag: 'Configuration', message: 'Invalid job.claimed model.' })
+      return ok({
+        type: 'job.claimed',
+        daemonId: raw.daemonId,
+        backend: raw.backend as ConcreteAgentBackend,
+        ...(raw.model !== undefined ? { model: raw.model } : {}),
+      })
+    }
+    case 'agent.log': {
+      if ((raw.stream !== 'thought' && raw.stream !== 'tool' && raw.stream !== 'text' && raw.stream !== 'system') || typeof raw.summary !== 'string' || raw.summary.length > 8192)
+        return err({ _tag: 'Configuration', message: 'Invalid agent.log event.' })
+      return ok({ type: 'agent.log', stream: raw.stream, summary: raw.summary })
+    }
+    case 'job.proposal': {
+      if (!isPositiveInt(raw.round, 20))
+        return err({ _tag: 'Configuration', message: 'job.proposal requires positive round.' })
+      const proposal = parseSafeOutputProposal(raw.proposal)
+      if (proposal._tag === 'Err')
+        return proposal
+      return ok({ type: 'job.proposal', round: raw.round, proposal: proposal.value })
+    }
+    case 'job.verify_result': {
+      if (!isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
+        return err({ _tag: 'Configuration', message: 'Invalid job.verify_result event.' })
+      return ok({ type: 'job.verify_result', round: raw.round, passed: raw.passed, outputTail: raw.outputTail })
+    }
+    case 'job.completed': {
+      if (raw.status !== 'succeeded' && raw.status !== 'failed' && raw.status !== 'cancelled')
+        return err({ _tag: 'Configuration', message: 'Invalid job.completed status.' })
+      if (raw.message !== undefined && (typeof raw.message !== 'string' || raw.message.length > 4096))
+        return err({ _tag: 'Configuration', message: 'Invalid job.completed message.' })
+      let usage: Usage | undefined
+      if (raw.usage !== undefined) {
+        if (!isPlainObject(raw.usage) || !isNonNegativeInt(raw.usage.inputTokens) || !isNonNegativeInt(raw.usage.outputTokens))
+          return err({ _tag: 'Configuration', message: 'Invalid usage object.' })
+        if (raw.usage.cachedInputTokens !== undefined && !isNonNegativeInt(raw.usage.cachedInputTokens))
+          return err({ _tag: 'Configuration', message: 'Invalid cachedInputTokens.' })
+        if (raw.usage.costUsd !== null && raw.usage.costUsd !== undefined && (typeof raw.usage.costUsd !== 'number' || !Number.isFinite(raw.usage.costUsd)))
+          return err({ _tag: 'Configuration', message: 'Invalid costUsd.' })
+        usage = {
+          inputTokens: raw.usage.inputTokens,
+          outputTokens: raw.usage.outputTokens,
+          ...(raw.usage.cachedInputTokens !== undefined ? { cachedInputTokens: raw.usage.cachedInputTokens } : {}),
+          costUsd: typeof raw.usage.costUsd === 'number' ? raw.usage.costUsd : null,
+        }
+      }
+      return ok({
+        type: 'job.completed',
+        status: raw.status,
+        ...(raw.message !== undefined ? { message: raw.message } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+      })
+    }
+    default:
+      return err({ _tag: 'Configuration', message: `Unknown job event type: ${raw.type}.` })
+  }
+}
+
+export function parseDaemonFrame(raw: unknown): Result<DaemonToRelayFrame, TaskFailure> {
+  if (!isPlainObject(raw) || typeof raw._tag !== 'string')
+    return err({ _tag: 'Configuration', message: 'Daemon frame must be an object with _tag.' })
+
+  switch (raw._tag) {
+    case 'DaemonHello': {
+      if (raw.version !== 1 || !isNonEmptyString(raw.token, 4096) || !isNonEmptyString(raw.daemonId, 128) || !isPositiveInt(raw.maxConcurrency, 64))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonHello frame.' })
+      if (raw.hostname !== undefined && !isNonEmptyString(raw.hostname, 256))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonHello hostname.' })
+      const drivers = parseDriverStatuses(raw.drivers)
+      if (drivers._tag === 'Err')
+        return drivers
+      return ok({
+        _tag: 'DaemonHello',
+        version: 1,
+        token: raw.token,
+        daemonId: raw.daemonId.trim(),
+        ...(raw.hostname !== undefined ? { hostname: raw.hostname.trim() } : {}),
+        maxConcurrency: raw.maxConcurrency,
+        drivers: drivers.value,
+      })
+    }
+    case 'DaemonEvent': {
+      if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonEvent jobId.' })
+      const event = parseJobEventPayload(raw.event)
+      if (event._tag === 'Err')
+        return event
+      return ok({ _tag: 'DaemonEvent', jobId: raw.jobId, event: event.value })
+    }
+    case 'DaemonPong': {
+      if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
+        return err({ _tag: 'Configuration', message: 'Invalid DaemonPong ts.' })
+      return ok({ _tag: 'DaemonPong', ts: raw.ts })
+    }
+    default:
+      return err({ _tag: 'Configuration', message: `Unsupported daemon frame: ${raw._tag}.` })
+  }
+}
+
+export function parseClientFrame(raw: unknown): Result<ClientToRelayFrame, TaskFailure> {
+  if (!isPlainObject(raw) || typeof raw._tag !== 'string')
+    return err({ _tag: 'Configuration', message: 'Client frame must be an object with _tag.' })
+
+  switch (raw._tag) {
+    case 'ClientSubscribe': {
+      if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId) || !isNonNegativeInt(raw.afterSeq))
+        return err({ _tag: 'Configuration', message: 'Invalid ClientSubscribe frame.' })
+      if (raw.cancelOnDisconnect !== undefined && typeof raw.cancelOnDisconnect !== 'boolean')
+        return err({ _tag: 'Configuration', message: 'ClientSubscribe cancelOnDisconnect must be boolean.' })
+      return ok({
+        _tag: 'ClientSubscribe',
+        jobId: raw.jobId,
+        afterSeq: raw.afterSeq,
+        ...(raw.cancelOnDisconnect !== undefined ? { cancelOnDisconnect: raw.cancelOnDisconnect } : {}),
+      })
+    }
+    case 'ClientVerifyResult': {
+      if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId) || !isPositiveInt(raw.round, 20) || typeof raw.passed !== 'boolean' || typeof raw.outputTail !== 'string' || raw.outputTail.length > MAX_VERIFY_OUTPUT_CHARS)
+        return err({ _tag: 'Configuration', message: 'Invalid ClientVerifyResult frame.' })
+      return ok({
+        _tag: 'ClientVerifyResult',
+        jobId: raw.jobId,
+        round: raw.round,
+        passed: raw.passed,
+        outputTail: raw.outputTail,
+      })
+    }
+    case 'ClientCancel': {
+      if (typeof raw.jobId !== 'string' || !JOB_ID_PATTERN.test(raw.jobId) || !isNonEmptyString(raw.reason, 512))
+        return err({ _tag: 'Configuration', message: 'Invalid ClientCancel frame.' })
+      return ok({ _tag: 'ClientCancel', jobId: raw.jobId, reason: raw.reason })
+    }
+    case 'ClientPing': {
+      if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts))
+        return err({ _tag: 'Configuration', message: 'Invalid ClientPing ts.' })
+      return ok({ _tag: 'ClientPing', ts: raw.ts })
+    }
+    default:
+      return err({ _tag: 'Configuration', message: `Unsupported client frame: ${raw._tag}.` })
+  }
+}
+
+export function isJsonSafe(value: unknown): value is JsonValue {
+  return isJsonValue(value)
+}

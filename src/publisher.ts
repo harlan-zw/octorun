@@ -1,0 +1,630 @@
+import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
+import type { PublisherIdentity } from './profile.ts'
+import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
+import type { Result, TaskFailure } from './types.ts'
+import { Buffer } from 'node:buffer'
+import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
+import {
+  createGitHubAppAuth,
+  githubHttpFailure,
+  githubId,
+  githubObject,
+  githubTransportFailure,
+  parseRepositoryName,
+  readGitHubJson,
+} from './github-auth.ts'
+import { isProtectedPath } from './profile.ts'
+import { scrubProposal } from './scrubber.ts'
+import { err, ok } from './types.ts'
+
+const execFileAsync = promisify(execFile)
+
+export interface SafePublisherOptions {
+  repository: string
+  allowedOutputs: readonly SafeOutputType[]
+  token?: string
+  appAuth?: GitHubAppAuth
+  identity?: PublisherIdentity
+  protectedPaths?: readonly string[]
+  privateDetails?: readonly string[]
+  workspaceDir?: string
+  baseRef?: string
+  idempotencyKey?: string
+  jobId?: string
+  fetch?: typeof globalThis.fetch
+  apiUrl?: string
+  runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>
+}
+
+export type PublishedOutput
+  = | { type: 'comment', id: number, url?: string, updated: boolean }
+    | { type: 'post_review', id: number, url?: string }
+    | { type: 'set_labels', number: number, added: string[], removed: string[] }
+    | { type: 'create_issue', number: number, url?: string, created: boolean }
+    | { type: 'propose_patch', branch: string, prNumber: number, url?: string, created: boolean, draft: boolean }
+
+export interface SafeOutputsPublisher {
+  publish: (proposal: SafeOutputProposal, signal?: AbortSignal) => Promise<Result<PublishedOutput, TaskFailure>>
+  publishAll: (proposals: readonly SafeOutputProposal[], signal?: AbortSignal) => Promise<Result<PublishedOutput[], TaskFailure>>
+}
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\"/g, '"')
+      .replace(/\\t/g, '\t')
+      .replace(/\\n/g, '\n')
+      .replace(/\\\\/g, '\\')
+  }
+  return trimmed
+}
+
+function stripDiffPrefix(rawPath: string, prefixes: readonly string[]): string | null {
+  const unquoted = unquoteGitPath(rawPath)
+  if (unquoted.length === 0 || unquoted === '/dev/null')
+    return null
+  for (const prefix of prefixes) {
+    if (unquoted.startsWith(prefix))
+      return unquoted.slice(prefix.length)
+  }
+  return unquoted
+}
+
+function splitDiffGitPaths(rest: string): [string, string] | null {
+  const tokens: string[] = []
+  let i = 0
+  while (i < rest.length && tokens.length < 2) {
+    while (i < rest.length && rest[i] === ' ')
+      i++
+    if (i >= rest.length)
+      break
+    if (rest[i] === '"') {
+      let end = i + 1
+      while (end < rest.length) {
+        if (rest[end] === '\\') {
+          end += 2
+          continue
+        }
+        if (rest[end] === '"') {
+          end++
+          break
+        }
+        end++
+      }
+      tokens.push(rest.slice(i, end))
+      i = end
+    }
+    else {
+      const nextSpace = rest.indexOf(' ', i)
+      if (nextSpace === -1) {
+        tokens.push(rest.slice(i))
+        i = rest.length
+      }
+      else {
+        tokens.push(rest.slice(i, nextSpace))
+        i = nextSpace + 1
+      }
+    }
+  }
+  if (tokens.length === 2)
+    return [tokens[0]!, tokens[1]!]
+  return null
+}
+
+/**
+ * Extracts every file path referenced by a unified diff (`diff --git`, `---`, `+++`,
+ * `rename from/to`, `copy from/to`).
+ */
+export function extractPatchPaths(diff: string): string[] {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  const add = (candidate: string | null) => {
+    if (!candidate || seen.has(candidate))
+      return
+    seen.add(candidate)
+    paths.push(candidate)
+  }
+
+  for (const rawLine of diff.replace(/\r\n/g, '\n').split('\n')) {
+    if (rawLine.startsWith('diff --git ')) {
+      const pair = splitDiffGitPaths(rawLine.slice('diff --git '.length).trim())
+      if (pair) {
+        add(stripDiffPrefix(pair[0], ['a/']))
+        add(stripDiffPrefix(pair[1], ['b/']))
+      }
+      continue
+    }
+    if (rawLine.startsWith('--- ')) {
+      const value = rawLine.slice(4).split('\t')[0] ?? ''
+      add(stripDiffPrefix(value, ['a/']))
+      continue
+    }
+    if (rawLine.startsWith('+++ ')) {
+      const value = rawLine.slice(4).split('\t')[0] ?? ''
+      add(stripDiffPrefix(value, ['b/']))
+      continue
+    }
+    if (rawLine.startsWith('rename from ')) {
+      add(stripDiffPrefix(rawLine.slice('rename from '.length), ['a/']))
+      continue
+    }
+    if (rawLine.startsWith('rename to ')) {
+      add(stripDiffPrefix(rawLine.slice('rename to '.length), ['b/']))
+      continue
+    }
+    if (rawLine.startsWith('copy from ')) {
+      add(stripDiffPrefix(rawLine.slice('copy from '.length), ['a/']))
+      continue
+    }
+    if (rawLine.startsWith('copy to ')) {
+      add(stripDiffPrefix(rawLine.slice('copy to '.length), ['b/']))
+    }
+  }
+
+  return paths
+}
+
+function isUnsafeRawDiffPath(filePath: string): boolean {
+  if (filePath.length === 0 || filePath.includes('\0'))
+    return true
+  if (filePath.startsWith('/') || filePath.startsWith('\\') || /^[a-z]:/i.test(filePath))
+    return true
+  const segments = filePath.replace(/\\/g, '/').split('/')
+  return segments.includes('..')
+}
+
+export function validateProposalPolicy(
+  proposal: SafeOutputProposal,
+  options: { allowedOutputs: readonly SafeOutputType[], protectedPaths?: readonly string[] },
+): Result<void, TaskFailure> {
+  if (!options.allowedOutputs.includes(proposal.type)) {
+    return err({
+      _tag: 'Authorization',
+      message: `Output type "${proposal.type}" is not permitted by allowedOutputs.`,
+    })
+  }
+
+  if (proposal.type === 'propose_patch') {
+    const paths = extractPatchPaths(proposal.diff)
+    if (paths.length === 0) {
+      return err({
+        _tag: 'Configuration',
+        message: 'Patch proposal diff modifies no files.',
+      })
+    }
+    const blocked = paths.filter(path => isUnsafeRawDiffPath(path) || isProtectedPath(path, options.protectedPaths))
+    if (blocked.length > 0) {
+      return err({
+        _tag: 'Authorization',
+        message: `Patch proposal touches protected path(s): ${blocked.join(', ')}.`,
+      })
+    }
+  }
+
+  return ok(undefined)
+}
+
+export function formatIdempotencyMarker(key: string): string {
+  return `<!-- pulld:idempotency:${key} -->`
+}
+
+function decorateBody(body: string, marker?: string, disclosure?: string): string {
+  const parts: string[] = [body.trimEnd()]
+  const trimmedDisclosure = disclosure?.trim()
+  if (trimmedDisclosure && !body.includes(trimmedDisclosure))
+    parts.push(trimmedDisclosure)
+  if (marker && !body.includes(marker))
+    parts.push(marker)
+  return parts.filter(part => part.length > 0).join('\n\n')
+}
+
+function resolvePatchBranchName(branchName: string | undefined, title: string, jobId?: string): string {
+  const raw = branchName?.trim() || title.trim()
+  const withoutPrefix = raw.replace(/^pulld\//i, '')
+  const slug = withoutPrefix
+    .toLowerCase()
+    .replace(/[^a-z0-9/_-]+/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-/]+|[-/]+$/g, '')
+    .slice(0, 64)
+  if (slug.length > 0)
+    return `pulld/${slug}`
+  const fallback = (jobId ?? 'change').toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 32)
+  return `pulld/patch-${fallback || 'change'}`
+}
+
+function normalizeBaseBranch(baseRef?: string): string {
+  const trimmed = baseRef?.trim()
+  if (!trimmed)
+    return 'main'
+  return trimmed
+    .replace(/^refs\/remotes\/origin\//, '')
+    .replace(/^refs\/heads\//, '')
+    .replace(/^origin\//, '')
+}
+
+function createDefaultGitRunner(authToken?: string): (args: string[], cwd: string) => Promise<Result<string, TaskFailure>> {
+  return async (args, cwd) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+    if (authToken) {
+      const encoded = Buffer.from(`x-access-token:${authToken}`, 'utf8').toString('base64')
+      env.GIT_CONFIG_COUNT = '1'
+      env.GIT_CONFIG_KEY_0 = 'http.extraheader'
+      env.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${encoded}`
+    }
+    return execFileAsync('git', args, {
+      cwd,
+      env,
+      maxBuffer: 4 * 1024 * 1024,
+    }).then(
+      ({ stdout }) => ok(stdout.trim()),
+      (error: unknown) => {
+        const stderr = typeof error === 'object' && error !== null && 'stderr' in error
+          ? String(error.stderr).trim()
+          : error instanceof Error
+            ? error.message
+            : String(error)
+        return err<TaskFailure>({
+          _tag: 'Permanent',
+          message: `git ${args[0] ?? ''} failed: ${stderr || 'unknown error'}.`,
+        })
+      },
+    )
+  }
+}
+
+export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeOutputsPublisher {
+  const fetchFn = options.fetch ?? globalThis.fetch
+  const apiBase = (options.apiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
+
+  let derivedAppAuth: GitHubAppAuth | undefined = options.appAuth
+  if (!derivedAppAuth && options.identity?.appId && options.identity?.privateKey) {
+    derivedAppAuth = createGitHubAppAuth({
+      appId: options.identity.appId,
+      privateKey: options.identity.privateKey,
+      fetch: fetchFn,
+      apiUrl: apiBase,
+    })
+  }
+
+  const effectiveIdempotencyKey = options.idempotencyKey ?? (options.jobId ? `job-${options.jobId}` : undefined)
+  const marker = effectiveIdempotencyKey ? formatIdempotencyMarker(effectiveIdempotencyKey) : undefined
+
+  const resolveToken = async (access: GitHubAccess, signal?: AbortSignal): Promise<Result<string, TaskFailure>> => {
+    if (derivedAppAuth) {
+      const credential = await derivedAppAuth.token(options.repository, access, signal)
+      if (credential._tag === 'Err')
+        return credential
+      return ok(credential.value.token)
+    }
+    if (options.token && options.token.trim().length > 0)
+      return ok(options.token.trim())
+    return err({
+      _tag: 'Authorization',
+      message: 'GitHub credentials are required to publish safe outputs.',
+    })
+  }
+
+  const githubRequest = async (
+    access: GitHubAccess,
+    path: string,
+    init: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE', body?: unknown, signal?: AbortSignal | undefined } = {},
+  ): Promise<Result<{ status: number, data: unknown }, TaskFailure>> => {
+    const tokenResult = await resolveToken(access, init.signal)
+    if (tokenResult._tag === 'Err')
+      return tokenResult
+    const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${path}`, {
+      method: init.method ?? 'GET',
+      headers: {
+        'authorization': `Bearer ${tokenResult.value}`,
+        'accept': 'application/vnd.github+json',
+        'content-type': 'application/json',
+        'user-agent': 'pulld',
+        'x-github-api-version': '2022-11-28',
+      },
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+      signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+      redirect: 'error',
+    })).then(ok, () => err<TaskFailure>(githubTransportFailure(init.signal)))
+
+    if (response._tag === 'Err')
+      return response
+
+    if (!response.value.ok) {
+      const failure = githubHttpFailure(response.value, Date.now())
+      await response.value.body?.cancel().catch(() => {
+        // Response already failed with an HTTP status; cancel errors cannot change the failure.
+      })
+      return err(failure)
+    }
+
+    if (response.value.status === 204)
+      return ok({ status: 204, data: null })
+    const json = await readGitHubJson(response.value, undefined, init.signal)
+    if (json._tag === 'Err')
+      return json
+    return ok({ status: response.value.status, data: json.value })
+  }
+
+  const publish = async (
+    rawProposal: SafeOutputProposal,
+    signal?: AbortSignal,
+  ): Promise<Result<PublishedOutput, TaskFailure>> => {
+    const parsedRepo = parseRepositoryName(options.repository)
+    if (parsedRepo._tag === 'Err')
+      return parsedRepo
+
+    const rawPolicy = validateProposalPolicy(rawProposal, {
+      allowedOutputs: options.allowedOutputs,
+      ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
+    })
+    if (rawPolicy._tag === 'Err')
+      return rawPolicy
+
+    const scrubbed = scrubProposal(
+      rawProposal,
+      options.privateDetails ? { privateDetails: options.privateDetails } : {},
+    )
+
+    const scrubbedPolicy = validateProposalPolicy(scrubbed, {
+      allowedOutputs: options.allowedOutputs,
+      ...(options.protectedPaths ? { protectedPaths: options.protectedPaths } : {}),
+    })
+    if (scrubbedPolicy._tag === 'Err')
+      return scrubbedPolicy
+
+    const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
+
+    switch (scrubbed.type) {
+      case 'comment': {
+        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        if (marker) {
+          const listed = await githubRequest('comment', `${repoPath}/issues/${scrubbed.number}/comments?per_page=100`, { signal })
+          if (listed._tag === 'Err')
+            return listed
+          if (Array.isArray(listed.value.data)) {
+            const existing = listed.value.data
+              .map(githubObject)
+              .find(item => item !== null && githubId(item.id) && typeof item.body === 'string' && item.body.includes(marker))
+            if (existing && githubId(existing.id)) {
+              const updated = await githubRequest('comment', `${repoPath}/issues/comments/${existing.id}`, {
+                method: 'PATCH',
+                body: { body },
+                signal,
+              })
+              if (updated._tag === 'Err')
+                return updated
+              const obj = githubObject(updated.value.data)
+              const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+              return ok({ type: 'comment', id: existing.id, ...(url ? { url } : {}), updated: true })
+            }
+          }
+        }
+        const created = await githubRequest('comment', `${repoPath}/issues/${scrubbed.number}/comments`, {
+          method: 'POST',
+          body: { body },
+          signal,
+        })
+        if (created._tag === 'Err')
+          return created
+        const obj = githubObject(created.value.data)
+        const id = githubId(obj?.id) ? obj.id : 0
+        const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        return ok({ type: 'comment', id, ...(url ? { url } : {}), updated: false })
+      }
+
+      case 'post_review': {
+        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const comments = scrubbed.comments.map(c => ({
+          path: c.path,
+          line: c.line,
+          ...(c.side !== undefined ? { side: c.side } : {}),
+          body: c.body,
+        }))
+        const created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
+          method: 'POST',
+          body: { event: scrubbed.event, body, comments },
+          signal,
+        })
+        if (created._tag === 'Err')
+          return created
+        const obj = githubObject(created.value.data)
+        const id = githubId(obj?.id) ? obj.id : 0
+        const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        return ok({ type: 'post_review', id, ...(url ? { url } : {}) })
+      }
+
+      case 'set_labels': {
+        const added = scrubbed.add ?? []
+        const removed = scrubbed.remove ?? []
+        if (added.length > 0) {
+          const res = await githubRequest('comment', `${repoPath}/issues/${scrubbed.number}/labels`, {
+            method: 'POST',
+            body: { labels: added },
+            signal,
+          })
+          if (res._tag === 'Err')
+            return res
+        }
+        for (const label of removed) {
+          const res = await githubRequest('comment', `${repoPath}/issues/${scrubbed.number}/labels/${encodeURIComponent(label)}`, {
+            method: 'DELETE',
+            signal,
+          })
+          if (res._tag === 'Err' && res.error.message !== 'GitHub returned HTTP 404.')
+            return res
+        }
+        return ok({ type: 'set_labels', number: scrubbed.number, added: [...added], removed: [...removed] })
+      }
+
+      case 'create_issue': {
+        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        if (marker) {
+          const listed = await githubRequest('comment', `${repoPath}/issues?state=open&per_page=100`, { signal })
+          if (listed._tag === 'Err')
+            return listed
+          if (Array.isArray(listed.value.data)) {
+            const existing = listed.value.data
+              .map(githubObject)
+              .find(item => item !== null && !('pull_request' in item) && githubId(item.number) && typeof item.body === 'string' && item.body.includes(marker))
+            if (existing && githubId(existing.number)) {
+              const url = typeof existing.html_url === 'string' ? existing.html_url : undefined
+              return ok({ type: 'create_issue', number: existing.number, ...(url ? { url } : {}), created: false })
+            }
+          }
+        }
+        const created = await githubRequest('comment', `${repoPath}/issues`, {
+          method: 'POST',
+          body: {
+            title: scrubbed.title,
+            body,
+            ...(scrubbed.labels ? { labels: scrubbed.labels } : {}),
+          },
+          signal,
+        })
+        if (created._tag === 'Err')
+          return created
+        const obj = githubObject(created.value.data)
+        const number = githubId(obj?.number) ? obj.number : 0
+        const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        return ok({ type: 'create_issue', number, ...(url ? { url } : {}), created: true })
+      }
+
+      case 'propose_patch': {
+        if (!options.workspaceDir) {
+          return err({
+            _tag: 'Configuration',
+            message: 'workspaceDir is required to publish propose_patch outputs.',
+          })
+        }
+        const tokenResult = await resolveToken('contents_write', signal)
+        if (tokenResult._tag === 'Err')
+          return tokenResult
+
+        const runGit = options.runGit ?? createDefaultGitRunner(tokenResult.value)
+        const branchName = resolvePatchBranchName(scrubbed.branchName, scrubbed.title, options.jobId)
+        const baseBranch = normalizeBaseBranch(options.baseRef)
+        const gitName = options.identity?.gitName ?? options.identity?.actorLogin ?? 'pulld[bot]'
+        const gitEmail = options.identity?.gitEmail ?? `${gitName.replace(/[^\w.+-]/g, '-')}@users.noreply.github.com`
+
+        const checkoutArgs = options.baseRef
+          ? ['checkout', '-B', branchName, options.baseRef]
+          : ['checkout', '-B', branchName]
+        const checkout = await runGit(checkoutArgs, options.workspaceDir)
+        if (checkout._tag === 'Err')
+          return checkout
+
+        const tempDir = await mkdtemp(join(tmpdir(), 'pulld-patch-'))
+        const patchFile = join(tempDir, 'proposal.patch')
+        try {
+          await writeFile(patchFile, scrubbed.diff, 'utf8')
+          const applied = await runGit(['apply', '--index', patchFile], options.workspaceDir)
+          if (applied._tag === 'Err')
+            return applied
+        }
+        finally {
+          await rm(tempDir, { recursive: true, force: true }).catch(() => {
+            // Best-effort cleanup of temp patch file.
+          })
+        }
+
+        const committed = await runGit(
+          ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', scrubbed.title],
+          options.workspaceDir,
+        )
+        if (committed._tag === 'Err')
+          return committed
+
+        const pushed = await runGit(
+          ['push', '--force-with-lease', 'origin', `HEAD:refs/heads/${branchName}`],
+          options.workspaceDir,
+        )
+        if (pushed._tag === 'Err')
+          return pushed
+
+        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const draft = scrubbed.draft ?? true
+
+        const existingPrs = await githubRequest(
+          'contents_write',
+          `${repoPath}/pulls?state=open&head=${encodeURIComponent(`${parsedRepo.value.owner}:${branchName}`)}`,
+          { signal },
+        )
+        if (existingPrs._tag === 'Err')
+          return existingPrs
+
+        if (Array.isArray(existingPrs.value.data)) {
+          const existing = existingPrs.value.data
+            .map(githubObject)
+            .find(item => item !== null && githubId(item.number))
+          if (existing && githubId(existing.number)) {
+            const updated = await githubRequest('contents_write', `${repoPath}/pulls/${existing.number}`, {
+              method: 'PATCH',
+              body: { title: scrubbed.title, body },
+              signal,
+            })
+            if (updated._tag === 'Err')
+              return updated
+            const obj = githubObject(updated.value.data)
+            const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+            const isDraft = typeof obj?.draft === 'boolean' ? obj.draft : draft
+            return ok({
+              type: 'propose_patch',
+              branch: branchName,
+              prNumber: existing.number,
+              ...(url ? { url } : {}),
+              created: false,
+              draft: isDraft,
+            })
+          }
+        }
+
+        const opened = await githubRequest('contents_write', `${repoPath}/pulls`, {
+          method: 'POST',
+          body: {
+            title: scrubbed.title,
+            body,
+            head: branchName,
+            base: baseBranch,
+            draft,
+          },
+          signal,
+        })
+        if (opened._tag === 'Err')
+          return opened
+        const obj = githubObject(opened.value.data)
+        const prNumber = githubId(obj?.number) ? obj.number : 0
+        const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        return ok({
+          type: 'propose_patch',
+          branch: branchName,
+          prNumber,
+          ...(url ? { url } : {}),
+          created: true,
+          draft,
+        })
+      }
+    }
+  }
+
+  return {
+    publish,
+    async publishAll(proposals, signal) {
+      const results: PublishedOutput[] = []
+      for (const proposal of proposals) {
+        const res = await publish(proposal, signal)
+        if (res._tag === 'Err')
+          return res
+        results.push(res.value)
+      }
+      return ok(results)
+    },
+  }
+}

@@ -1,51 +1,55 @@
-import type { AgentProvider, WorkflowDefinition } from 'pulld'
-import type { OperatorConfig } from 'pulld/config'
+import type { PulldDaemonOptions } from 'pulld/daemon'
+import type { ClaudeAuthenticationOptions } from 'pulld/drivers'
 import type { GitHubClient } from 'pulld/github'
-import type { ClaudeAuthenticationOptions, ClaudeProviderOptions, OpenAICompatibleConfiguration } from 'pulld/providers'
-import type { SnapshotReader } from 'pulld/review'
-import type { ServerOptions } from 'pulld/server'
-import { adversarialReviewPreset, createPulld, ok } from 'pulld'
+import type { PulldPlugin } from 'pulld/profile'
+import type { JobSpec } from 'pulld/protocol'
+import type { SafePublisherOptions } from 'pulld/publisher'
+import { definePulldPlugin, ok } from 'pulld'
+import { startPulldDaemon } from 'pulld/daemon'
+import { checkClaudeAuthentication, createDefaultDrivers } from 'pulld/drivers'
 import { createGitHubClient } from 'pulld/github'
-import { checkClaudeAuthentication, createClaudeProvider, createOpenAICompatibleProvider } from 'pulld/providers'
-import { createReviewTaskTypes } from 'pulld/review'
-import { startServer } from 'pulld/server'
+import { parseJobSpec } from 'pulld/protocol'
+import { createSafeOutputsPublisher } from 'pulld/publisher'
 
-const provider: AgentProvider = {
-  id: 'public-type-consumer',
-  inputTokenOverhead: 2048,
-  generate: async request => ok({ text: String(request.maxOutputTokens), usage: { inputTokens: 1, outputTokens: 1, costUsd: null } }),
+const plugin: PulldPlugin = definePulldPlugin({
+  name: 'public-type-consumer',
+  identity: {
+    actorLogin: 'consumer[bot]',
+    gitName: 'consumer[bot]',
+    gitEmail: 'consumer[bot]@users.noreply.github.com',
+  },
+  authorizeJob: () => ok(undefined),
+})
+
+// @ts-expect-error Plugin names require strings.
+const invalidPlugin: PulldPlugin = definePulldPlugin({ name: 123 })
+
+export function daemon(options: Omit<PulldDaemonOptions, 'drivers' | 'plugin'>) {
+  return startPulldDaemon({
+    ...options,
+    drivers: createDefaultDrivers(),
+    plugin,
+  })
 }
 
-// @ts-expect-error Provider IDs require strings.
-const invalidProvider: AgentProvider = { ...provider, id: 123 }
-
-export function reviewTasks(snapshots: SnapshotReader) {
-  const workflow: WorkflowDefinition = adversarialReviewPreset()
-  return { workflow, taskTypes: createReviewTaskTypes({ snapshots, provider }) }
+export function publisher(options: SafePublisherOptions) {
+  return createSafeOutputsPublisher(options)
 }
 
-export function host(config: OperatorConfig) {
-  return createPulld({ config, provider })
+export function parseJob(raw: unknown) {
+  return parseJobSpec(raw)
 }
 
 export function github(auth: GitHubClient['auth']) {
   return createGitHubClient({ auth })
 }
 
-export function httpProvider(config: OpenAICompatibleConfiguration) {
-  return createOpenAICompatibleProvider(config)
-}
-
-export function claudeProvider(config: ClaudeProviderOptions) {
-  return createClaudeProvider(config)
-}
-
 export function claudeAuthentication(config: ClaudeAuthenticationOptions) {
   return checkClaudeAuthentication(config)
 }
 
-export function webhook(options: ServerOptions) {
-  return startServer(options)
+export function inspectJob(job: JobSpec) {
+  return ok(job.id)
 }
 
-void invalidProvider
+void invalidPlugin

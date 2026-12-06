@@ -1,520 +1,651 @@
 #!/usr/bin/env node
-import type { BridgeProviderKind, BridgeProviderStatus } from './bridge-protocol.ts'
-import type { CliCommand } from './cli-arguments.ts'
-import type { AgentProvider, JsonObject, JsonValue, Result } from './types.ts'
+import type { ActionWebSocket } from './action.ts'
+import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, RelayToClientFrame } from './protocol.ts'
+import type { JsonValue, Result, TaskFailure } from './types.ts'
+import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { runActionFromEnv } from './action.ts'
-import { formatBenchMarkdown, loadBenchSuite, runBenchSuite } from './bench.ts'
-import { startBridgeRelay } from './bridge-relay.ts'
-import { startLocalBridge } from './bridge.ts'
-import { parseCliArguments } from './cli-arguments.ts'
-import { initConfig, readConfig, resolvePaths, resolveSecrets } from './config.ts'
-import { requestControl, startControlServer } from './control.ts'
-import { createAgyCliProvider, createCodexCliProvider, createFailoverProvider, createOllamaProvider, detectLocalAgents, runNativeAgentLogin, toBridgeProviderStatuses } from './local-agents.ts'
-import { startManifestSetupServer } from './manifest-init.ts'
-import { checkAcpReadiness, checkClaudeAuthentication, createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, findModelSpec, loadModelCatalog, parseModelTier, resolveProviderModel, withClaudeReadiness } from './providers.ts'
-import { startServer } from './server.ts'
-import { createPulld } from './service.ts'
-import { runSetupPlan } from './setup.ts'
-import { restoreStoreBackup } from './store.ts'
-import { err, ok } from './types.ts'
+import { CLI_HELP_TEXT, parseCliArguments } from './cli-arguments.ts'
+import { startPulldDaemon } from './daemon.ts'
+import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
+import { parseRepositoryName } from './github-auth.ts'
+import { loadDaemonProfile } from './profile.ts'
+import { clampAllowedOutputsForTrustTier } from './protocol.ts'
+import { err, isPlainObject, ok } from './types.ts'
 
-const help = `Pulld runs reactive workflows for your GitHub repositories.
+export interface CliDeps {
+  env?: NodeJS.ProcessEnv
+  cwd?: string
+  stdout?: (chunk: string) => void
+  stderr?: (chunk: string) => void
+  fetch?: typeof globalThis.fetch
+  createWebSocket?: (url: string) => ActionWebSocket
+}
 
-Usage: pulld [--config FILE] [--json] COMMAND
+const DEFAULT_PROFILE_RELATIVE = join('.config', 'pulld', 'profile.yaml')
 
-  init --repository OWNER/REPO --app-id ID [--provider http|claude|acp] [--model MODEL]
-       [--command ACP_BIN] [--repository-id ID --installation-id ID]
-       [--base-url URL] [--output FILE]
-  init --manifest [--app-name NAME] [--org ORG] [--webhook-url URL] [--enable-write]
-  validate                          Check configuration without credentials
-  config [validate]                 Show effective configuration or validate it
-  doctor [--online]                 Check setup and optional GitHub access
-  serve                             Accept webhooks and process workflow runs
-  poll [--backfill existing]         Recover observations and process work
-  run --repository OWNER/REPO --pr N [--workflow ID] [--request-id ID]
-  plan --repository OWNER/REPO --pr N [--workflow ID]
-  setup [--mode bridge|action-claude|action-api] [--relay URL] [--repository OWNER/REPO]
-        [--write-env] [--write-workflow] [--env-file FILE] [--workflow-file FILE]
-  auth [claude|codex|agy|ollama]    Check local agent logins or launch native CLI login
-  action [--dry-run] [--fail-on-actionable] [--proof-mode off|node-permission|bwrap]
-         [--relay-url URL] [--relay-mode job|chat] [--output-file FILE | --publish-file FILE]
-  bridge --relay URL [--provider claude|agy|codex|ollama|acp|http]
-         [--providers claude,agy,codex,ollama] [--no-chat-proxy] [--model MODEL]
-         [--command BIN] [--base-url URL] [--worker-id ID] [--concurrency N]
-  relay [--host HOST] [--port PORT] [--wait-ms MS]
-        [--fallback-url URL] [--fallback-model MODEL]
-  bench --suite DIR [--provider http|claude|acp] [--model MODEL] [--markdown]
-  models [QUERY]                    Inspect models.dev pricing and limits
-  status                            Show controller and queue state
-  inspect [RUN_ID]                  Show a workflow run or recent runs
-  logs [RUN_ID] [--limit N]          Read correlated controller logs
-  cancel RUN_ID                     Cancel one workflow run
-  pause [--repository OWNER/REPO] [--pr N | --target TARGET_KEY]
-  resume [--repository OWNER/REPO] [--pr N | --target TARGET_KEY]
-  drain                             Pause admission and finish active attempts
-  backup FILE                       Back up durable state
-  restore FILE                      Restore state while the controller is stopped
-  prune --before ISO_DATE           Remove completed evidence before this date
-  version                           Show the package and Node versions
+function resolveDefaultProfilePath(env: NodeJS.ProcessEnv): string {
+  const xdg = env.XDG_CONFIG_HOME?.trim()
+  if (xdg)
+    return join(xdg, 'pulld', 'profile.yaml')
+  const home = env.HOME?.trim() || homedir()
+  return join(home, DEFAULT_PROFILE_RELATIVE)
+}
 
-Configuration defaults to $XDG_CONFIG_HOME/pulld/config.yaml.
-Secrets come from the environment variables named in that file.
-Existing pull requests require explicit --backfill existing selection.
+function resolveRelayUrl(explicit: string | undefined, env: NodeJS.ProcessEnv): Result<string, TaskFailure> {
+  const url = (explicit ?? env.PULLD_RELAY_URL ?? '').trim().replace(/\/+$/, '')
+  if (!url)
+    return err({ _tag: 'Configuration', message: 'Relay URL is required (--relay or PULLD_RELAY_URL).' })
+  try {
+    const parsed = new URL(url)
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol))
+      return err({ _tag: 'Configuration', message: `Unsupported relay protocol: ${parsed.protocol}.` })
+  }
+  catch {
+    return err({ _tag: 'Configuration', message: `Invalid relay URL: ${url}.` })
+  }
+  return ok(url)
+}
+
+function toWsBase(relayUrl: string): string {
+  return relayUrl
+    .replace(/^https:\/\//i, 'wss://')
+    .replace(/^http:\/\//i, 'ws://')
+    .replace(/\/+$/, '')
+}
+
+async function readPackageVersion(): Promise<string> {
+  const candidates = [
+    resolve(dirname(fileURLToPath(import.meta.url)), '../package.json'),
+    resolve(dirname(fileURLToPath(import.meta.url)), '../../package.json'),
+  ]
+  for (const candidate of candidates) {
+    const raw = await readFile(candidate, 'utf8').catch(() => '')
+    if (!raw)
+      continue
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (isPlainObject(parsed) && typeof parsed.version === 'string')
+        return parsed.version
+    }
+    catch {
+      // Try next candidate package.json.
+    }
+  }
+  return '0.0.0'
+}
+
+function formatDriversTable(statuses: readonly DaemonDriverStatus[]): string {
+  const lines = [
+    'AGENT      STATUS   DETAIL',
+    '---------  -------  --------------------------------',
+  ]
+  for (const driver of statuses) {
+    const status = driver.ready ? 'ready' : 'missing'
+    const detail = driver.detail ?? ''
+    lines.push(`${driver.kind.padEnd(9)}  ${status.padEnd(7)}  ${detail}`)
+  }
+  return lines.join('\n')
+}
+
+function buildProfileTemplate(statuses: readonly DaemonDriverStatus[]): string {
+  const readyOrder = statuses.filter(d => d.ready).map(d => d.kind)
+  const driverOrder = readyOrder.length > 0 ? readyOrder : ['claude', 'codex', 'agy', 'opencode']
+  const orderYaml = driverOrder.map(d => `  - ${d}`).join('\n')
+  return `# Pulld Daemon Profile (~/.config/pulld/profile.yaml)
+# Host-curated rules, skills, and trusted repo MCP allowlists.
+defaultAgent: auto
+concurrency: 2
+driverOrder:
+${orderYaml}
+
+globalRules: []
+skills: []
+protectedPaths: []
+privateDetails: []
+
+# Opt-in MCP servers (only projected for trusted jobs, never untrusted fork PRs)
+mcps: {}
+repoMcps: {}
 `
+}
 
-function commandRequest(command: CliCommand): { command: string, args: JsonObject } | null {
-  switch (command._tag) {
-    case 'Run':
-    case 'Plan':
-      return { command: command._tag.toLowerCase(), args: { repository: command.repository, number: command.number, ...(command.workflow ? { workflow: command.workflow } : {}), ...(command.requestId ? { requestId: command.requestId } : {}) } }
-    case 'Poll':
-      return { command: 'poll', args: { backfill: command.backfill } }
-    case 'Inspect':
-      return { command: 'inspect', args: command.runId ? { runId: command.runId } : {} }
-    case 'Logs':
-      return { command: 'logs', args: { limit: command.limit, ...(command.runId ? { runId: command.runId } : {}) } }
-    case 'Cancel':
-      return { command: 'cancel', args: { runId: command.runId } }
-    case 'Pause':
-    case 'Resume':
-      return { command: command._tag.toLowerCase(), args: command.scope._tag === 'Controller' ? {} : { repository: command.scope.repository, targetKey: command.scope.targetKey, ...(command.scope.number ? { number: command.scope.number } : {}) } }
-    case 'Backup':
-      return { command: 'backup', args: { destination: resolve(command.destination) } }
-    case 'Restore':
-      return { command: 'restore', args: { source: resolve(command.source) } }
-    case 'Prune':
-      return { command: 'prune', args: { before: command.before } }
-    case 'Doctor':
-      return command.online ? { command: 'doctor', args: { online: true } } : null
-    case 'Status':
-    case 'Drain':
-      return { command: command._tag.toLowerCase(), args: {} }
-    case 'Configuration':
-      return { command: 'configuration', args: {} }
-    default:
-      return null
+function buildWorkflowTemplate(relayUrl: string): string {
+  return `name: Pulld Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  pulld:
+    uses: harlan-zw/pulld/.github/workflows/run.yml@main
+    with:
+      relay-url: ${relayUrl}
+      agent: auto
+      allowed-outputs: comment,post_review
+      prompt: Review this pull request for correctness, security issues, and missing tests.
+`
+}
+
+function decodeWsData(data: unknown): string | null {
+  if (typeof data === 'string')
+    return data
+  if (Buffer.isBuffer(data))
+    return data.toString('utf8')
+  if (data instanceof ArrayBuffer)
+    return Buffer.from(data).toString('utf8')
+  if (ArrayBuffer.isView(data))
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8')
+  return null
+}
+
+function formatEventLine(event: JobEvent): string {
+  switch (event.type) {
+    case 'job.queued':
+      return `[seq ${event.seq}] queued ${event.repo} (${event.trigger}, ${event.trustTier})`
+    case 'job.claimed':
+      return `[seq ${event.seq}] claimed by ${event.daemonId} (${event.backend}${event.model ? `/${event.model}` : ''})`
+    case 'agent.log':
+      return `[seq ${event.seq}] ${event.stream}: ${event.summary}`
+    case 'job.proposal':
+      return `[seq ${event.seq}] proposal round=${event.round} type=${event.proposal.type}`
+    case 'job.verify_result':
+      return `[seq ${event.seq}] verify round=${event.round} passed=${event.passed}`
+    case 'job.completed':
+      return `[seq ${event.seq}] completed status=${event.status}${event.message ? ` (${event.message})` : ''}`
   }
 }
 
-function writeResult(result: Result<JsonValue>, json: boolean, outcome: 'Operation' | 'Run' | 'Doctor' = 'Operation'): number {
-  if (result._tag === 'Err') {
-    const text = json ? JSON.stringify(result) : result.error.message
-    process.stderr.write(`${text}\n`)
+export async function watchJobStream(options: {
+  relayUrl: string
+  jobId: string
+  afterSeq: number
+  token?: string
+  json: boolean
+  stdout: (chunk: string) => void
+  createWebSocket?: (url: string) => ActionWebSocket
+}): Promise<Result<{ status: string, lastSeq: number }, TaskFailure>> {
+  const createWs = options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as ActionWebSocket)
+  const params = new URLSearchParams({
+    jobId: options.jobId,
+    afterSeq: String(options.afterSeq),
+    cancelOnDisconnect: '0',
+  })
+  if (options.token)
+    params.set('token', options.token)
+
+  const wsUrl = `${toWsBase(options.relayUrl)}/ws/client?${params.toString()}`
+  let lastSeq = options.afterSeq
+  let finalStatus = 'unknown'
+
+  return new Promise((resolveWatch) => {
+    let settled = false
+    const finish = (result: Result<{ status: string, lastSeq: number }, TaskFailure>) => {
+      if (settled)
+        return
+      settled = true
+      try {
+        socket.close(1000, 'done')
+      }
+      catch {
+        // Socket may already be closed.
+      }
+      resolveWatch(result)
+    }
+
+    const socket = createWs(wsUrl)
+
+    socket.addEventListener('open', () => {
+      socket.send(JSON.stringify({
+        _tag: 'ClientSubscribe',
+        jobId: options.jobId,
+        afterSeq: lastSeq,
+        cancelOnDisconnect: false,
+      }))
+    })
+
+    socket.addEventListener('message', (msgEvent) => {
+      const rawData = isPlainObject(msgEvent) ? msgEvent.data : (msgEvent as { data?: unknown })?.data
+      const text = decodeWsData(rawData)
+      if (!text)
+        return
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(text)
+      }
+      catch {
+        return
+      }
+      if (!isPlainObject(parsed) || typeof parsed._tag !== 'string')
+        return
+      const frame = parsed as unknown as RelayToClientFrame
+      if (frame._tag === 'RelayEvent') {
+        if (frame.event.seq <= lastSeq)
+          return
+        lastSeq = frame.event.seq
+        options.stdout(`${options.json ? JSON.stringify(frame.event) : formatEventLine(frame.event)}\n`)
+        if (frame.event.type === 'job.completed') {
+          finalStatus = frame.event.status
+          finish(ok({ status: finalStatus, lastSeq }))
+        }
+      }
+      else if (frame._tag === 'RelayReplayDone') {
+        if (frame.lastSeq > lastSeq)
+          lastSeq = frame.lastSeq
+        if (frame.state === 'succeeded' || frame.state === 'failed' || frame.state === 'cancelled') {
+          finalStatus = frame.state
+          finish(ok({ status: finalStatus, lastSeq }))
+        }
+      }
+      else if (frame._tag === 'RelayError') {
+        finish(err({ _tag: 'Permanent', message: frame.message }))
+      }
+    })
+
+    socket.addEventListener('error', () => {
+      finish(err({ _tag: 'Transient', message: 'WebSocket connection to relay failed.' }))
+    })
+
+    socket.addEventListener('close', () => {
+      if (!settled)
+        finish(err({ _tag: 'Transient', message: 'Relay stream closed before job completed.' }))
+    })
+  })
+}
+
+export async function runCli(args: readonly string[], deps: CliDeps = {}): Promise<number> {
+  const env = deps.env ?? process.env
+  const cwd = deps.cwd ?? process.cwd()
+  const stdout = deps.stdout ?? ((chunk: string) => {
+    process.stdout.write(chunk)
+  })
+  const stderr = deps.stderr ?? ((chunk: string) => {
+    process.stderr.write(chunk)
+  })
+  const fetchFn = deps.fetch ?? globalThis.fetch
+
+  const emitError = (failure: TaskFailure, json: boolean): number => {
+    stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
     return 1
   }
-  process.stdout.write(`${json ? JSON.stringify(result.value) : JSON.stringify(result.value, null, 2)}\n`)
-  const value = typeof result.value === 'object' && result.value !== null && !Array.isArray(result.value) ? result.value : null
-  if (outcome === 'Doctor' && value?.ready === false)
-    return 1
-  return outcome === 'Run' && typeof value?.state === 'string' && ['Failed', 'Cancelled', 'Superseded'].includes(value.state) ? 1 : 0
-}
 
-function restoreFailure(error: unknown): Result<never> {
-  const message = error instanceof Error ? error.message : ''
-  if (message === 'Another controller holds the state lock, or its lock database is unavailable.')
-    return err({ _tag: 'Configuration', message: 'Restore could not acquire the state lock. Stop the controller and check state directory access before restoring.' })
-  if (message === 'The backup is corrupt or uses an incompatible state schema.')
-    return err({ _tag: 'Configuration', message: 'Restore failed. Check backup integrity and schema compatibility. Choose a backup created by this Pulld version.' })
-  return err({ _tag: 'Configuration', message: 'Restore failed. Check backup integrity, schema compatibility, and file access. Stop the controller before restoring.' })
-}
-
-async function main(args: string[]): Promise<number> {
   const parsed = parseCliArguments(args)
   if (parsed._tag === 'Err')
-    return writeResult(parsed, args.includes('--json'))
+    return emitError(parsed.error, args.includes('--json'))
+
   const command = parsed.value
-  if (command._tag === 'Help') {
-    process.stdout.write(help)
-    return 0
-  }
-  if (command._tag === 'Version') {
-    const metadata: unknown = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
-    const version = typeof metadata === 'object' && metadata !== null && 'version' in metadata ? String(metadata.version) : 'unknown'
-    return writeResult(ok({ version, node: process.version }), command.json)
-  }
-  if (command._tag === 'InitManifest') {
-    const setup = await startManifestSetupServer({
-      ...(command.appName ? { appName: command.appName } : {}),
-      ...(command.org ? { organization: command.org } : {}),
-      ...(command.webhookUrl ? { webhookUrl: command.webhookUrl } : {}),
-      enableWrite: command.enableWrite,
-    })
-    process.stderr.write(`Open ${setup.url} in your browser to create your GitHub App in one click.\n`)
-    try {
-      const converted = await setup.waitForApp
-      if (converted._tag === 'Err')
-        return writeResult(converted, command.json)
-      const envOut = resolve(command.output ?? join(dirname(resolvePaths().configPath), 'app.env'))
-      await mkdir(dirname(envOut), { recursive: true, mode: 0o700 })
-      const pemOneLine = converted.value.pem.replace(/\n/g, '\\n')
-      await writeFile(envOut, `PULLD_GITHUB_APP_ID=${converted.value.appId}\nPULLD_WEBHOOK_SECRET=${converted.value.webhookSecret}\nPULLD_GITHUB_PRIVATE_KEY="${pemOneLine}"\n`, { mode: 0o600 })
-      return writeResult(ok({ appId: converted.value.appId, slug: converted.value.slug, installUrl: converted.value.htmlUrl, envFile: envOut, next: 'Install the App on your repository, source the env file, and run pulld init --repository owner/repo --app-id <ID>.' }), command.json)
-    }
-    finally {
-      await setup.close()
-    }
-  }
-  if (command._tag === 'Models') {
-    const catalog = await loadModelCatalog({ cachePath: join(resolvePaths().stateDir, 'models-cache.json') })
-    if (catalog._tag === 'Err')
-      return writeResult(catalog, command.json)
-    const q = command.query?.toLowerCase()
-    const matches = Object.entries(catalog.value.models)
-      .filter(([key, spec]) => !q || key.toLowerCase().includes(q) || spec.name.toLowerCase().includes(q))
-      .slice(0, 50)
-      .map(([key, spec]) => ({ id: key, name: spec.name, toolCall: spec.toolCall, reasoning: spec.reasoning, cost: spec.cost, limit: spec.limit }))
-    return writeResult(ok({ source: catalog.value.source, fetchedAt: catalog.value.fetchedAt, count: matches.length, models: matches } as unknown as JsonValue), command.json)
-  }
-  if (command._tag === 'Setup') {
-    const resolvedTier = command.modelTier !== undefined
-      ? ok(command.modelTier)
-      : process.env.PULLD_MODEL_TIER?.trim()
-        ? parseModelTier(process.env.PULLD_MODEL_TIER)
-        : ok(undefined)
-    if (resolvedTier._tag === 'Err')
-      return writeResult(resolvedTier, command.json)
-    const plan = await runSetupPlan({
-      ...(command.mode ? { mode: command.mode } : {}),
-      ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
-      ...(command.repository ? { repository: command.repository } : {}),
-      ...(command.model ? { model: command.model } : {}),
-      ...(resolvedTier.value ? { modelTier: resolvedTier.value } : {}),
-      ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}),
-      ...(command.proofMode ? { proofMode: command.proofMode } : {}),
-      ...(command.envFile ? { envFilePath: command.envFile } : {}),
-      ...(command.workflowFile ? { workflowFilePath: command.workflowFile } : {}),
-      writeEnvFile: command.writeEnv,
-      writeWorkflowFile: command.writeWorkflow,
-    })
-    if (plan._tag === 'Err')
-      return writeResult(plan, command.json)
-    if (!command.json) {
-      process.stdout.write(`${plan.value.summaryText}\n`)
+
+  switch (command._tag) {
+    case 'Help':
+      stdout(CLI_HELP_TEXT)
+      return 0
+
+    case 'Version': {
+      const version = await readPackageVersion()
+      stdout(command.json ? `${JSON.stringify({ version })}\n` : `pulld ${version}\n`)
       return 0
     }
-    return writeResult(ok(plan.value as unknown as JsonValue), true)
-  }
-  if (command._tag === 'Auth') {
-    if (!command.agent) {
-      const probes = await detectLocalAgents()
-      if (!command.json) {
-        for (const probe of probes)
-          process.stdout.write(`${probe.ready ? 'READY' : probe.installed ? 'LOGIN' : 'MISS '}  ${probe.kind.padEnd(7)}  ${probe.detail}\n`)
-        return probes.some(probe => probe.ready) ? 0 : 1
+
+    case 'Auth': {
+      const drivers = createDefaultDrivers({ env })
+      const statuses = await probeAllDrivers(drivers)
+      if (command.json)
+        stdout(`${JSON.stringify({ drivers: statuses })}\n`)
+      else
+        stdout(`${formatDriversTable(statuses)}\n`)
+      return statuses.some(d => d.ready) ? 0 : 1
+    }
+
+    case 'Init': {
+      const drivers = createDefaultDrivers({ env })
+      const statuses = await probeAllDrivers(drivers)
+      const profilePath = resolve(cwd, command.profilePath ?? resolveDefaultProfilePath(env))
+      const workflowPath = resolve(cwd, command.workflowPath ?? join('.github', 'workflows', 'pulld.yml'))
+      const relayUrl = command.relayUrl?.trim() || env.PULLD_RELAY_URL?.trim() || 'https://pulld-relay.example.workers.dev'
+
+      const written: string[] = []
+      const skipped: string[] = []
+
+      if (command.force || !existsSync(profilePath)) {
+        await mkdir(dirname(profilePath), { recursive: true })
+        await writeFile(profilePath, buildProfileTemplate(statuses), 'utf8')
+        written.push(profilePath)
       }
-      return writeResult(ok({ agents: probes } as unknown as JsonValue), true)
+      else {
+        skipped.push(profilePath)
+      }
+
+      if (command.force || !existsSync(workflowPath)) {
+        await mkdir(dirname(workflowPath), { recursive: true })
+        await writeFile(workflowPath, buildWorkflowTemplate(relayUrl), 'utf8')
+        written.push(workflowPath)
+      }
+      else {
+        skipped.push(workflowPath)
+      }
+
+      if (command.json) {
+        stdout(`${JSON.stringify({ drivers: statuses, written, skipped })}\n`)
+      }
+      else {
+        stdout(`${formatDriversTable(statuses)}\n\n`)
+        for (const p of written)
+          stdout(`Created ${p}\n`)
+        for (const p of skipped)
+          stdout(`Exists (use --force to overwrite): ${p}\n`)
+      }
+      return 0
     }
-    if (command.agent === 'ollama') {
-      const probes = await detectLocalAgents()
-      const ollama = probes.find(probe => probe.kind === 'ollama')
-      return writeResult(ok((ollama ?? { kind: 'ollama', ready: false, detail: 'Ollama not detected.' }) as unknown as JsonValue), command.json)
-    }
-    const loggedIn = await runNativeAgentLogin(command.agent)
-    return writeResult(loggedIn, command.json)
-  }
-  if (command._tag === 'Action') {
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...(command.relayUrl ? { INPUT_RELAY_URL: command.relayUrl } : {}),
-      ...(command.relayMode ? { INPUT_RELAY_MODE: command.relayMode } : {}),
-    }
-    const outcome = await runActionFromEnv(env, {
-      dryRun: command.dryRun,
-      failOnActionable: command.failOnActionable,
-      proofMode: command.proofMode,
-      ...(command.outputFile ? { outputFile: command.outputFile } : {}),
-      ...(command.publishFile ? { publishFile: command.publishFile } : {}),
-      ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
-      ...(command.relayMode ? { relayMode: command.relayMode } : {}),
-    })
-    if (outcome._tag === 'Err')
-      return writeResult(outcome, command.json)
-    const code = writeResult(ok(outcome.value as unknown as JsonValue), command.json)
-    return outcome.value.shouldFail ? 1 : code
-  }
-  if (command._tag === 'Bridge') {
-    const token = process.env.PULLD_BRIDGE_SECRET?.trim()
-    if (!token)
-      return writeResult(err({ _tag: 'Configuration', message: 'pulld bridge requires PULLD_BRIDGE_SECRET.' }), command.json)
-    const stateDir = resolvePaths().stateDir
-    const allowedBridgeProviders: readonly BridgeProviderKind[] = ['http', 'claude', 'codex', 'agy', 'ollama', 'acp']
-    let envProviders: BridgeProviderKind[] | undefined
-    if (!command.providers && !command.provider && process.env.PULLD_BRIDGE_PROVIDERS?.trim()) {
-      const parsed = process.env.PULLD_BRIDGE_PROVIDERS.split(',').map(item => item.trim().toLowerCase()).filter(Boolean)
-      if (parsed.length === 0 || parsed.some(item => !allowedBridgeProviders.includes(item as BridgeProviderKind)))
-        return writeResult(err({ _tag: 'Configuration', message: 'PULLD_BRIDGE_PROVIDERS must be a comma-separated list of claude, agy, codex, ollama, acp, or http.' }), command.json)
-      envProviders = parsed as BridgeProviderKind[]
-    }
-    const kinds: BridgeProviderKind[] = command.providers ?? (command.provider ? [command.provider] : envProviders ?? ['claude'])
-    if (kinds.length > 1 && command.model)
-      return writeResult(err({ _tag: 'Configuration', message: 'bridge --model cannot be combined with multiple providers. Use --model-tier / PULLD_MODEL_TIER or per-provider PULLD_<PROVIDER>_MODEL overrides.' }), command.json)
-    const allowGlobalModelEnv = kinds.length === 1
-    const buildBridgeProvider = (kind: BridgeProviderKind): Result<AgentProvider> => {
-      const resolvedModel = resolveProviderModel(kind, {
-        ...(command.model ? { model: command.model } : {}),
-        ...(command.modelTier ? { tier: command.modelTier } : {}),
-        env: process.env,
-        allowGlobalModelEnv,
+
+    case 'Start': {
+      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      if (relayRes._tag === 'Err')
+        return emitError(relayRes.error, command.json)
+
+      const token = (command.token ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()
+      if (!token)
+        return emitError({ _tag: 'Configuration', message: 'Daemon token is required (--token or PULLD_DAEMON_TOKEN).' }, command.json)
+
+      const profilePath = command.profilePath ?? env.PULLD_PROFILE ?? resolveDefaultProfilePath(env)
+      const profileRes = await loadDaemonProfile(profilePath)
+      if (profileRes._tag === 'Err')
+        return emitError(profileRes.error, command.json)
+
+      const profile = command.concurrency !== undefined
+        ? { ...profileRes.value, concurrency: command.concurrency }
+        : profileRes.value
+
+      const drivers = createDefaultDrivers({ env })
+      const daemonId = command.daemonId ?? env.PULLD_DAEMON_ID
+      const pool = command.pool ?? env.PULLD_POOL
+
+      const daemon = startPulldDaemon({
+        relayUrl: relayRes.value,
+        token,
+        ...(daemonId ? { daemonId } : {}),
+        ...(pool ? { pool } : {}),
+        profile,
+        drivers,
+        fetch: fetchFn,
+        onLog: (line) => {
+          stdout(`${line}\n`)
+        },
       })
-      if (resolvedModel._tag === 'Err')
-        return resolvedModel
-      const model = resolvedModel.value
-      if (kind === 'claude')
-        return ok(createClaudeProvider({ command: command.command ?? 'claude', ...(model ? { model } : {}), stateDir }))
-      if (kind === 'codex')
-        return ok(createCodexCliProvider({ ...(command.command ? { command: command.command } : {}), ...(model ? { model } : {}), stateDir }))
-      if (kind === 'agy')
-        return ok(createAgyCliProvider({ ...(command.command ? { command: command.command } : {}), ...(model ? { model } : {}), stateDir }))
-      if (kind === 'ollama')
-        return createOllamaProvider({ ...(command.baseUrl ? { baseUrl: command.baseUrl } : {}), model: model ?? 'qwen2.5-coder:32b' })
-      if (kind === 'acp') {
-        if (!command.command)
-          return err({ _tag: 'Configuration', message: 'bridge --provider acp requires --command.' })
-        return ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}), allowTools: true, readOnly: true }))
-      }
-      return createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.PULLD_BASE_URL ?? 'https://api.openai.com/v1', model: model ?? '', apiKey: process.env.PULLD_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
-    }
-    const builtEntries: Array<{ kind: BridgeProviderKind, provider: AgentProvider }> = []
-    for (const kind of kinds) {
-      const built = buildBridgeProvider(kind)
-      if (built._tag === 'Err')
-        return writeResult(built, command.json)
-      builtEntries.push({ kind, provider: built.value })
-    }
-    const provider: AgentProvider = builtEntries.length === 1
-      ? builtEntries[0]!.provider
-      : createFailoverProvider(builtEntries, {
-          onFallback(event) {
-            if (!command.json)
-              process.stderr.write(`${JSON.stringify({ _tag: 'ProviderFallback', ...event })}\n`)
-          },
-        })
-    const detectedProbes = await detectLocalAgents()
-    const probeByKind = new Map(toBridgeProviderStatuses(detectedProbes).map(item => [item.kind, item]))
-    const providerStatuses: BridgeProviderStatus[] = builtEntries.map(({ kind, provider: item }) => {
-      const probed = probeByKind.get(kind)
-      return probed ?? { kind, id: item.id, ready: true }
-    })
-    const capabilities = command.noChatProxy ? (['review-job'] as const) : (['chat', 'review-job'] as const)
-    let authRejectedMessage: string | null = null
-    let resolveBridgeStop: (() => void) | null = null
-    const bridge = startLocalBridge({
-      relayUrl: command.relayUrl,
-      token,
-      provider,
-      capabilities: [...capabilities],
-      providers: providerStatuses,
-      allowChatProxy: !command.noChatProxy,
-      ...(command.workerId ? { workerId: command.workerId } : {}),
-      ...(command.concurrency ? { maxConcurrency: command.concurrency } : {}),
-      onEvent(event) {
-        if (!command.json)
-          process.stderr.write(`${JSON.stringify(event)}\n`)
-        if (event._tag === 'AuthRejected') {
-          authRejectedMessage = event.message
-          resolveBridgeStop?.()
-        }
-      },
-    })
-    try {
-      await bridge.waitUntilConnected(15_000)
-    }
-    catch (error: unknown) {
-      await bridge.close({ force: true })
-      const message = error instanceof Error ? error.message : 'Failed to connect to bridge relay.'
-      return writeResult(err({ _tag: 'Transient', message }), command.json)
-    }
-    writeResult(ok({ connected: true, workerId: bridge.workerId, relayUrl: command.relayUrl, provider: provider.id, providers: providerStatuses as unknown as JsonValue, capabilities: [...capabilities] }), command.json)
-    if (authRejectedMessage === null) {
+
       await new Promise<void>((resolveStop) => {
-        const stop = () => {
-          resolveBridgeStop = null
-          process.off('SIGINT', stop)
-          process.off('SIGTERM', stop)
-          resolveStop()
+        let stopping = false
+        const shutdown = (sig: string) => {
+          if (stopping)
+            return
+          stopping = true
+          stdout(`[pulld] Received ${sig}; draining ${daemon.activeJobIds().length} active job(s)...\n`)
+          void daemon.stop(`Received ${sig}`).finally(() => {
+            process.off('SIGINT', onSigInt)
+            process.off('SIGTERM', onSigTerm)
+            resolveStop()
+          })
         }
-        resolveBridgeStop = stop
-        process.once('SIGINT', stop)
-        process.once('SIGTERM', stop)
+        const onSigInt = () => shutdown('SIGINT')
+        const onSigTerm = () => shutdown('SIGTERM')
+        process.on('SIGINT', onSigInt)
+        process.on('SIGTERM', onSigTerm)
       })
+      return 0
     }
-    await bridge.close()
-    if (authRejectedMessage !== null)
-      return writeResult(err({ _tag: 'Authorization', message: authRejectedMessage }), command.json)
-    return 0
-  }
-  if (command._tag === 'Relay') {
-    const workerToken = process.env.PULLD_BRIDGE_SECRET?.trim()
-    const clientToken = process.env.PULLD_CLIENT_TOKEN?.trim()
-    if (!workerToken || !clientToken)
-      return writeResult(err({ _tag: 'Configuration', message: 'pulld relay requires PULLD_BRIDGE_SECRET and PULLD_CLIENT_TOKEN.' }), command.json)
-    const fallbackApiKey = process.env.PULLD_FALLBACK_API_KEY?.trim()
-    if (command.fallbackUrl && !fallbackApiKey)
-      return writeResult(err({ _tag: 'Configuration', message: 'relay --fallback-url requires PULLD_FALLBACK_API_KEY.' }), command.json)
-    const relay = await startBridgeRelay({
-      workerToken,
-      clientToken,
-      ...(command.host ? { host: command.host } : {}),
-      ...(command.port !== undefined ? { port: command.port } : {}),
-      ...(command.waitMs !== undefined ? { waitForWorkerMs: command.waitMs } : {}),
-      ...(command.fallbackUrl && fallbackApiKey ? { fallback: { baseUrl: command.fallbackUrl, apiKey: fallbackApiKey, ...(command.fallbackModel ? { model: command.fallbackModel } : {}) } } : {}),
-      onError: () => process.stderr.write('Bridge relay encountered a transport error.\n'),
-    })
-    writeResult(ok({ listening: relay.url, wsUrl: relay.wsUrl, fallback: Boolean(command.fallbackUrl) }), command.json)
-    await new Promise<void>((resolveStop) => {
-      const stop = () => {
-        process.off('SIGINT', stop)
-        process.off('SIGTERM', stop)
-        resolveStop()
+
+    case 'Ps': {
+      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      if (relayRes._tag === 'Err')
+        return emitError(relayRes.error, command.json)
+
+      const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()
+      const response = await Promise.resolve().then(() => fetchFn(`${relayRes.value}/v1/ps`, {
+        method: 'GET',
+        headers: {
+          accept: 'application/json',
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+      })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to reach relay /v1/ps.' }))
+      if (response._tag === 'Err')
+        return emitError(response.error, command.json)
+      if (!response.value.ok)
+        return emitError({ _tag: 'Permanent', message: `Relay /v1/ps returned HTTP ${response.value.status}.` }, command.json)
+
+      const data = await response.value.json().then(ok, () => err<TaskFailure>({ _tag: 'Permanent', message: 'Relay /v1/ps returned invalid JSON.' }))
+      if (data._tag === 'Err')
+        return emitError(data.error, command.json)
+
+      if (command.json) {
+        stdout(`${JSON.stringify(data.value)}\n`)
+        return 0
       }
-      process.once('SIGINT', stop)
-      process.once('SIGTERM', stop)
-    })
-    await relay.close()
-    return 0
-  }
-  if (command._tag === 'Bench') {
-    const cases = await loadBenchSuite(resolve(command.suite))
-    if (cases._tag === 'Err')
-      return writeResult(cases, command.json)
-    const resolvedModel = resolveProviderModel(command.provider, {
-      ...(command.model ? { model: command.model } : {}),
-      ...(command.modelTier ? { tier: command.modelTier } : {}),
-      env: process.env,
-    })
-    if (resolvedModel._tag === 'Err')
-      return writeResult(resolvedModel, command.json)
-    const model = resolvedModel.value ?? ''
-    const provider = command.provider === 'claude'
-      ? ok(createClaudeProvider({ command: command.command ?? 'claude', ...(model ? { model } : {}), stateDir: resolvePaths().stateDir }))
-      : command.provider === 'acp'
-        ? command.command
-          ? ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}) }))
-          : err({ _tag: 'Configuration', message: 'bench --provider acp requires --command.' })
-        : createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.PULLD_BASE_URL ?? 'https://api.openai.com/v1', model, apiKey: process.env.PULLD_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
-    if (provider._tag === 'Err')
-      return writeResult(provider, command.json)
-    const catalog = await loadModelCatalog({ cachePath: join(resolvePaths().stateDir, 'models-cache.json') })
-    const modelSpec = catalog._tag === 'Ok' && model ? findModelSpec(catalog.value, model) : null
-    const summary = await runBenchSuite({ cases: cases.value, provider: provider.value, model: model || provider.value.id, modelSpec })
-    if (command.markdown && !command.json) {
-      process.stdout.write(formatBenchMarkdown(summary))
-      return summary.falseNegatives > 0 ? 1 : 0
+
+      const body = isPlainObject(data.value) ? data.value : {}
+      const daemons = Array.isArray(body.daemons) ? body.daemons as DaemonStatus[] : []
+      const jobs = Array.isArray(body.jobs) ? body.jobs as JobSummary[] : []
+
+      stdout(`DAEMONS (${daemons.length})\n`)
+      if (daemons.length === 0) {
+        stdout('  (none connected)\n')
+      }
+      else {
+        for (const d of daemons) {
+          const readyDrivers = (d.drivers ?? []).filter(dr => dr.ready).map(dr => dr.kind).join(',') || 'none'
+          stdout(`  ${d.daemonId}  host=${d.hostname ?? '-'}  active=${d.activeJobs}/${d.maxConcurrency}  drivers=${readyDrivers}\n`)
+        }
+      }
+
+      stdout(`\nJOBS (${jobs.length})\n`)
+      if (jobs.length === 0) {
+        stdout('  (none)\n')
+      }
+      else {
+        for (const j of jobs) {
+          stdout(`  ${j.id}  ${j.state.padEnd(9)}  ${j.repo}  ${j.trigger}  ${j.backend}  seq=${j.lastSeq}\n`)
+        }
+      }
+      return 0
     }
-    return writeResult(ok(summary as unknown as JsonValue), command.json)
-  }
-  if (command._tag === 'Init') {
-    const result = await initConfig({
-      path: command.output ?? command.configPath ?? resolvePaths().configPath,
-      repository: command.repository,
-      identity: command.identity,
-      appId: command.appId,
-      provider: command.provider,
-    })
-    return writeResult(result._tag === 'Ok' ? ok({ ...result.value, next: 'Set the referenced environment variables, then run pulld doctor.' }) : result, command.json)
-  }
-  const loaded = await readConfig(command.configPath ? { path: command.configPath } : {})
-  if (loaded._tag === 'Err')
-    return writeResult(loaded, command.json)
-  const config = loaded.value
-  if (command._tag === 'Configuration')
-    return writeResult(ok(config as unknown as JsonValue), command.json)
-  if (command._tag === 'Restore') {
-    const existing = await requestControl({ path: join(config.stateDir, 'control.sock'), command: 'status', args: {} })
-    if (existing !== null)
-      return writeResult(existing._tag === 'Err' ? existing : err({ _tag: 'Configuration', message: 'Stop the Pulld controller before restoring a backup.' }), command.json)
-    const restored = await restoreStoreBackup({ source: resolve(command.source), destination: join(config.stateDir, 'state.sqlite') })
-      .then(() => ok({ restored: true, stateDir: config.stateDir }))
-      .catch(restoreFailure)
-    return writeResult(restored, command.json)
-  }
-  if (command._tag === 'Validate')
-    return writeResult(ok({ valid: true, repositories: config.repositories.map(repository => repository.fullName), stateDir: config.stateDir }), command.json)
-  if (command._tag === 'Doctor' && !command.online) {
-    const secrets = resolveSecrets(config)
-    if (secrets._tag === 'Err')
-      return writeResult(secrets, command.json)
-    const diagnosticValue = { ready: true, scope: 'local', configuration: 'valid', node: process.version, repositories: config.repositories.map(repository => repository.fullName), provider: { kind: config.provider._tag, model: config.provider.model ?? null, configured: true, authentication: 'not-checked' }, webhook: secrets.value.webhookSecret ? 'configured' : 'disabled', next: 'Run doctor --online to check GitHub access, then serve or poll.' }
-    const diagnostic = ok(diagnosticValue)
-    if (config.provider._tag === 'Claude')
-      return writeResult(withClaudeReadiness(diagnostic, await checkClaudeAuthentication({ command: config.provider.command })), command.json, 'Doctor')
-    if (config.provider._tag === 'Acp') {
-      const acp = await checkAcpReadiness({ command: config.provider.command, args: config.provider.args })
-      return writeResult(ok({ ...diagnosticValue, ready: acp.ready, provider: { ...diagnosticValue.provider, authentication: acp.ready ? 'ready' : 'unavailable', agentName: acp.agentName, agentVersion: acp.agentVersion, message: acp.message } }), command.json, 'Doctor')
+
+    case 'Action': {
+      const actionEnv: NodeJS.ProcessEnv = {
+        ...env,
+        ...(command.promptFile ? { INPUT_PROMPT_FILE: command.promptFile } : {}),
+      }
+      const outcome = await runActionFromEnv(actionEnv, {
+        ...(command.relayUrl ? { relayUrl: command.relayUrl } : {}),
+        ...(command.token ? { relayToken: command.token } : {}),
+        ...(command.prompt ? { prompt: command.prompt } : {}),
+        ...(command.agent ? { agent: command.agent } : {}),
+        ...(command.model ? { model: command.model } : {}),
+        ...(command.allowedOutputs ? { allowedOutputs: command.allowedOutputs } : {}),
+        ...(command.verifyCommand ? { verifyCommand: command.verifyCommand } : {}),
+        ...(command.maxVerifyRounds !== undefined ? { maxVerifyRounds: command.maxVerifyRounds } : {}),
+        ...(command.trustTier ? { trustTier: command.trustTier } : {}),
+        ...(command.waitForDaemonSec !== undefined ? { waitForDaemonSec: command.waitForDaemonSec } : {}),
+        ...(command.skipSnapshot ? { skipSnapshot: true } : {}),
+        ...(command.dryRun ? { dryRun: true } : {}),
+        fetch: fetchFn,
+        ...(deps.createWebSocket ? { createWebSocket: deps.createWebSocket } : {}),
+        onLog: (line) => {
+          if (!command.json)
+            stdout(`${line}\n`)
+        },
+      })
+      if (outcome._tag === 'Err')
+        return emitError(outcome.error, command.json)
+      if (command.json)
+        stdout(`${JSON.stringify(outcome.value as unknown as JsonValue)}\n`)
+      return outcome.value.shouldFail ? 1 : 0
     }
-    return writeResult(diagnostic, command.json, 'Doctor')
-  }
-  const request = commandRequest(command)
-  if (request) {
-    const existing = await requestControl({ path: join(config.stateDir, 'control.sock'), ...request })
-    if (existing !== null)
-      return writeResult(existing, command.json, command._tag === 'Run' ? 'Run' : command._tag === 'Doctor' ? 'Doctor' : 'Operation')
-  }
-  const created = await createPulld({ config })
-  if (created._tag === 'Err')
-    return writeResult(created, command.json)
-  const service = created.value
-  if (command._tag !== 'Serve') {
-    if (!request) {
-      await service.close()
-      return writeResult(err({ _tag: 'Configuration', message: 'This command does not operate on the controller.' }), command.json)
+
+    case 'Submit': {
+      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      if (relayRes._tag === 'Err')
+        return emitError(relayRes.error, command.json)
+
+      const parsedRepo = parseRepositoryName(command.repo)
+      if (parsedRepo._tag === 'Err')
+        return emitError(parsedRepo.error, command.json)
+
+      let prompt = command.prompt ?? ''
+      if (!prompt && command.promptFile) {
+        const readRes = await readFile(resolve(cwd, command.promptFile), 'utf8').then(ok, () => err<TaskFailure>({
+          _tag: 'Configuration',
+          message: `Cannot read prompt file: ${command.promptFile}.`,
+        }))
+        if (readRes._tag === 'Err')
+          return emitError(readRes.error, command.json)
+        prompt = readRes.value
+      }
+
+      const allowedOutputs = clampAllowedOutputsForTrustTier(command.allowedOutputs, command.trustTier)
+      if (allowedOutputs.length === 0)
+        return emitError({ _tag: 'Configuration', message: 'No permitted outputs remain for this trust tier.' }, command.json)
+
+      const jobId = `job-${randomUUID().replace(/-/g, '').slice(0, 16)}`
+      const spec: JobSpec = {
+        id: jobId,
+        repo: {
+          owner: parsedRepo.value.owner,
+          name: parsedRepo.value.name,
+          headSha: command.headSha ?? '0000000000000000000000000000000000000000',
+          ...(command.baseRef ? { baseRef: command.baseRef } : {}),
+          ...(command.prNumber !== undefined ? { prNumber: command.prNumber } : {}),
+          ...(command.issueNumber !== undefined ? { issueNumber: command.issueNumber } : {}),
+        },
+        trigger: command.trigger,
+        trustTier: command.trustTier,
+        prompt,
+        backend: command.agent,
+        ...(command.model ? { model: command.model } : {}),
+        allowedOutputs,
+        limits: {
+          timeoutSec: command.timeoutSec ?? 900,
+        },
+      }
+
+      const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()
+      const response = await Promise.resolve().then(() => fetchFn(`${relayRes.value}/v1/jobs`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'application/json',
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(spec),
+      })).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to submit job to relay.' }))
+      if (response._tag === 'Err')
+        return emitError(response.error, command.json)
+      if (!response.value.ok)
+        return emitError({ _tag: 'Permanent', message: `Relay POST /v1/jobs returned HTTP ${response.value.status}.` }, command.json)
+
+      const responseData = await response.value.json().catch(() => null)
+      const registeredId = isPlainObject(responseData) && typeof responseData.id === 'string'
+        ? responseData.id
+        : jobId
+
+      if (!command.watch) {
+        stdout(command.json ? `${JSON.stringify({ id: registeredId, job: spec })}\n` : `${registeredId}\n`)
+        return 0
+      }
+
+      if (!command.json)
+        stdout(`Submitted ${registeredId}; watching stream...\n`)
+
+      const watched = await watchJobStream({
+        relayUrl: relayRes.value,
+        jobId: registeredId,
+        afterSeq: 0,
+        ...(token ? { token } : {}),
+        json: command.json,
+        stdout,
+        ...(deps.createWebSocket ? { createWebSocket: deps.createWebSocket } : {}),
+      })
+      if (watched._tag === 'Err')
+        return emitError(watched.error, command.json)
+      return watched.value.status === 'failed' ? 1 : 0
     }
-    const result = await service.command(request.command, request.args).finally(() => service.close())
-    return writeResult(result, command.json, command._tag === 'Run' ? 'Run' : command._tag === 'Doctor' ? 'Doctor' : 'Operation')
-  }
-  const secrets = resolveSecrets(config)
-  if (secrets._tag === 'Err') {
-    await service.close()
-    return writeResult(secrets, command.json)
-  }
-  const control = await startControlServer({ path: join(config.stateDir, 'control.sock'), handle: service.command }).catch(async (error: unknown) => {
-    await service.close()
-    throw error
-  })
-  const server = await startServer({
-    host: config.host,
-    port: config.port,
-    webhookSecret: secrets.value.webhookSecret,
-    bodyBytes: config.limits.bodyBytes,
-    requestsPerMinute: config.limits.requestsPerMinute,
-    readiness: async () => {
-      const status = await service.command('status', {})
-      return status._tag === 'Ok' && !(typeof status.value === 'object' && status.value !== null && 'ready' in status.value && status.value.ready === false)
-    },
-    handleWebhook: service.handleWebhook,
-    onError: () => process.stderr.write('Webhook ingestion failed. Inspect Pulld logs.\n'),
-  }).catch(async (error: unknown) => {
-    await control.close()
-    await service.close()
-    throw error
-  })
-  await Promise.resolve().then(() => service.start()).catch(async (error: unknown) => {
-    await Promise.all([server.close(), control.close()])
-    await service.close()
-    throw error
-  })
-  writeResult(ok({ listening: server.url, stateDir: config.stateDir, mode: secrets.value.webhookSecret ? 'webhook-and-poll' : 'poll-only' }), command.json)
-  await new Promise<void>((resolve) => {
-    const stop = () => {
-      process.off('SIGINT', stop)
-      process.off('SIGTERM', stop)
-      resolve()
+
+    case 'Watch': {
+      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      if (relayRes._tag === 'Err')
+        return emitError(relayRes.error, command.json)
+
+      const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? '').trim()
+      const watched = await watchJobStream({
+        relayUrl: relayRes.value,
+        jobId: command.jobId,
+        afterSeq: command.afterSeq,
+        ...(token ? { token } : {}),
+        json: command.json,
+        stdout,
+        ...(deps.createWebSocket ? { createWebSocket: deps.createWebSocket } : {}),
+      })
+      if (watched._tag === 'Err')
+        return emitError(watched.error, command.json)
+      return watched.value.status === 'failed' ? 1 : 0
     }
-    process.once('SIGINT', stop)
-    process.once('SIGTERM', stop)
-  })
-  await Promise.all([server.close(), control.close()])
-  await service.close()
-  return 0
+
+    case 'Cancel': {
+      const relayRes = resolveRelayUrl(command.relayUrl, env)
+      if (relayRes._tag === 'Err')
+        return emitError(relayRes.error, command.json)
+
+      const token = (command.token ?? env.PULLD_CLIENT_TOKEN ?? env.PULLD_DAEMON_TOKEN ?? env.PULLD_BRIDGE_SECRET ?? '').trim()
+      const response = await Promise.resolve().then(() => fetchFn(
+        `${relayRes.value}/v1/jobs/${encodeURIComponent(command.jobId)}/cancel`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'accept': 'application/json',
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ reason: command.reason }),
+        },
+      )).then(ok, () => err<TaskFailure>({ _tag: 'Transient', message: 'Failed to cancel job on relay.' }))
+      if (response._tag === 'Err')
+        return emitError(response.error, command.json)
+      if (!response.value.ok)
+        return emitError({ _tag: 'Permanent', message: `Relay cancel returned HTTP ${response.value.status}.` }, command.json)
+
+      stdout(command.json ? `${JSON.stringify({ id: command.jobId, cancelled: true, reason: command.reason })}\n` : `Cancelled ${command.jobId}\n`)
+      return 0
+    }
+  }
 }
 
-void main(process.argv.slice(2)).then((code) => {
-  process.exitCode = code
-}).catch((error: unknown) => {
-  const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'OPERATION_FAILED'
-  const message = `Pulld operation failed (${code}). Check configuration, file permissions, and controller logs.`
-  process.stderr.write(`${process.argv.includes('--json') ? JSON.stringify({ _tag: 'Err', error: { _tag: 'Permanent', message } }) : message}\n`)
-  process.exitCode = 1
-})
+function safeRealpath(filePath: string): string {
+  try {
+    return realpathSync(filePath)
+  }
+  catch {
+    return resolve(filePath)
+  }
+}
+
+const isMainModule = process.argv[1] !== undefined
+  && safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url))
+
+if (isMainModule) {
+  void runCli(process.argv.slice(2)).then((code) => {
+    process.exitCode = code
+  }).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error)
+    process.stderr.write(`${message}\n`)
+    process.exitCode = 1
+  })
+}

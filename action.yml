@@ -1,83 +1,74 @@
-name: Pulld Pull Request Review
-description: Run adversarial pull request reviews with worktree inspection, optional sandboxed proofs, and merge-risk scoring using your own AI provider.
+name: Pulld Action
+description: Dispatch a GitHub task to a self-hosted Pulld daemon over OIDC relay, verify patches in-runner, and publish safe outputs.
 author: Harlan Wilton
 branding:
   icon: shield
   color: gray-dark
 
 inputs:
-  provider:
-    description: Agent provider kind (http, claude, or acp).
-    required: false
-    default: http
-  model:
-    description: Optional explicit model override passed to the selected provider (prefer omitting or using model-tier).
-    required: false
-    default: ''
-  model-tier:
-    description: Model capacity tier (flagship, standard, or fast; defaults to flagship).
-    required: false
-    default: ''
-  base-url:
-    description: OpenAI-compatible API base URL when provider is http.
-    required: false
-    default: https://api.openai.com/v1
   relay-url:
-    description: Optional URL of a Pulld bridge relay.
+    description: URL of the Pulld relay Worker.
+    required: true
+  prompt:
+    description: Inline task prompt for the agent.
     required: false
     default: ''
-  relay-mode:
-    description: Relay protocol mode (job for ToS-safe Job-Dispatch, or chat for local Ollama/API proxy).
-    required: false
-    default: job
-  api-key:
-    description: 'Provider API key (pass via secrets). Relays use GitHub Actions OIDC (id-token: write) or optional PULLD_CLIENT_TOKEN.'
+  prompt-file:
+    description: Repository-relative path to a Markdown prompt file.
     required: false
     default: ''
-  oidc-audience:
-    description: Optional OIDC token audience when authenticating to a relay via GitHub Actions OIDC (defaults to relay origin).
+  agent:
+    description: Agent driver (auto, claude, codex, agy, or opencode).
+    required: false
+    default: auto
+  model:
+    description: Optional explicit model override.
     required: false
     default: ''
-  pull-request-number:
-    description: Pull request number for scheduled or manually selected reviews.
+  allowed-outputs:
+    description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue).
+    required: false
+    default: comment,post_review
+  trust-tier:
+    description: Trust tier (trusted or untrusted). Fork PRs are always clamped to untrusted.
+    required: false
+    default: trusted
+  verify:
+    description: Optional shell command run in-runner to verify agent patches before publishing.
     required: false
     default: ''
-  command:
-    description: Executable command when provider is claude or acp.
+  max-verify-rounds:
+    description: Maximum warm verify rounds for proposed patches.
     required: false
-    default: ''
-  proof-mode:
-    description: Sandboxed proof execution mode (off, node-permission, or bwrap).
+    default: '2'
+  wait-for-daemon-sec:
+    description: Seconds to wait for an online daemon before exiting neutrally.
     required: false
-    default: node-permission
-  dry-run:
-    description: Run review without posting comments to GitHub.
-    required: false
-    default: 'false'
-  fail-on-actionable:
-    description: Exit non-zero when actionable findings are reported.
-    required: false
-    default: 'false'
-  output-file:
-    description: Write the verified review artifact JSON to this path for fork-safe publishing.
-    required: false
-    default: ''
-  publish-file:
-    description: Publish a previously generated review artifact JSON inside a trusted workflow_run job.
-    required: false
-    default: ''
-  handle:
-    description: Mention handle used to trigger comment commands (without leading @).
-    required: false
-    default: pulld
-  trigger-label:
-    description: Pull request label name that triggers a review on labeled events.
-    required: false
-    default: pulld:review
+    default: '30'
   github-token:
-    description: GitHub token with pull-requests write permission (read-only is sufficient for dry-run).
+    description: GitHub token used by Safe Outputs Publisher (defaults to github.token).
     required: false
     default: ${{ github.token }}
+  app-id:
+    description: Optional GitHub App ID for bot-attributed publishing.
+    required: false
+    default: ''
+  app-private-key:
+    description: Optional GitHub App PEM private key for bot-attributed publishing.
+    required: false
+    default: ''
+  bot-name:
+    description: Optional git commit author and bot display name.
+    required: false
+    default: ''
+  bot-email:
+    description: Optional git commit author email.
+    required: false
+    default: ''
+  metadata-json:
+    description: Optional JSON object passed as JobSpec.metadata for downstream plugins.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -91,50 +82,21 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
-        INPUT_PROVIDER: ${{ inputs.provider }}
-        INPUT_MODEL: ${{ inputs.model }}
-        INPUT_MODEL_TIER: ${{ inputs.model-tier }}
-        INPUT_BASE_URL: ${{ inputs.base-url }}
         INPUT_RELAY_URL: ${{ inputs.relay-url }}
-        INPUT_RELAY_MODE: ${{ inputs.relay-mode }}
-        INPUT_API_KEY: ${{ inputs.api-key }}
-        INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
-        INPUT_PULL_REQUEST_NUMBER: ${{ inputs.pull-request-number }}
-        INPUT_COMMAND: ${{ inputs.command }}
-        INPUT_PROOF_MODE: ${{ inputs.proof-mode }}
-        INPUT_DRY_RUN: ${{ inputs.dry-run }}
-        INPUT_FAIL_ON_ACTIONABLE: ${{ inputs.fail-on-actionable }}
-        INPUT_OUTPUT_FILE: ${{ inputs.output-file }}
-        INPUT_PUBLISH_FILE: ${{ inputs.publish-file }}
-        INPUT_HANDLE: ${{ inputs.handle }}
-        INPUT_TRIGGER_LABEL: ${{ inputs.trigger-label }}
-        CLAUDE_CODE_OAUTH_TOKEN: ${{ env.CLAUDE_CODE_OAUTH_TOKEN }}
+        INPUT_PROMPT: ${{ inputs.prompt }}
+        INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
+        INPUT_AGENT: ${{ inputs.agent }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
+        INPUT_TRUST_TIER: ${{ inputs.trust-tier }}
+        INPUT_VERIFY: ${{ inputs.verify }}
+        INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
+        INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon-sec }}
+        INPUT_APP_ID: ${{ inputs.app-id }}
+        INPUT_APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
+        INPUT_BOT_NAME: ${{ inputs.bot-name }}
+        INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
+        INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
       run: |
         set -euo pipefail
-        if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then unset CLAUDE_CODE_OAUTH_TOKEN; fi
-        ARGS=(action --proof-mode "$INPUT_PROOF_MODE")
-        if [ "$INPUT_DRY_RUN" = "true" ]; then ARGS+=(--dry-run); fi
-        if [ "$INPUT_FAIL_ON_ACTIONABLE" = "true" ]; then ARGS+=(--fail-on-actionable); fi
-        if [ -n "$INPUT_OUTPUT_FILE" ]; then ARGS+=(--output-file "$INPUT_OUTPUT_FILE"); fi
-        if [ -n "$INPUT_PUBLISH_FILE" ]; then ARGS+=(--publish-file "$INPUT_PUBLISH_FILE"); fi
-
-        if [ -f "$ACTION_PATH/dist/action.mjs" ]; then
-          node "$ACTION_PATH/dist/action.mjs" "${ARGS[@]}"
-        elif [ -f "$ACTION_PATH/dist/cli.mjs" ] && [ -d "$ACTION_PATH/node_modules/yaml" ]; then
-          node "$ACTION_PATH/dist/cli.mjs" "${ARGS[@]}"
-        else
-          if [ ! -d "$ACTION_PATH/node_modules/yaml" ]; then
-            if command -v pnpm >/dev/null 2>&1 && [ -f "$ACTION_PATH/pnpm-lock.yaml" ]; then
-              pnpm --dir "$ACTION_PATH" install --prod --frozen-lockfile --ignore-scripts
-            elif [ -f "$ACTION_PATH/package-lock.json" ]; then
-              npm --prefix "$ACTION_PATH" ci --omit=dev --ignore-scripts
-            else
-              npm --prefix "$ACTION_PATH" install --omit=dev --no-package-lock --no-audit --no-fund --ignore-scripts
-            fi
-          fi
-          if [ -f "$ACTION_PATH/dist/cli.mjs" ]; then
-            node "$ACTION_PATH/dist/cli.mjs" "${ARGS[@]}"
-          else
-            node --experimental-strip-types "$ACTION_PATH/src/cli.ts" "${ARGS[@]}"
-          fi
-        fi
+        node "${ACTION_PATH}/dist/action.mjs"

@@ -1,5 +1,11 @@
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_GITHUB_OIDC_ISSUER, verifyGitHubOidcJwt } from '../relay/src/oidc.ts'
+import {
+  buildOidcPolicy,
+  DEFAULT_GITHUB_OIDC_ISSUER,
+  deriveMaxTrustTier,
+  verifyGitHubOidcJwt,
+} from '../relay/src/oidc.ts'
 
 vi.mock('cloudflare:workers', () => {
   return {
@@ -13,15 +19,6 @@ vi.mock('cloudflare:workers', () => {
     },
   }
 })
-
-;(globalThis as unknown as Record<string, unknown>).WebSocketRequestResponsePair = class WebSocketRequestResponsePair {
-  request: string
-  response: string
-  constructor(request: string, response: string) {
-    this.request = request
-    this.response = response
-  }
-}
 
 interface FakeDurableSocket {
   readyState: number
@@ -37,7 +34,7 @@ function createFakeSocket(attachment: unknown): FakeDurableSocket {
   return {
     readyState: WebSocket.OPEN,
     sent: [],
-    attachment,
+    attachment: structuredClone(attachment),
     send(text: string) {
       this.sent.push(text)
     },
@@ -45,10 +42,30 @@ function createFakeSocket(attachment: unknown): FakeDurableSocket {
       this.readyState = WebSocket.CLOSED
     },
     serializeAttachment(value: unknown) {
-      this.attachment = value
+      this.attachment = structuredClone(value)
     },
     deserializeAttachment() {
-      return this.attachment
+      return structuredClone(this.attachment)
+    },
+  }
+}
+
+function createSqlStorageAdapter(db: DatabaseSync) {
+  return {
+    exec(query: string, ...bindings: unknown[]) {
+      const normalized = bindings.map(arg => arg instanceof ArrayBuffer ? new Uint8Array(arg) : arg)
+      const stmt = db.prepare(query)
+      const rows = stmt.all(...(normalized as never[])).map((row) => {
+        const out: Record<string, unknown> = {}
+        for (const [k, v] of Object.entries(row as Record<string, unknown>))
+          out[k] = v instanceof Uint8Array ? v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength) : v
+        return out
+      })
+      return {
+        toArray: () => rows,
+        one: () => rows[0],
+        [Symbol.iterator]: () => rows[Symbol.iterator](),
+      }
     },
   }
 }
@@ -109,16 +126,25 @@ afterEach(() => {
 
 describe('cloudflare relay GitHub Actions OIDC authentication', () => {
   const HEAD_SHA = 'a'.repeat(40)
-  const BASE_SHA = 'b'.repeat(40)
   const RELAY_ORIGIN = 'https://pulld-relay.example.workers.dev'
 
-  function makeReviewBody(repository = 'harlan-zw/pulld') {
+  function makeJobSpec(owner = 'harlan-zw', name = 'pulld', id = 'job_oidc_1234') {
     return {
-      repository,
-      pullRequestNumber: 12,
-      headSha: HEAD_SHA,
-      baseSha: BASE_SHA,
-      snapshot: { headSha: HEAD_SHA, baseSha: BASE_SHA, title: 'Fix', body: '', files: [] },
+      id,
+      repo: {
+        owner,
+        name,
+        headSha: HEAD_SHA,
+        prNumber: 12,
+      },
+      trigger: 'pr_review',
+      trustTier: 'untrusted',
+      prompt: 'Review PR #12 for regressions.',
+      backend: 'claude',
+      allowedOutputs: ['post_review'],
+      limits: {
+        timeoutSec: 300,
+      },
     }
   }
 
@@ -134,11 +160,17 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       repository: 'harlan-zw/pulld',
       repository_owner: 'harlan-zw',
       job_workflow_ref: 'harlan-zw/pulld/.github/workflows/reusable-review.yml@refs/tags/v0.3.0',
+      event_name: 'pull_request',
+      actor: 'harlan-zw',
+      ref: 'refs/pull/12/merge',
+      head_ref: 'feat/test',
+      base_ref: 'main',
+      run_id: '987654321',
       ...overrides,
     }
   }
 
-  it('verifies RS256 OIDC JWTs, handles key rotation, and enforces claims and allowlists', async () => {
+  it('verifies RS256 OIDC JWTs, extracts signed claims, handles key rotation, and enforces allowlists', async () => {
     const key1 = await createRsaTestKey('gh-key-1')
     const key2 = await createRsaTestKey('gh-key-2')
     let activeKeys = [key1.jwk]
@@ -155,6 +187,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     const policy = {
       allowedOwners: new Set<string>(),
       allowedRepos: new Set<string>(['harlan-zw/pulld']),
+      allowedTrustedActors: ['harlan-zw'],
       audience: RELAY_ORIGIN,
       issuer: DEFAULT_GITHUB_OIDC_ISSUER,
       jwksUrl: 'https://token.actions.githubusercontent.com/.well-known/jwks',
@@ -173,6 +206,12 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     if (okResult._tag === 'Ok') {
       expect(okResult.value.repository).toBe('harlan-zw/pulld')
       expect(okResult.value.owner).toBe('harlan-zw')
+      expect(okResult.value.eventName).toBe('pull_request')
+      expect(okResult.value.actor).toBe('harlan-zw')
+      expect(okResult.value.ref).toBe('refs/pull/12/merge')
+      expect(okResult.value.headRef).toBe('feat/test')
+      expect(okResult.value.baseRef).toBe('main')
+      expect(okResult.value.runId).toBe('987654321')
     }
     expect(fetchCount).toBe(1)
 
@@ -252,7 +291,46 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       expect(redirectResult.error._tag).toBe('JwksUnavailable')
   })
 
-  it('authorizes /v1/jobs/review with OIDC without PULLD_CLIENT_TOKEN, binds payload repository, and rejects OIDC on /v1/chat/completions', async () => {
+  it('derives max trust tier strictly from signed OIDC event and trusted actor policy', () => {
+    const policyWithoutTrustedActors = buildOidcPolicy({
+      allowedRepos: 'harlan-zw/pulld',
+      requestOrigin: RELAY_ORIGIN,
+    })!
+    const policyWithTrustedActors = buildOidcPolicy({
+      allowedRepos: 'harlan-zw/pulld',
+      allowedTrustedActors: 'Harlan-ZW, pulld-bot',
+      requestOrigin: RELAY_ORIGIN,
+    })!
+    expect(policyWithTrustedActors.allowedTrustedActors).toEqual(['harlan-zw', 'pulld-bot'])
+
+    const baseIdentity = {
+      _tag: 'Oidc' as const,
+      repository: 'harlan-zw/pulld',
+      owner: 'harlan-zw',
+      subject: 'repo:harlan-zw/pulld:ref:refs/heads/main',
+    }
+
+    // schedule and workflow_dispatch are trusted even without explicit trusted actors
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'schedule', actor: 'github-actions[bot]' }, policyWithoutTrustedActors)).toBe('trusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_dispatch', actor: 'someone' }, policyWithoutTrustedActors)).toBe('trusted')
+
+    // Trusted actor (case-insensitive) gets trusted on repo events
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request', actor: 'Harlan-ZW', headRef: 'fix/bug' }, policyWithTrustedActors)).toBe('trusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'issue_comment', actor: 'pulld-bot' }, policyWithTrustedActors)).toBe('trusted')
+
+    // Untrusted/stranger actor or empty allowlist always clamps to untrusted
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request', actor: 'stranger', headRef: 'patch-1' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request_target', actor: 'stranger', headRef: 'patch-1' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request', actor: 'harlan-zw', headRef: 'fix/bug' }, policyWithoutTrustedActors)).toBe('untrusted')
+
+    // Cross-repo fork headRef is clamped to untrusted even for a trusted actor
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request_target', actor: 'harlan-zw', headRef: 'stranger:patch-1' }, policyWithTrustedActors)).toBe('untrusted')
+
+    // Missing eventName and actor defaults to untrusted
+    expect(deriveMaxTrustTier(baseIdentity, policyWithTrustedActors)).toBe('untrusted')
+  })
+
+  it('enforces workflow ref pinning, repository binding, and removes /v1/chat/completions on v1 relay', async () => {
     const key = await createRsaTestKey('relay-oidc-key')
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       if (String(url).includes('/.well-known/jwks')) {
@@ -268,34 +346,36 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     const relayModule = await import(relayModulePath) as {
       BridgeRelay: new (ctx: unknown, env: unknown) => {
         fetch: (request: Request) => Promise<Response>
-        webSocketMessage: (ws: unknown, message: string) => Promise<void>
       }
       default: { fetch: (request: Request, env: unknown) => Promise<Response> }
     }
     const { BridgeRelay } = relayModule
     const workerHandler = relayModule.default
 
-    const sockets: FakeDurableSocket[] = [
-      createFakeSocket({
-        authenticated: true,
-        workerId: 'review-worker',
-        providerId: 'claude',
-        maxConcurrency: 2,
-        capabilities: ['review-job'],
-        providers: [],
-      }),
-    ]
+    const db = new DatabaseSync(':memory:')
+    let alarmTs: number | null = null
+    const daemonSocket = createFakeSocket({
+      role: 'daemon',
+      authenticated: true,
+      pool: 'default',
+      daemonId: 'daemon-1',
+      maxConcurrency: 2,
+      drivers: [{ kind: 'claude', id: 'claude-code', ready: true }],
+      connectedAt: Date.now(),
+    })
     const ctx = {
-      setWebSocketAutoResponse: () => {},
-      acceptWebSocket: (ws: FakeDurableSocket) => sockets.push(ws),
-      getWebSockets: () => sockets,
+      storage: {
+        sql: createSqlStorageAdapter(db),
+        getAlarm: async () => alarmTs,
+        setAlarm: async (ts: number) => { alarmTs = ts },
+      },
+      acceptWebSocket: () => {},
+      getWebSockets: (tag?: string) => tag === 'client' ? [] : [daemonSocket],
     }
     const env = {
       PULLD_BRIDGE_SECRET: 'bridge-secret',
       PULLD_OIDC_ALLOWED_REPOS: 'harlan-zw/pulld,harlan-zw/mdream',
       PULLD_OIDC_ALLOWED_WORKFLOW_REFS: 'harlan-zw/pulld/.github/workflows/reusable-review.yml@,harlan-zw/pulld/.github/workflows/pulld-review.yml@',
-      WAIT_FOR_WORKER_MS: '50',
-      JOB_TIMEOUT_MS: '5000',
       BRIDGE_RELAY: {
         getByName: () => relay,
       },
@@ -314,7 +394,7 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       makeClaims({ job_workflow_ref: undefined }),
     )
 
-    // 1. OIDC JWT must NEVER unlock /v1/chat/completions
+    // 1. Legacy /v1/chat/completions endpoint is completely removed (404)
     const chatRes = await workerHandler.fetch(
       new Request(`${RELAY_ORIGIN}/v1/chat/completions`, {
         method: 'POST',
@@ -326,75 +406,72 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
       }),
       env as never,
     )
-    expect(chatRes.status).toBe(401)
+    expect(chatRes.status).toBe(404)
 
-    // 2. OIDC JWT from a disallowed or missing job_workflow_ref returns 403
+    // 2. Disallowed or missing job_workflow_ref returns 403
     const wrongWorkflowRes = await workerHandler.fetch(
-      new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'authorization': `Bearer ${wrongWorkflowJwt}`,
         },
-        body: JSON.stringify(makeReviewBody('harlan-zw/pulld')),
+        body: JSON.stringify(makeJobSpec('harlan-zw', 'pulld', 'job_wrong_wf')),
       }),
       env as never,
     )
     expect(wrongWorkflowRes.status).toBe(403)
+
     const missingWorkflowRes = await workerHandler.fetch(
-      new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'authorization': `Bearer ${missingWorkflowJwt}`,
         },
-        body: JSON.stringify(makeReviewBody('harlan-zw/pulld')),
+        body: JSON.stringify(makeJobSpec('harlan-zw', 'pulld', 'job_missing_wf')),
       }),
       env as never,
     )
     expect(missingWorkflowRes.status).toBe(403)
-    expect(sockets[0]!.sent).toHaveLength(0)
+    expect(daemonSocket.sent).toHaveLength(0)
 
-    // 3. OIDC JWT for harlan-zw/pulld cannot submit a review job claiming harlan-zw/mdream
+    // 3. OIDC JWT for harlan-zw/pulld cannot submit a job claiming harlan-zw/mdream
     const spoofRes = await workerHandler.fetch(
-      new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'authorization': `Bearer ${validJwt}`,
         },
-        body: JSON.stringify(makeReviewBody('harlan-zw/mdream')),
+        body: JSON.stringify(makeJobSpec('harlan-zw', 'mdream', 'job_spoof_repo')),
       }),
       env as never,
     )
     expect(spoofRes.status).toBe(403)
-    expect(sockets[0]!.sent).toHaveLength(0)
+    expect(daemonSocket.sent).toHaveLength(0)
 
-    // 3. Matching OIDC JWT dispatches /v1/jobs/review cleanly with zero PULLD_CLIENT_TOKEN
-    const pendingRes = workerHandler.fetch(
-      new Request(`${RELAY_ORIGIN}/v1/jobs/review`, {
+    // 4. Matching OIDC JWT creates job cleanly and dispatches JobAssign to daemon
+    const okRes = await workerHandler.fetch(
+      new Request(`${RELAY_ORIGIN}/v1/jobs`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'authorization': `Bearer ${validJwt}`,
         },
-        body: JSON.stringify(makeReviewBody('harlan-zw/pulld')),
+        body: JSON.stringify(makeJobSpec('harlan-zw', 'pulld', 'job_valid_oidc')),
       }),
       env as never,
     )
-    await new Promise(resolve => setTimeout(resolve, 30))
-    expect(sockets[0]!.sent).toHaveLength(1)
-    const sentFrame = JSON.parse(sockets[0]!.sent[0]!) as { _tag: string, jobId: string }
-    expect(sentFrame._tag).toBe('ReviewJobRequest')
-
-    await relay.webSocketMessage(sockets[0] as never, JSON.stringify({
-      _tag: 'ReviewJobResponse',
-      jobId: sentFrame.jobId,
-      status: 200,
-      body: { ok: true, report: { outcome: 'clean' } },
-    }))
-    const okRes = await pendingRes
-    expect(okRes.status).toBe(200)
-    expect(await okRes.json()).toEqual({ ok: true, report: { outcome: 'clean' } })
+    expect(okRes.status).toBe(201)
+    const created = await okRes.json() as { ok: boolean, jobId: string, state: string, wsPath: string }
+    expect(created.ok).toBe(true)
+    expect(created.jobId).toBe('job_valid_oidc')
+    expect(created.state).toBe('running')
+    expect(created.wsPath).toBe('/ws/client?jobId=job_valid_oidc')
+    expect(daemonSocket.sent).toHaveLength(1)
+    const sentFrame = JSON.parse(daemonSocket.sent[0]!) as { _tag: string, job: { id: string } }
+    expect(sentFrame._tag).toBe('JobAssign')
+    expect(sentFrame.job.id).toBe('job_valid_oidc')
   })
 })
