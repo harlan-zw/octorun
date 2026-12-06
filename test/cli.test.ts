@@ -25,8 +25,8 @@ it('defaults polling to current observations without initial backfill', () => {
 })
 
 it('accepts global options before the command', () => {
-  expect(parseCliArguments(['--config', '/cfg/octorun.yaml', '--json', 'validate']))
-    .toEqual({ _tag: 'Ok', value: { _tag: 'Validate', configPath: '/cfg/octorun.yaml', json: true } })
+  expect(parseCliArguments(['--config', '/cfg/pulld.yaml', '--json', 'validate']))
+    .toEqual({ _tag: 'Ok', value: { _tag: 'Validate', configPath: '/cfg/pulld.yaml', json: true } })
 })
 
 it('offers config validation and familiar help aliases', () => {

@@ -12,7 +12,7 @@ afterEach(async () => {
 })
 
 it('runs operator commands through a private Unix socket', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-control-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-control-'))
   roots.push(root)
   const path = join(root, 'control.sock')
   const calls: unknown[] = []
@@ -27,7 +27,7 @@ it('runs operator commands through a private Unix socket', async () => {
 })
 
 it('distinguishes a missing controller from a rejected operation', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-control-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-control-'))
   roots.push(root)
   const path = join(root, 'control.sock')
   expect(await requestControl({ path, command: 'status', args: {} })).toBeNull()
@@ -36,7 +36,7 @@ it('distinguishes a missing controller from a rejected operation', async () => {
 })
 
 it('refuses to replace a live controller socket', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-control-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-control-'))
   roots.push(root)
   const path = join(root, 'control.sock')
   servers.push(await startControlServer({ path, handle: async () => ({ _tag: 'Ok', value: true }) }))

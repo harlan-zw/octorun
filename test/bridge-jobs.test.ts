@@ -143,7 +143,7 @@ describe('bridge structured review job dispatch', () => {
   })
 
   it.each(['review', 'chat'])('denies Agy %s turns before local tools can modify an external sentinel', async (mode) => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-agy-boundary-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-agy-boundary-'))
     try {
       const sentinel = join(dir, 'sentinel')
       const tool = join(dir, 'tool.mjs')
@@ -203,7 +203,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 12,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -230,7 +230,7 @@ describe('bridge structured review job dispatch', () => {
     expect(relay.stats()).toEqual({ connectedWorkers: 1, activeJobs: 0, queuedJobs: 0 })
   })
 
-  it('runs gatedReviewPreset with .octorun.yaml repoContext and projectValues through POST /v1/jobs/review', async () => {
+  it('runs gatedReviewPreset with .pulld.yaml repoContext and projectValues through POST /v1/jobs/review', async () => {
     const relay = await startBridgeRelay({
       port: 0,
       workerToken: WORKER_TOKEN,
@@ -285,7 +285,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 13,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -308,7 +308,7 @@ describe('bridge structured review job dispatch', () => {
       expect(skippedReport.value.plan?.skippedByGate).toBe(true)
     }
 
-    // 2. Code PR with raw .octorun.yaml string + projectValues runs Stage 1 direction and Stage 2 sanity
+    // 2. Code PR with raw .pulld.yaml string + projectValues runs Stage 1 direction and Stage 2 sanity
     const codeRes = await fetch(`${relay.url}/v1/jobs/review`, {
       method: 'POST',
       headers: {
@@ -316,7 +316,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 14,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -460,7 +460,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 15,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -515,7 +515,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 16,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -585,7 +585,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 17,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -635,7 +635,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 18,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -692,7 +692,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 16,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -743,7 +743,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 22,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -784,7 +784,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 22,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,
@@ -837,7 +837,7 @@ describe('bridge structured review job dispatch', () => {
         'authorization': `Bearer ${CLIENT_TOKEN}`,
       },
       body: JSON.stringify({
-        repository: 'harlan-zw/octorun',
+        repository: 'harlan-zw/pulld',
         pullRequestNumber: 23,
         headSha: HEAD_SHA,
         baseSha: BASE_SHA,

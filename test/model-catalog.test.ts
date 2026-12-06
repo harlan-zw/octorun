@@ -56,7 +56,7 @@ describe('model catalog (models.dev)', () => {
   })
 
   it('caches live fetches to disk and falls back to stale cache when offline', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-models-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-models-'))
     dirs.push(dir)
     const cachePath = join(dir, 'models-cache.json')
     let calls = 0
@@ -88,7 +88,7 @@ describe('model catalog (models.dev)', () => {
   })
 
   it('ignores corrupt cache files and recovers from live fetch', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-models-corrupt-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-models-corrupt-'))
     dirs.push(dir)
     const cachePath = join(dir, 'models-cache.json')
     await writeFile(cachePath, '{not-json')

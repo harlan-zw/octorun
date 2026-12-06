@@ -212,7 +212,7 @@ export function createReviewProofRunner(options: ReviewProofRunnerOptions): Revi
       used = true
       const startedAt = now().toISOString()
       const sourceSha256 = createHash('sha256').update(source).digest('hex')
-      const dir = await mkdtemp(join(tmpdir(), 'octorun-proof-'))
+      const dir = await mkdtemp(join(tmpdir(), 'pulld-proof-'))
       const proofPath = join(dir, 'proof.ts')
       try {
         await mkdir(dir, { recursive: true, mode: 0o700 })

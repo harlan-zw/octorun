@@ -1,10 +1,10 @@
-name: Octorun Reusable Commands
+name: Pulld Reusable Commands
 
 on:
   workflow_call:
     inputs:
       relay-url:
-        description: URL of the Octorun bridge relay.
+        description: URL of the Pulld bridge relay.
         required: true
         type: string
       model:
@@ -15,12 +15,12 @@ on:
       handle:
         description: Mention handle used to trigger comment commands (without leading @).
         required: false
-        default: octorun
+        default: pulld
         type: string
       trigger-label:
         description: Pull request label that triggers a review on labeled events.
         required: false
-        default: octorun:review
+        default: pulld:review
         type: string
       oidc-audience:
         description: Optional OIDC audience (defaults to the relay origin).
@@ -28,7 +28,7 @@ on:
         default: ''
         type: string
     secrets:
-      OCTORUN_CLIENT_TOKEN:
+      PULLD_CLIENT_TOKEN:
         description: Optional static relay client token when not using GitHub Actions OIDC.
         required: false
 
@@ -46,8 +46,8 @@ jobs:
       issues: write
       id-token: write
     steps:
-      - name: Run Octorun command
-        uses: harlan-zw/octorun@v0.3.0
+      - name: Run Pulld command
+        uses: harlan-zw/pulld@v0.4.0
         with:
           model: ${{ inputs.model }}
           relay-url: ${{ inputs.relay-url }}
@@ -58,4 +58,4 @@ jobs:
           oidc-audience: ${{ inputs.oidc-audience }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
-          OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}
+          PULLD_CLIENT_TOKEN: ${{ secrets.PULLD_CLIENT_TOKEN }}

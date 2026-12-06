@@ -118,11 +118,11 @@ export async function normalizeGitHubWebhook(options: NormalizeWebhookOptions): 
     const requestedAction = githubObject(payload.requested_action)?.identifier
     if (action === 'requested_action' && !['cancel', 'rerun'].includes(String(requestedAction)))
       return ok([])
-    if (!githubId(check?.id) || githubObject(check?.app)?.id !== options.client.auth.appId || typeof check?.external_id !== 'string' || !check.external_id.startsWith('octorun:') || typeof check.head_sha !== 'string')
+    if (!githubId(check?.id) || githubObject(check?.app)?.id !== options.client.auth.appId || typeof check?.external_id !== 'string' || !check.external_id.startsWith('pulld:') || typeof check.head_sha !== 'string')
       return ok([])
     const recorded = await options.resolveCheckTarget?.(check.external_id, check.head_sha)
     if (!recorded || recorded.headSha !== check.head_sha)
-      return err({ _tag: 'Authorization', message: 'The check run does not identify a recorded Octorun run.' })
+      return err({ _tag: 'Authorization', message: 'The check run does not identify a recorded Pulld run.' })
     const snapshot = await options.client.snapshot(repository.fullName, recorded.number, options.signal)
     if (snapshot._tag === 'Err')
       return snapshot

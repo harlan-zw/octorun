@@ -16,11 +16,11 @@ function input() {
     repositories: [{ id: 7, fullName: 'team/example', installationId: 8 }],
   }
 }
-const context = { configDir: '/tmp/octorun-config', home: '/tmp/octorun-home', env: {} }
+const context = { configDir: '/tmp/pulld-config', home: '/tmp/pulld-home', env: {} }
 
 it('uses explicit XDG locations without depending on the current directory', () => {
   expect(resolvePaths({ home: '/home/operator', env: { XDG_CONFIG_HOME: '/cfg', XDG_STATE_HOME: '/state' } }))
-    .toEqual({ configPath: '/cfg/octorun/config.yaml', stateDir: '/state/octorun' })
+    .toEqual({ configPath: '/cfg/pulld/config.yaml', stateDir: '/state/pulld' })
 })
 
 it('rejects relative XDG paths', () => {
@@ -54,7 +54,7 @@ it('resolves relative state paths beside the configuration file', () => {
   const result = parseConfig({ ...input(), stateDir: './state' }, context)
   expect(result._tag).toBe('Ok')
   if (result._tag === 'Ok')
-    expect(result.value.stateDir).toBe('/tmp/octorun-config/state')
+    expect(result.value.stateDir).toBe('/tmp/pulld-config/state')
 })
 
 it('resolves referenced secrets without returning secret values in errors', () => {
@@ -62,13 +62,13 @@ it('resolves referenced secrets without returning secret values in errors', () =
   if (parsed._tag === 'Err')
     throw new Error(parsed.error.message)
   const missing = resolveSecrets(parsed.value, { APP_KEY: 'PRIVATE-SECRET', HOOK_KEY: '123' })
-  expect(missing).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: 'Set MODEL_KEY before starting Octorun.' } })
+  expect(missing).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: 'Set MODEL_KEY before starting Pulld.' } })
   const found = resolveSecrets(parsed.value, { APP_KEY: 'PRIVATE-SECRET', HOOK_KEY: 'a-long-webhook-secret-for-tests-only', MODEL_KEY: 'API-SECRET' })
   expect(found).toEqual({ _tag: 'Ok', value: { privateKey: 'PRIVATE-SECRET', webhookSecret: 'a-long-webhook-secret-for-tests-only', apiKey: 'API-SECRET' } })
 })
 
 it('creates a private config without secrets and refuses to replace it', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-config-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-config-'))
   roots.push(root)
   const path = join(root, 'nested', 'config.yaml')
   const result = await initConfig({ path, repository: 'team/example', identity: { _tag: 'Explicit', repositoryId: 7, installationId: 8 }, appId: '123', provider: { _tag: 'OpenAICompatible', model: 'review-model' } })
@@ -77,7 +77,7 @@ it('creates a private config without secrets and refuses to replace it', async (
   const loaded = await readConfig({ path, env: {}, home: root })
   expect(loaded._tag).toBe('Ok')
   const text = await readFile(path, 'utf8')
-  expect(text).toContain('OCTORUN_GITHUB_PRIVATE_KEY')
+  expect(text).toContain('PULLD_GITHUB_PRIVATE_KEY')
   const again = await initConfig({ path, repository: 'team/other', identity: { _tag: 'Explicit', repositoryId: 9, installationId: 8 }, appId: '123', provider: { _tag: 'OpenAICompatible', model: 'other-model' } })
   expect(again._tag).toBe('Err')
   expect(await readFile(path, 'utf8')).toBe(text)
@@ -85,15 +85,15 @@ it('creates a private config without secrets and refuses to replace it', async (
 
 describe('workflow source', () => {
   it('accepts a trusted repository workflow path without executing repository code', () => {
-    const result = parseConfig({ ...input(), repositories: [{ ...input().repositories[0], workflowSource: { _tag: 'Repository', path: '.github/octorun.yaml' } }] }, context)
+    const result = parseConfig({ ...input(), repositories: [{ ...input().repositories[0], workflowSource: { _tag: 'Repository', path: '.github/pulld.yaml' } }] }, context)
     expect(result._tag).toBe('Ok')
     if (result._tag === 'Ok')
-      expect(result.value.repositories[0]?.workflowSource).toEqual({ _tag: 'Repository', path: '.github/octorun.yaml' })
+      expect(result.value.repositories[0]?.workflowSource).toEqual({ _tag: 'Repository', path: '.github/pulld.yaml' })
   })
 })
 
 it('returns a configuration error for YAML aliases without exposing document values', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-alias-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-alias-'))
   roots.push(root)
   const path = join(root, 'config.yaml')
   await writeFile(path, 'value: &secret NEVER-PRINT-THIS\ncopy: *secret\n')

@@ -21,7 +21,7 @@ async function main(args: string[]): Promise<number> {
     return writeResult(parsed, args.includes('--json'))
   const command = parsed.value
   if (command._tag !== 'Action')
-    return writeResult(err({ _tag: 'Configuration', message: 'The standalone Octorun action bundle only supports the action command.' }), args.includes('--json'))
+    return writeResult(err({ _tag: 'Configuration', message: 'The standalone Pulld action bundle only supports the action command.' }), args.includes('--json'))
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -47,7 +47,7 @@ void main(process.argv.slice(2)).then((code) => {
   process.exitCode = code
 }).catch((error: unknown) => {
   const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'OPERATION_FAILED'
-  const message = `Octorun action failed (${code}). Check configuration and workflow permissions.`
+  const message = `Pulld action failed (${code}). Check configuration and workflow permissions.`
   process.stderr.write(`${process.argv.includes('--json') ? JSON.stringify({ _tag: 'Err', error: { _tag: 'Permanent', message } }) : message}\n`)
   process.exitCode = 1
 })

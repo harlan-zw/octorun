@@ -18,7 +18,7 @@ const head = 'a'.repeat(40)
 const base = 'b'.repeat(40)
 const webhookSecret = 'synthetic-package-test-webhook-secret'
 const actor = { id: 30, login: 'maintainer', type: 'User' }
-const bot = { id: 90, login: 'octorun[bot]', type: 'Bot' }
+const bot = { id: 90, login: 'pulld[bot]', type: 'Bot' }
 const repository = { id: 10, full_name: 'acme/project', default_branch: 'main', archived: false, private: false }
 const candidate = { path: 'src/account.ts', side: 'RIGHT', line: 2, title: 'Handle missing accounts', body: 'A missing account throws when its name is read.', evidence: 'return account.name', severity: 'high', confidence: 94 }
 
@@ -44,7 +44,7 @@ async function stop(child: ChildProcess): Promise<void> {
 }
 
 it.each(['http', 'claude'] as const)('runs the production tarball with %s from a clean home through GitHub, restart, and finding conversation', async (selectedProvider) => {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-package-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-package-'))
   const installation = join(root, 'installation')
   const home = join(root, 'home')
   const configHome = join(root, 'config')
@@ -84,8 +84,8 @@ it.each(['http', 'claude'] as const)('runs the production tarball with %s from a
       }
       const pull = { number: 1, title: 'Read account name', body: '', state: 'open', draft: false, changed_files: 1, updated_at: '2026-10-21T00:00:00Z', user: actor, labels: [], head: { sha: head, repo: { id: 11, full_name: 'outside/fork' } }, base: { sha: base, repo: repository } }
       if (path === '/app')
-        return send({ id: 7, slug: 'octorun' })
-      if (path === '/users/octorun[bot]')
+        return send({ id: 7, slug: 'pulld' })
+      if (path === '/users/pulld[bot]')
         return send(bot)
       if (path === '/repos/acme/project/installation')
         return send({ id: 20 })
@@ -175,10 +175,10 @@ it.each(['http', 'claude'] as const)('runs the production tarball with %s from a
   if (!address || typeof address === 'string')
     throw new Error('Mock HTTPS server did not start.')
   const apiUrl = `https://127.0.0.1:${address.port}`
-  const configPath = join(configHome, 'octorun', 'config.yaml')
-  const environment: NodeJS.ProcessEnv = { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: home, XDG_CONFIG_HOME: configHome, XDG_STATE_HOME: stateHome, NODE_EXTRA_CA_CERTS: cert, APP_KEY: await readFile(key, 'utf8'), API_KEY: 'synthetic-provider-key', WEBHOOK_SECRET: webhookSecret, OCTORUN_GITHUB_PRIVATE_KEY: await readFile(key, 'utf8'), OCTORUN_API_KEY: selectedProvider === 'http' ? 'synthetic-provider-key' : undefined, OCTORUN_WEBHOOK_SECRET: webhookSecret }
+  const configPath = join(configHome, 'pulld', 'config.yaml')
+  const environment: NodeJS.ProcessEnv = { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: home, XDG_CONFIG_HOME: configHome, XDG_STATE_HOME: stateHome, NODE_EXTRA_CA_CERTS: cert, APP_KEY: await readFile(key, 'utf8'), API_KEY: 'synthetic-provider-key', WEBHOOK_SECRET: webhookSecret, PULLD_GITHUB_PRIVATE_KEY: await readFile(key, 'utf8'), PULLD_API_KEY: selectedProvider === 'http' ? 'synthetic-provider-key' : undefined, PULLD_WEBHOOK_SECRET: webhookSecret }
   const paidCalls = async () => selectedProvider === 'http' ? providerCalls : (await readFile(claudeCalls, 'utf8')).trim().split('\n').filter(Boolean).length
-  const cliPath = join(installation, 'node_modules', '@harlan-zw', 'octorun', 'dist', 'cli.mjs')
+  const cliPath = join(installation, 'node_modules', 'pulld', 'dist', 'cli.mjs')
   const cli = async (...args: string[]) => {
     const result = await execute(process.execPath, [cliPath, '--json', ...args], { cwd: installation, env: environment, timeout: 60000, maxBuffer: 8 * 1024 * 1024 })
     return JSON.parse(result.stdout) as Record<string, unknown>
@@ -207,11 +207,11 @@ it.each(['http', 'claude'] as const)('runs the production tarball with %s from a
     return fetch(`${url}/webhooks/github`, { method: 'POST', body, headers: { 'content-type': 'application/json', 'x-github-event': event, 'x-github-delivery': delivery, 'x-hub-signature-256': `sha256=${createHmac('sha256', webhookSecret).update(body).digest('hex')}` } })
   }
   try {
-    const tarball = join(root, 'octorun.tgz')
+    const tarball = join(root, 'pulld.tgz')
     await execute('pnpm', ['pack', '--out', tarball], { cwd: packageDirectory, timeout: 120000, maxBuffer: 4 * 1024 * 1024 })
     await writeFile(join(installation, 'package.json'), '{"private":true,"type":"module"}\n')
     await execute('pnpm', ['--ignore-workspace', 'add', '--prod', '--ignore-scripts', '--ignore-pnpmfile', '--reporter=append-only', tarball], { cwd: installation, env: { ...environment, CI: 'true' }, timeout: 120000, maxBuffer: 4 * 1024 * 1024 })
-    const installedBin = await execute('pnpm', ['--ignore-workspace', 'exec', 'octorun', '--json', 'version'], { cwd: installation, env: environment, timeout: 10000 })
+    const installedBin = await execute('pnpm', ['--ignore-workspace', 'exec', 'pulld', '--json', 'version'], { cwd: installation, env: environment, timeout: 10000 })
     expect(JSON.parse(installedBin.stdout).node).toBe(process.version)
     await cli('init', '--repository', 'acme/project', '--repository-id', '10', '--installation-id', '20', '--app-id', '7', '--provider', selectedProvider, '--model', 'test-model')
     const config = parse(await readFile(configPath, 'utf8')) as Record<string, unknown>
@@ -223,7 +223,7 @@ it.each(['http', 'claude'] as const)('runs the production tarball with %s from a
     expect((await cli('config', 'validate')).valid).toBe(true)
     expect((await cli('doctor', '--online')).ready).toBe(true)
     expect(await paidCalls()).toBe(0)
-    await copyFile(join(installation, 'node_modules', '@harlan-zw', 'octorun', 'examples', 'custom-task.ts'), join(installation, 'custom-task.ts'))
+    await copyFile(join(installation, 'node_modules', 'pulld', 'examples', 'custom-task.ts'), join(installation, 'custom-task.ts'))
     const example = await execute(process.execPath, ['--experimental-strip-types', join(installation, 'custom-task.ts')], { cwd: installation, env: environment, timeout: 10000 })
     expect(JSON.parse(example.stdout)).toMatchObject({ state: { _tag: 'Succeeded' }, output: { repository: 'example/project' } })
     const first = await start()

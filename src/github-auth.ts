@@ -82,7 +82,7 @@ export function createGitHubAppAuth(options: { appId: number, privateKey: string
     const claims = Buffer.from(JSON.stringify({ iat: epoch - 60, exp: epoch + 540, iss: options.appId })).toString('base64url')
     const content = `${header}.${claims}`
     const signature = createSign('RSA-SHA256').update(content).sign(options.privateKey, 'base64url')
-    const response = await Promise.resolve().then(() => fetch(`${base}${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'authorization': `Bearer ${content}.${signature}`, 'accept': 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'octorun', 'x-github-api-version': '2022-11-28' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), redirect: 'error' })).then(ok).catch(() => err(githubTransportFailure(signal)))
+    const response = await Promise.resolve().then(() => fetch(`${base}${path}`, { method: body === undefined ? 'GET' : 'POST', headers: { 'authorization': `Bearer ${content}.${signature}`, 'accept': 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'pulld', 'x-github-api-version': '2022-11-28' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), redirect: 'error' })).then(ok).catch(() => err(githubTransportFailure(signal)))
     if (response._tag === 'Err')
       return response
     if (!response.value.ok) {

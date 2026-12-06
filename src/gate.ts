@@ -3,7 +3,7 @@ import type { MergeRiskPolicy } from './merge-risk.ts'
 import type { RepoCheckConfig, RepoGateConfig } from './repo-config.ts'
 import { isInstructionPath, matchesGlob } from './merge-risk.ts'
 
-/** Compiled allowlisted specialized checks a repository may opt into via `.octorun.yaml`. */
+/** Compiled allowlisted specialized checks a repository may opt into via `.pulld.yaml`. */
 export type SpecializedCheckId = 'bundle-cpu' | 'visual-ui' | 'd1-queries'
 
 /** Every compiled PR check id the Gate planner can schedule. */
@@ -69,7 +69,7 @@ export interface CompiledCheckDefinition {
 /**
  * Compiled allowlist of repo-specialized review checks.
  *
- * `.octorun.yaml` selects and parameterizes entries from this table only; it
+ * `.pulld.yaml` selects and parameterizes entries from this table only; it
  * never injects arbitrary shell commands or raw executable code.
  */
 export const COMPILED_SPECIALIZED_CHECKS: Record<SpecializedCheckId, CompiledCheckDefinition> = {
@@ -107,7 +107,7 @@ export const SPECIALIZED_CHECK_IDS = Object.keys(COMPILED_SPECIALIZED_CHECKS) as
 
 const PROSE_FILE_PATTERN = /(?:^|\/)(?:[^/]+\.(?:md|mdx|txt|rst)|LICENSE[^/]*|CHANGELOG[^/]*)$/i
 const REPOSITORY_POLICY_PATTERN = /^(?:docs\/)?CODEOWNERS$|(?:^|\/)\.gitattributes$|^\.gitmodules$/
-const CONFIG_OR_SCHEMA_PATTERN = /(?:^|\/)(?:package\.json|tsconfig[^/]*\.json|wrangler\.[^/]+|schema\.[^/]+|\.octorun\.ya?ml)$|migrations?\//i
+const CONFIG_OR_SCHEMA_PATTERN = /(?:^|\/)(?:package\.json|tsconfig[^/]*\.json|wrangler\.[^/]+|schema\.[^/]+|\.pulld\.ya?ml)$|migrations?\//i
 const FEAT_TITLE_PATTERN = /^(?:feat|refactor)(?:\([^)]+\))?!?:/i
 
 export function isProtectedGatePath(path: string): boolean {
@@ -131,7 +131,7 @@ function matchesAnyGlob(path: string, globs: readonly string[]): boolean {
 /**
  * Stage 0 pure Gate planner ($0, deterministic).
  *
- * Inspects changed files, diff size, title, and trusted `.octorun.yaml` gate/check
+ * Inspects changed files, diff size, title, and trusted `.pulld.yaml` gate/check
  * configuration to build an ordered 2-stage `ReviewPlan`.
  */
 export function planPullRequestReview(input: GatePlanInput): ReviewPlan {
@@ -142,7 +142,7 @@ export function planPullRequestReview(input: GatePlanInput): ReviewPlan {
   const hasSensitive = files.some(file => mergeRiskPolicy.sensitivePaths.some(pattern => matchesGlob(pattern, file.path)))
   const proseOnly = files.length > 0 && allPaths.every(isProseGatePath)
 
-  // Evaluate compiled repo-specialized checks from trusted `.octorun.yaml`.
+  // Evaluate compiled repo-specialized checks from trusted `.pulld.yaml`.
   const specializedStage2: PlannedCheck[] = []
   for (const check of checks) {
     const matched = files.filter(file => touchedPaths(file).some(path => matchesAnyGlob(path, check.paths))).map(file => file.path)

@@ -174,7 +174,7 @@ async function fetchJwksKeys(
       method: 'GET',
       headers: {
         'accept': 'application/json',
-        'user-agent': 'octorun-relay',
+        'user-agent': 'pulld-relay',
       },
       // Cloudflare Workers fetch rejects redirect: 'error'; use 'manual' and reject 3xx responses explicitly.
       redirect: 'manual',

@@ -1,10 +1,10 @@
-# Operate Octorun
+# Operate Pulld
 
 One controller owns each state directory.
 Use dedicated state and backup directories owned by the controller.
-Octorun sets their permissions to `700` and database file permissions to `600`.
-The default directory is `$XDG_STATE_HOME/octorun`.
-If `XDG_STATE_HOME` is unset, it uses `~/.local/state/octorun`.
+Pulld sets their permissions to `700` and database file permissions to `600`.
+The default directory is `$XDG_STATE_HOME/pulld`.
+If `XDG_STATE_HOME` is unset, it uses `~/.local/state/pulld`.
 A relative `stateDir` resolves beside the operator configuration file.
 
 `serve` exposes signed webhook ingestion, liveness, and readiness over HTTP.
@@ -15,11 +15,11 @@ Run operator commands as the controller's filesystem owner.
 ## Inspect and control work
 
 ```bash
-octorun status
-octorun inspect
-octorun inspect RUN_ID
-octorun logs RUN_ID --limit 100
-octorun cancel RUN_ID
+pulld status
+pulld inspect
+pulld inspect RUN_ID
+pulld logs RUN_ID --limit 100
+pulld cancel RUN_ID
 ```
 
 Use the run ID returned by `run` or listed by `inspect`.
@@ -30,8 +30,8 @@ A GitHub request already in flight may still complete and requires reconciliatio
 Pause and resume automatic admission for a repository:
 
 ```bash
-octorun pause --repository your-org/your-repository
-octorun resume --repository your-org/your-repository
+pulld pause --repository your-org/your-repository
+pulld resume --repository your-org/your-repository
 ```
 
 Use `--pr 7` to pause one pull request.
@@ -41,7 +41,7 @@ It does not cancel an active run.
 Use `cancel` when you need to stop a specific active run.
 
 ```bash
-octorun drain
+pulld drain
 ```
 
 Drain pauses new task admission across the controller.
@@ -55,7 +55,7 @@ The admission pause survives restart.
 To resume queued work after drain, run:
 
 ```bash
-octorun resume
+pulld resume
 ```
 
 Without `--repository`, `pause` and `resume` control admission across the controller.
@@ -67,8 +67,8 @@ If a repository still has a pause, resume that scope too.
 Create a backup while the controller owns the state:
 
 ```bash
-mkdir -p "$HOME/octorun-backups"
-octorun backup "$HOME/octorun-backups/state.sqlite"
+mkdir -p "$HOME/pulld-backups"
+pulld backup "$HOME/pulld-backups/state.sqlite"
 ```
 
 Keep backups outside the state directory's retention area.
@@ -78,8 +78,8 @@ Store credentials separately in your secret manager.
 If you need to restore, stop the controller first:
 
 ```bash
-octorun restore "$HOME/octorun-backups/state.sqlite"
-octorun serve
+pulld restore "$HOME/pulld-backups/state.sqlite"
+pulld serve
 ```
 
 Restore refuses a running controller.
@@ -90,7 +90,7 @@ See the [cutover design](../ideas/extraction.md#cutover) for legacy service migr
 ## Retain completed evidence
 
 ```bash
-octorun prune --before 2026-01-01T00:00:00Z
+pulld prune --before 2026-01-01T00:00:00Z
 ```
 
 The command removes eligible completed evidence older than the supplied timestamp.
@@ -131,12 +131,12 @@ Each provider captures these settings when it starts.
 After a restart, incompatible pending tasks fail with a configuration error.
 If inspection reports an unavailable task implementation, check for changed provider settings or a changed package version.
 Choose the required settings and restart the controller.
-If you drained admission, run `octorun resume` before submitting a new manual run.
+If you drained admission, run `pulld resume` before submitting a new manual run.
 A failed run keeps its original result.
 Do not reuse its manual request ID for the new run.
 
 ```bash
-octorun run --repository your-org/your-repository --pr 7
+pulld run --repository your-org/your-repository --pr 7
 ```
 
 The command creates a new request ID when you omit `--request-id`.
@@ -144,7 +144,7 @@ For scripts, `run` exits with code 1 for Failed, Cancelled, or Superseded result
 Waiting work exits with code 0 because the controller accepted it.
 Read the output state before treating acceptance as completion.
 
-Before a paid request, Octorun records a conservative token reservation in SQLite.
+Before a paid request, Pulld records a conservative token reservation in SQLite.
 Confirmed provider usage replaces that reservation.
 A timeout or crash can leave the provider's actual usage unknown.
 That reservation remains charged against the run's budget after restart.

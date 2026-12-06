@@ -24,7 +24,7 @@ function start(runner: ReturnType<typeof createRunner>, input = event(), workflo
 
 describe('durable workflow execution', () => {
   it('recovers a task failure committed before its workflow failure transition', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-failed-transition-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-failed-transition-'))
     await (async () => {
       const path = join(directory, 'state.sqlite')
       const store = openStore({ path })
@@ -88,8 +88,8 @@ describe('durable workflow execution', () => {
     })] })
     runner.pause('acme/project', '1:pull_request:4', true)
     const automatic = start(runner)
-    const conversation = start(runner, { ...event('conversation'), name: 'octorun.conversation', semanticKey: 'reply:52' }, { ...definition(), id: 'conversation' })
-    const command = start(runner, { ...event('command'), name: 'octorun.command', semanticKey: 'command:53' }, { ...definition(), id: 'command' })
+    const conversation = start(runner, { ...event('conversation'), name: 'pulld.conversation', semanticKey: 'reply:52' }, { ...definition(), id: 'conversation' })
+    const command = start(runner, { ...event('command'), name: 'pulld.command', semanticKey: 'command:53' }, { ...definition(), id: 'command' })
     await runner.drain()
     expect(runner.inspect(automatic.id)?.state._tag).toBe('Queued')
     expect(runner.inspect(conversation.id)?.state._tag).toBe('Succeeded')
@@ -234,7 +234,7 @@ describe('durable workflow execution', () => {
   })
 
   it('recovers an interrupted task without consuming its failure allowance', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-recovery-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-recovery-'))
     await (async () => {
       const path = join(directory, 'state.sqlite')
       const firstStore = openStore({ path })

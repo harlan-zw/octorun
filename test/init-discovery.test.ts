@@ -13,7 +13,7 @@ afterEach(async () => {
 const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs8' }).toString()
 
 async function setup() {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-discovery-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-discovery-'))
   roots.push(root)
   const path = join(root, 'config.yaml')
   const requests: { path: string, method: string, body: unknown }[] = []
@@ -37,7 +37,7 @@ async function setup() {
 
 it('creates private configuration using authenticated repository and installation IDs', async () => {
   const fixture = await setup()
-  expect(await initConfig(fixture.options, { env: { OCTORUN_GITHUB_PRIVATE_KEY: privateKey }, fetch: fixture.fetch })).toEqual({ _tag: 'Ok', value: { path: fixture.path } })
+  expect(await initConfig(fixture.options, { env: { PULLD_GITHUB_PRIVATE_KEY: privateKey }, fetch: fixture.fetch })).toEqual({ _tag: 'Ok', value: { path: fixture.path } })
   const loaded = await readConfig({ path: fixture.path, home: fixture.root, env: {} })
   expect(loaded).toMatchObject({ _tag: 'Ok', value: { repositories: [{ id: 7, fullName: 'team/example', installationId: 8 }] } })
   expect(fixture.requests).toEqual([
@@ -51,7 +51,7 @@ it('creates private configuration using authenticated repository and installatio
 
 it('explains missing App authentication before making a request or creating a configuration', async () => {
   const fixture = await setup()
-  expect(await initConfig(fixture.options, { env: {}, fetch: fixture.fetch })).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: 'Set OCTORUN_GITHUB_PRIVATE_KEY before discovering repository IDs. For offline setup, provide both numeric IDs.' } })
+  expect(await initConfig(fixture.options, { env: {}, fetch: fixture.fetch })).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: 'Set PULLD_GITHUB_PRIVATE_KEY before discovering repository IDs. For offline setup, provide both numeric IDs.' } })
   expect(fixture.requests).toEqual([])
   await expect(access(fixture.path)).rejects.toMatchObject({ code: 'ENOENT' })
 })
@@ -59,7 +59,7 @@ it('explains missing App authentication before making a request or creating a co
 it('preserves GitHub access failures and does not write guessed repository IDs', async () => {
   const fixture = await setup()
   const denied: typeof globalThis.fetch = async () => new Response('{"message":"denied"}', { status: 403 })
-  expect(await initConfig(fixture.options, { env: { OCTORUN_GITHUB_PRIVATE_KEY: privateKey }, fetch: denied })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: 'GitHub returned HTTP 403.' } })
+  expect(await initConfig(fixture.options, { env: { PULLD_GITHUB_PRIVATE_KEY: privateKey }, fetch: denied })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: 'GitHub returned HTTP 403.' } })
   await expect(access(fixture.path)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
@@ -73,8 +73,8 @@ it('refuses to replace an existing configuration before discovery', async () => 
 
 it('rejects an invalid private key without exposing its value', async () => {
   const fixture = await setup()
-  const result = await initConfig(fixture.options, { env: { OCTORUN_GITHUB_PRIVATE_KEY: 'invalid-private-secret' }, fetch: fixture.fetch })
-  expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: 'GitHub App authentication failed. Check --app-id and OCTORUN_GITHUB_PRIVATE_KEY.' } })
+  const result = await initConfig(fixture.options, { env: { PULLD_GITHUB_PRIVATE_KEY: 'invalid-private-secret' }, fetch: fixture.fetch })
+  expect(result).toEqual({ _tag: 'Err', error: { _tag: 'Configuration', message: 'GitHub App authentication failed. Check --app-id and PULLD_GITHUB_PRIVATE_KEY.' } })
   expect(fixture.requests).toEqual([])
   await expect(access(fixture.path)).rejects.toMatchObject({ code: 'ENOENT' })
 })
@@ -82,13 +82,13 @@ it('rejects an invalid private key without exposing its value', async () => {
 it('rejects a mismatched App identity before requesting repository access', async () => {
   const fixture = await setup()
   const fetch: typeof globalThis.fetch = async input => new Response(JSON.stringify(new URL(String(input)).pathname === '/app' ? { id: 456, slug: 'another-app' } : {}))
-  expect(await initConfig(fixture.options, { env: { OCTORUN_GITHUB_PRIVATE_KEY: privateKey }, fetch })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: 'GitHub App identity does not match the configured App.' } })
+  expect(await initConfig(fixture.options, { env: { PULLD_GITHUB_PRIVATE_KEY: privateKey }, fetch })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization', message: 'GitHub App identity does not match the configured App.' } })
   await expect(access(fixture.path)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
 it('rejects malformed setup before requesting repository access', async () => {
   const fixture = await setup()
-  expect(await initConfig({ ...fixture.options, repository: '../another-repo' }, { env: { OCTORUN_GITHUB_PRIVATE_KEY: privateKey }, fetch: fixture.fetch })).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+  expect(await initConfig({ ...fixture.options, repository: '../another-repo' }, { env: { PULLD_GITHUB_PRIVATE_KEY: privateKey }, fetch: fixture.fetch })).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
   expect(fixture.requests).toEqual([])
   await expect(access(fixture.path)).rejects.toMatchObject({ code: 'ENOENT' })
 })

@@ -526,7 +526,7 @@ export function createCodexCliProvider(options: CodexCliProviderOptions = {}): A
 
   const environment = sanitizeCliEnvironment(options.env ?? process.env, CODEX_EXTRA_ENV_KEYS)
   const spawnProcess = options.spawn ?? spawn
-  const turnBaseDir = resolve(options.stateDir ?? join(tmpdir(), 'octorun-codex-turns'))
+  const turnBaseDir = resolve(options.stateDir ?? join(tmpdir(), 'pulld-codex-turns'))
   const serialize = createAsyncMutex()
   const idHash = createHash('sha256')
     .update(JSON.stringify({ command, extraArgs, model: model ?? null, timeoutMs }))
@@ -634,7 +634,7 @@ export function createAgyCliProvider(options: AgyCliProviderOptions = {}): Agent
     async generate(request: AgentRequest): Promise<Result<AgentResponse>> {
       if (request.signal.aborted)
         return fail('Permanent', 'The Antigravity request was cancelled before it started.', zeroUsage())
-      return fail('Configuration', 'Antigravity turns are disabled until Octorun enforces a tool boundary. Use Claude, Codex, or Ollama.', zeroUsage())
+      return fail('Configuration', 'Antigravity turns are disabled until Pulld enforces a tool boundary. Use Claude, Codex, or Ollama.', zeroUsage())
     },
   }
 }
@@ -951,7 +951,7 @@ async function probeAgy(
         authenticated: true,
         ready: false,
         command,
-        detail: 'Antigravity turns are disabled until Octorun enforces a tool boundary.',
+        detail: 'Antigravity turns are disabled until Pulld enforces a tool boundary.',
       }
     }
   }
@@ -1027,7 +1027,7 @@ export function nativeLoginCommand(kind: LoginCapableAgentKind): string[] {
 
 /**
  * Spawns the official vendor CLI login command with `stdio: 'inherit'`.
- * Octorun never reads, intercepts, or stores vendor OAuth tokens.
+ * Pulld never reads, intercepts, or stores vendor OAuth tokens.
  */
 export async function runNativeAgentLogin(
   kind: LoginCapableAgentKind,

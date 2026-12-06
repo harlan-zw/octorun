@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { adversarialReviewPreset, changeSummaryPreset, createGitHubClient, createOctorun, err, ok, parseJsonValue } from '../src/index.ts'
+import { adversarialReviewPreset, changeSummaryPreset, createGitHubClient, createPulld, err, ok, parseJsonValue } from '../src/index.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -11,14 +11,14 @@ afterEach(async () => {
 })
 
 async function setup(options: { denied?: GitHubAccess, credentialInstallationId?: number, capabilities?: Capability[], workflows?: WorkflowDefinition[], taskTypes?: TaskType[] } = {}) {
-  const stateDir = await mkdtemp(join(tmpdir(), 'octorun-doctor-'))
+  const stateDir = await mkdtemp(join(tmpdir(), 'pulld-doctor-'))
   const repository = { id: 10, installationId: 20, fullName: 'acme/project' }
   const requested: GitHubAccess[] = []
   let providerCalls = 0
   let remoteRequests = 0
   const auth: GitHubAppAuth = {
     appId: 7,
-    identity: async () => ok({ id: 7, slug: 'octorun' }),
+    identity: async () => ok({ id: 7, slug: 'pulld' }),
     invalidate: () => {},
     async token(_repository, access) {
       requested.push(access)
@@ -39,14 +39,14 @@ async function setup(options: { denied?: GitHubAccess, credentialInstallationId?
     stateDir,
     host: '127.0.0.1',
     port: 0,
-    handle: 'octorun',
+    handle: 'pulld',
     github: { appId: '7', privateKeyEnv: 'APP_KEY', webhookSecretEnv: 'WEBHOOK_SECRET', apiUrl: 'https://api.github.com' },
     provider: { _tag: 'OpenAICompatible', model: 'fixture', baseUrl: 'https://provider.example/v1', apiKeyEnv: 'API_KEY', timeoutMs: 1000, maxResponseBytes: 1024, maxInputCharacters: 4096 },
     repositories: [{ ...repository, policy: { enabled: true, capabilities: options.capabilities ?? ['repository:read', 'agent:invoke', 'github:comment', 'github:review', 'github:check'], maxConcurrency: 1 }, workflowSource: { _tag: 'Inline', definitions: options.workflows ?? [adversarialReviewPreset()] } }],
     pollIntervalMs: 0,
     limits: { bodyBytes: 1048576, requestsPerMinute: 100, concurrency: 1 },
   }
-  const created = await createOctorun({ config, env: { APP_KEY: 'fixture' }, client, ...(options.taskTypes ? { taskTypes: options.taskTypes } : {}), provider: { id: 'fixture', generate: async () => {
+  const created = await createPulld({ config, env: { APP_KEY: 'fixture' }, client, ...(options.taskTypes ? { taskTypes: options.taskTypes } : {}), provider: { id: 'fixture', generate: async () => {
     providerCalls++
     return err({ _tag: 'Permanent', message: 'Doctor must not start a model turn.' })
   } } })

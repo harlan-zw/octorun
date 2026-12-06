@@ -1,14 +1,14 @@
 # Run your first review
 
 Use a Linux host with Node.js 24 or newer.
-Install the Octorun tarball using the [README instructions](../../README.md#setup).
+Install the Pulld tarball using the [README instructions](../../README.md#setup).
 You need a GitHub App, one installed repository, and an agent provider.
 Choose an HTTP provider key or an existing Claude Code login.
 
 ## Configure the App
 
 [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app).
-Install it only on the repositories you want Octorun to process.
+Install it only on the repositories you want Pulld to process.
 Record its App ID.
 Generate an App private key and store it outside the checkout.
 
@@ -28,19 +28,19 @@ GitHub permissions determine available API calls and webhook subscriptions.
 
 If you use webhooks, subscribe to Pull request, Issue comment, Pull request review comment, and Check run events.
 Set the webhook URL to your HTTPS proxy followed by `/webhooks/github`.
-Configure the same webhook secret on GitHub and the Octorun host.
+Configure the same webhook secret on GitHub and the Pulld host.
 GitHub also supports App installations with webhooks disabled for polling.
 [GitHub webhook setup](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/using-webhooks-with-github-apps).
 
 ## Create the configuration
 
 Run this from any directory.
-Set `OCTORUN_GITHUB_PRIVATE_KEY` to the complete App PEM private key through your service manager or secret manager.
+Set `PULLD_GITHUB_PRIVATE_KEY` to the complete App PEM private key through your service manager or secret manager.
 Replace the example App ID and model with your own values.
-Octorun discovers the installed repository and installation IDs without publishing or starting a model turn.
+Pulld discovers the installed repository and installation IDs without publishing or starting a model turn.
 
 ```bash
-octorun init --repository your-org/your-repository --app-id 123 \
+pulld init --repository your-org/your-repository --app-id 123 \
   --model your-provider-model
 ```
 
@@ -49,7 +49,7 @@ For Claude Code, install the CLI and sign in on the controller host with `claude
 Create the configuration with:
 
 ```bash
-octorun init --repository your-org/your-repository --app-id 123 \
+pulld init --repository your-org/your-repository --app-id 123 \
   --provider claude
 ```
 
@@ -66,7 +66,7 @@ The [Claude CLI reference](https://code.claude.com/docs/en/cli-reference) descri
 
 `init` creates a private configuration file and refuses to overwrite an existing file.
 For offline setup, provide both `--repository-id ID` and `--installation-id ID` to skip discovery.
-The default path is `$XDG_CONFIG_HOME/octorun/config.yaml`.
+The default path is `$XDG_CONFIG_HOME/pulld/config.yaml`.
 If `XDG_CONFIG_HOME` is unset, it uses `~/.config`.
 Pass `--config FILE` on later commands to use another location.
 
@@ -74,14 +74,14 @@ Set the environment variables named in the configuration:
 
 | Variable | Value |
 | --- | --- |
-| `OCTORUN_GITHUB_PRIVATE_KEY` | The complete PEM private key, including its line breaks |
-| `OCTORUN_API_KEY` | The HTTP provider's API key, required only when you select HTTP |
-| `OCTORUN_WEBHOOK_SECRET` | A shared webhook secret with at least 16 characters |
+| `PULLD_GITHUB_PRIVATE_KEY` | The complete PEM private key, including its line breaks |
+| `PULLD_API_KEY` | The HTTP provider's API key, required only when you select HTTP |
+| `PULLD_WEBHOOK_SECRET` | A shared webhook secret with at least 16 characters |
 
 Use your service manager or secret manager to provide these values.
 Configuration files contain references to secrets.
 Do not place the secret values in YAML.
-For polling alone, leave `OCTORUN_WEBHOOK_SECRET` unset.
+For polling alone, leave `PULLD_WEBHOOK_SECRET` unset.
 
 If your provider uses another OpenAI-compatible endpoint, set `provider.baseUrl` and `provider.model` in the configuration.
 HTTPS is required except for a local HTTP endpoint on localhost.
@@ -96,9 +96,9 @@ Set `provider.command` to a command on `PATH` or an absolute executable path.
 Relative executable paths are unsupported because turns run from private directories.
 
 ```bash
-octorun validate
-octorun doctor
-octorun doctor --online
+pulld validate
+pulld doctor
+pulld doctor --online
 ```
 
 `validate` parses the configuration without requiring credentials.
@@ -115,16 +115,16 @@ If a check fails, apply the error's remedy before running a review.
 Preview the pinned target, task capabilities, and limits, then run the selected workflow:
 
 ```bash
-octorun plan --repository your-org/your-repository --pr 7
-octorun run --repository your-org/your-repository --pr 7
+pulld plan --repository your-org/your-repository --pr 7
+pulld run --repository your-org/your-repository --pr 7
 ```
 
 The review preset captures the pull request's head and base revisions.
 It asks the agent provider for findings and verifies their evidence before publishing.
 This verification inspects supplied code and diff evidence.
 It does not execute repository tests.
-Check the pull request overview and its Octorun check run for the result.
-Use `octorun inspect` and `octorun logs` to inspect local state.
+Check the pull request overview and its Pulld check run for the result.
+Use `pulld inspect` and `pulld logs` to inspect local state.
 `run` exits with code 1 for a failed, cancelled, or superseded run.
 It preserves the run result in its output.
 A waiting run remains accepted and exits with code 0.
@@ -133,7 +133,7 @@ Inspect its hold reason before retrying.
 ## Keep processing events
 
 ```bash
-octorun serve
+pulld serve
 ```
 
 The controller processes accepted tasks and polls at `pollIntervalMs`.
@@ -147,14 +147,14 @@ The first poll establishes an observation boundary.
 To include existing pull requests explicitly, run:
 
 ```bash
-octorun poll --backfill existing
+pulld poll --backfill existing
 ```
 
 Without backfill, polling processes later observed changes.
 Polling observes current state and cannot reconstruct every missed historical event.
-For an immediate review of one existing pull request, use `octorun run`.
+For an immediate review of one existing pull request, use `pulld run`.
 
-On a pull request, start with `@octorun help`.
+On a pull request, start with `@pulld help`.
 If you changed `handle`, use that configured name.
 Commands include review, full review, run, status, configuration, pause, resume, and cancel.
 Repository permissions determine who can start model work or change run state.

@@ -24,7 +24,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node --experimental-strip-types scripts/check-release.ts
       - run: pnpm check
-      - run: pnpm pack --out octorun.tgz
+      - run: pnpm pack --out pulld.tgz
       - name: Publish to npm
         if: vars.NPM_PUBLISH_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
-        run: npm publish octorun.tgz --provenance --access public
+        run: npm publish pulld.tgz --provenance --access public

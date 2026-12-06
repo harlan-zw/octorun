@@ -50,7 +50,7 @@ describe('claude provider', () => {
   let ticks: string
 
   beforeEach(async () => {
-    directory = await mkdtemp(join(tmpdir(), 'octorun-claude-test-'))
+    directory = await mkdtemp(join(tmpdir(), 'pulld-claude-test-'))
     script = join(directory, 'fixture.ts')
     record = join(directory, 'record.json')
     ticks = join(directory, 'ticks')

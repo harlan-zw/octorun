@@ -6,7 +6,7 @@ import { createRunner } from '../src/runner.ts'
 import { openStore } from '../src/store.ts'
 import { ok } from '../src/types.ts'
 
-describe('mergeRisk, .octorun.yaml repo config, and review suggestions', () => {
+describe('mergeRisk, .pulld.yaml repo config, and review suggestions', () => {
   it('enforces immutable instruction-file sensitivity and combines floor with agent claim', () => {
     expect(mergeRiskFloor([{ path: 'AGENTS.md', status: 'modified', additions: 1, deletions: 0 }])._tag).toBe('Sensitive')
     expect(mergeRiskFloor([{ path: 'docs/old.md', previousPath: 'CLAUDE.md', status: 'renamed', additions: 0, deletions: 0 }])._tag).toBe('Sensitive')
@@ -19,7 +19,7 @@ describe('mergeRisk, .octorun.yaml repo config, and review suggestions', () => {
     expect(combineMergeRisk({ _tag: 'Sensitive', reason: 'Migration' }, { _tag: 'Contained' })._tag).toBe('Sensitive')
   })
 
-  it('parses .octorun.yaml and loads trusted learnings and AGENTS.md', async () => {
+  it('parses .pulld.yaml and loads trusted learnings and AGENTS.md', async () => {
     const parsed = parseRepoConfig(`
 version: 1
 review:
@@ -43,9 +43,9 @@ repair:
     expect(parsed.value.repair.maxRounds).toBe(2)
 
     const loaded = await loadTrustedRepoContext(async (path) => {
-      if (path === '.octorun.yaml')
+      if (path === '.pulld.yaml')
         return ok('version: 1\nreview:\n  instructions: Avoid silent catches.\n')
-      if (path === '.octorun/learnings.md')
+      if (path === '.pulld/learnings.md')
         return ok('- Always validate webhook signatures first.')
       if (path === 'AGENTS.md')
         return ok('# Repo rules')
@@ -104,7 +104,7 @@ repair:
           }),
         },
         loadRepoContext: async () => ok({
-          config: { version: 1, review: { instructions: 'Avoid silent catches.', ignorePaths: [], roles: ['correctness'], proofMode: 'off', mergeRisk: DEFAULT_MERGE_RISK_POLICY, learningsPath: '.octorun/learnings.md', readAgentsMd: false }, repair: { enabled: false, maxRounds: 3, allowedBranches: [] } },
+          config: { version: 1, review: { instructions: 'Avoid silent catches.', ignorePaths: [], roles: ['correctness'], proofMode: 'off', mergeRisk: DEFAULT_MERGE_RISK_POLICY, learningsPath: '.pulld/learnings.md', readAgentsMd: false }, repair: { enabled: false, maxRounds: 3, allowedBranches: [] } },
           learnings: '- Keep null guards explicit.',
           agentsInstructions: null,
         }),
@@ -143,7 +143,7 @@ repair:
       }
       const overviewPub = publishedEffects.find((e): e is { _tag: 'Comment', body: string } => (e as { _tag?: string })._tag === 'Comment')
       expect(overviewPub?.body).toBe(
-        `### Adversarial review\n\n1 finding to address.\n\nCommit \`${headSha.slice(0, 12)}\`. Compared with the base branch.\n\nFor a full review, mention Octorun in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
+        `### Adversarial review\n\n1 finding to address.\n\nCommit \`${headSha.slice(0, 12)}\`. Compared with the base branch.\n\nFor a full review, mention Pulld in a comment followed by \`review full\`. Reply to a review comment to ask about that finding.`,
       )
       const reviewPub = publishedEffects.find((e): e is { _tag: 'Review', comments: Array<{ body: string }> } => (e as { _tag?: string })._tag === 'Review')
       expect(reviewPub?.comments[0]?.body).toBe(

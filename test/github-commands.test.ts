@@ -2,20 +2,20 @@ import { describe, expect, it } from 'vitest'
 import { authorizeGitHubCommand, parseGitHubCommand } from '../src/github-commands.ts'
 
 describe('explicit GitHub commands', () => {
-  it.each(['> @octorun review', '```\n@octorun review\n```', '@other review', 'Please @octorun repair this', '    @octorun review'])('ignores quoted, fenced, and incidental mentions: %s', (body) => {
-    expect(parseGitHubCommand(body, 'octorun')).toEqual({ _tag: 'Ignored' })
+  it.each(['> @pulld review', '```\n@pulld review\n```', '@other review', 'Please @pulld repair this', '    @pulld review'])('ignores quoted, fenced, and incidental mentions: %s', (body) => {
+    expect(parseGitHubCommand(body, 'pulld')).toEqual({ _tag: 'Ignored' })
   })
 
   it('keeps information and review commands distinct', () => {
-    expect(parseGitHubCommand('@octorun status', 'octorun')).toEqual({ _tag: 'Command', command: { _tag: 'Status' } })
-    expect(parseGitHubCommand('@octorun review full', 'octorun')).toEqual({ _tag: 'Command', command: { _tag: 'Review', full: true } })
-    expect(parseGitHubCommand('@octorun run release-summary', 'octorun')).toEqual({ _tag: 'Command', command: { _tag: 'Run', workflow: 'release-summary' } })
-    expect(parseGitHubCommand('@octorun fix everything', 'octorun')).toEqual({ _tag: 'Unknown', text: 'fix everything' })
+    expect(parseGitHubCommand('@pulld status', 'pulld')).toEqual({ _tag: 'Command', command: { _tag: 'Status' } })
+    expect(parseGitHubCommand('@pulld review full', 'pulld')).toEqual({ _tag: 'Command', command: { _tag: 'Review', full: true } })
+    expect(parseGitHubCommand('@pulld run release-summary', 'pulld')).toEqual({ _tag: 'Command', command: { _tag: 'Run', workflow: 'release-summary' } })
+    expect(parseGitHubCommand('@pulld fix everything', 'pulld')).toEqual({ _tag: 'Unknown', text: 'fix everything' })
   })
 
   it('keeps shorter fences and HTML comments inert', () => {
-    expect(parseGitHubCommand('````markdown\n```\n@octorun review\n````', 'octorun')).toEqual({ _tag: 'Ignored' })
-    expect(parseGitHubCommand('<!-- hidden example\n@octorun review\n-->', 'octorun')).toEqual({ _tag: 'Ignored' })
+    expect(parseGitHubCommand('````markdown\n```\n@pulld review\n````', 'pulld')).toEqual({ _tag: 'Ignored' })
+    expect(parseGitHubCommand('<!-- hidden example\n@pulld review\n-->', 'pulld')).toEqual({ _tag: 'Ignored' })
   })
 
   it('authorizes an organization collaborator by repository permission and stable identity', async () => {

@@ -564,7 +564,7 @@ export function createRunner(options: RunnerOptions) {
       finish(run.id)
       if (active.size >= maximum || active.has(run.id) || terminal(store.run(run.id)!.state) || store.operatorPaused())
         continue
-      if (run.startedAt === null && !['octorun.command', 'octorun.conversation'].includes(run.event.name) && run.event.source !== 'manual' && store.paused(run.event.repository.fullName, targetKey(run.event)))
+      if (run.startedAt === null && !['pulld.command', 'pulld.conversation'].includes(run.event.name) && run.event.source !== 'manual' && store.paused(run.event.repository.fullName, targetKey(run.event)))
         continue
       const group = `${run.event.repository.id}:${run.definition.id}:${run.definition.concurrency.group === 'repository' ? '*' : targetKey(run.event)}`
       const groupRuns = store.runs({ group, states: ['Queued', 'Running', 'Waiting'], limit: 1 })
@@ -596,7 +596,7 @@ export function createRunner(options: RunnerOptions) {
       const latestRun = store.run(run.id)
       if (!latestRun || terminal(latestRun.state) || store.operatorPaused())
         continue
-      if (latestRun.startedAt === null && !['octorun.command', 'octorun.conversation'].includes(latestRun.event.name) && latestRun.event.source !== 'manual' && store.paused(latestRun.event.repository.fullName, targetKey(latestRun.event)))
+      if (latestRun.startedAt === null && !['pulld.command', 'pulld.conversation'].includes(latestRun.event.name) && latestRun.event.source !== 'manual' && store.paused(latestRun.event.repository.fullName, targetKey(latestRun.event)))
         continue
       if (grant._tag === 'Err' && retryable(grant.error)) {
         const until = grant.error.retryAt ?? new Date(now().getTime() + 30000).toISOString()

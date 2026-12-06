@@ -9,7 +9,7 @@ import { startControlServer } from '../src/index.ts'
 const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/cli.ts')
 
 async function executeCommand(command: 'run' | 'cancel' | 'doctor', state: string): Promise<{ code: number | null, output: unknown }> {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-cli-exit-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-cli-exit-'))
   const stateDir = join(root, 'state')
   const configPath = join(root, 'config.json')
   await mkdir(stateDir)

@@ -2,13 +2,13 @@
 version: 1
 github:
   appId: '123'
-  privateKeyEnv: OCTORUN_GITHUB_PRIVATE_KEY
-  webhookSecretEnv: OCTORUN_WEBHOOK_SECRET
+  privateKeyEnv: PULLD_GITHUB_PRIVATE_KEY
+  webhookSecretEnv: PULLD_WEBHOOK_SECRET
 provider:
   _tag: OpenAICompatible
   baseUrl: https://api.openai.com/v1
   model: your-provider-model
-  apiKeyEnv: OCTORUN_API_KEY
+  apiKeyEnv: PULLD_API_KEY
 repositories:
   - id: 456
     fullName: your-org/your-repository

@@ -101,7 +101,7 @@ function createMockGitHubFetch(options: {
 }
 
 describe('gitHub Action relay provider and fork-safe two-workflow publishing', () => {
-  it('resolves INPUT_RELAY_URL with OCTORUN_CLIENT_TOKEN even when default INPUT_BASE_URL and empty INPUT_API_KEY are set', async () => {
+  it('resolves INPUT_RELAY_URL with PULLD_CLIENT_TOKEN even when default INPUT_BASE_URL and empty INPUT_API_KEY are set', async () => {
     const calls: Array<{ url: string, auth: string | null, model: unknown }> = []
     const mockFetch: typeof globalThis.fetch = async (url, init) => {
       const headers = new Headers(init?.headers)
@@ -116,10 +116,10 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
     const provider = providerFromActionEnv({
       INPUT_PROVIDER: 'http',
       INPUT_BASE_URL: 'https://api.openai.com/v1',
-      INPUT_RELAY_URL: 'https://octorun-relay.example.workers.dev',
+      INPUT_RELAY_URL: 'https://pulld-relay.example.workers.dev',
       INPUT_API_KEY: '',
       INPUT_MODEL: '',
-      OCTORUN_CLIENT_TOKEN: 'oct_client_secret_123',
+      PULLD_CLIENT_TOKEN: 'oct_client_secret_123',
     }, { fetch: mockFetch })
 
     expect(provider._tag).toBe('Ok')
@@ -134,9 +134,9 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
     expect(response._tag).toBe('Ok')
 
     const explicitV1 = providerFromActionEnv({
-      OCTORUN_RELAY_URL: 'https://octorun-relay.example.workers.dev/v1/',
+      PULLD_RELAY_URL: 'https://pulld-relay.example.workers.dev/v1/',
       INPUT_MODEL: 'claude-opus-5-5',
-      OCTORUN_CLIENT_TOKEN: 'oct_client_secret_456',
+      PULLD_CLIENT_TOKEN: 'oct_client_secret_456',
     }, { fetch: mockFetch })
     expect(explicitV1._tag).toBe('Ok')
     if (explicitV1._tag === 'Ok') {
@@ -149,19 +149,19 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
 
     expect(calls).toEqual([
       {
-        url: 'https://octorun-relay.example.workers.dev/v1/chat/completions',
+        url: 'https://pulld-relay.example.workers.dev/v1/chat/completions',
         auth: 'Bearer oct_client_secret_123',
         model: 'default',
       },
       {
-        url: 'https://octorun-relay.example.workers.dev/v1/chat/completions',
+        url: 'https://pulld-relay.example.workers.dev/v1/chat/completions',
         auth: 'Bearer oct_client_secret_456',
         model: 'claude-opus-5-5',
       },
     ])
 
     const missingToken = providerFromActionEnv({
-      OCTORUN_RELAY_URL: 'https://octorun-relay.example.workers.dev/v1',
+      PULLD_RELAY_URL: 'https://pulld-relay.example.workers.dev/v1',
     })
     expect(missingToken._tag).toBe('Err')
     if (missingToken._tag === 'Err')
@@ -169,9 +169,9 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
   })
 
   it('completes the full two-stage fork-safe round-trip and publishes exact overview and inline review comments', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-fork-safe-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-fork-safe-'))
     dirs.push(dir)
-    const artifactPath = join(dir, 'artifacts', 'octorun-review.json')
+    const artifactPath = join(dir, 'artifacts', 'pulld-review.json')
     const headSha = 'a'.repeat(40)
     const baseSha = 'b'.repeat(40)
 
@@ -280,7 +280,7 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
     const overviewBody = String(overviewPost?.body?.body ?? '')
     expect(overviewBody).toContain('### Adversarial review\n\n1 finding to address.')
     expect(overviewBody).toContain(`Commit \`${headSha.slice(0, 12)}\`. Compared with the base branch.`)
-    expect(overviewBody).toContain('For a full review, mention Octorun in a comment followed by `review full`. Reply to a review comment to ask about that finding.')
+    expect(overviewBody).toContain('For a full review, mention Pulld in a comment followed by `review full`. Reply to a review comment to ask about that finding.')
     expect(overviewBody).toContain(overviewMarker('review'))
 
     const reviewPost = writes.find(req => req.path === '/repos/acme/public-repo/pulls/14/reviews')
@@ -305,7 +305,7 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
   })
 
   it('refuses publishing if PR head SHA moved since the artifact was generated', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-fork-safe-moved-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-fork-safe-moved-'))
     dirs.push(dir)
     const artifactPath = join(dir, 'review.json')
     const originalHead = '1'.repeat(40)
@@ -356,7 +356,7 @@ describe('gitHub Action relay provider and fork-safe two-workflow publishing', (
   })
 
   it('refuses publishing if artifact repository does not match expectedRepository or artifact is tampered', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'octorun-fork-safe-mismatch-'))
+    const dir = await mkdtemp(join(tmpdir(), 'pulld-fork-safe-mismatch-'))
     dirs.push(dir)
     const artifactPath = join(dir, 'review.json')
     const headSha = '4'.repeat(40)

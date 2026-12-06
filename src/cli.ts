@@ -15,14 +15,14 @@ import { createAgyCliProvider, createCodexCliProvider, createFailoverProvider, c
 import { startManifestSetupServer } from './manifest-init.ts'
 import { checkAcpReadiness, checkClaudeAuthentication, createAcpProvider, createClaudeProvider, createOpenAICompatibleProvider, findModelSpec, loadModelCatalog, parseModelTier, resolveProviderModel, withClaudeReadiness } from './providers.ts'
 import { startServer } from './server.ts'
-import { createOctorun } from './service.ts'
+import { createPulld } from './service.ts'
 import { runSetupPlan } from './setup.ts'
 import { restoreStoreBackup } from './store.ts'
 import { err, ok } from './types.ts'
 
-const help = `Octorun runs reactive workflows for your GitHub repositories.
+const help = `Pulld runs reactive workflows for your GitHub repositories.
 
-Usage: octorun [--config FILE] [--json] COMMAND
+Usage: pulld [--config FILE] [--json] COMMAND
 
   init --repository OWNER/REPO --app-id ID [--provider http|claude|acp] [--model MODEL]
        [--command ACP_BIN] [--repository-id ID --installation-id ID]
@@ -59,7 +59,7 @@ Usage: octorun [--config FILE] [--json] COMMAND
   prune --before ISO_DATE           Remove completed evidence before this date
   version                           Show the package and Node versions
 
-Configuration defaults to $XDG_CONFIG_HOME/octorun/config.yaml.
+Configuration defaults to $XDG_CONFIG_HOME/pulld/config.yaml.
 Secrets come from the environment variables named in that file.
 Existing pull requests require explicit --backfill existing selection.
 `
@@ -116,7 +116,7 @@ function restoreFailure(error: unknown): Result<never> {
   if (message === 'Another controller holds the state lock, or its lock database is unavailable.')
     return err({ _tag: 'Configuration', message: 'Restore could not acquire the state lock. Stop the controller and check state directory access before restoring.' })
   if (message === 'The backup is corrupt or uses an incompatible state schema.')
-    return err({ _tag: 'Configuration', message: 'Restore failed. Check backup integrity and schema compatibility. Choose a backup created by this Octorun version.' })
+    return err({ _tag: 'Configuration', message: 'Restore failed. Check backup integrity and schema compatibility. Choose a backup created by this Pulld version.' })
   return err({ _tag: 'Configuration', message: 'Restore failed. Check backup integrity, schema compatibility, and file access. Stop the controller before restoring.' })
 }
 
@@ -149,8 +149,8 @@ async function main(args: string[]): Promise<number> {
       const envOut = resolve(command.output ?? join(dirname(resolvePaths().configPath), 'app.env'))
       await mkdir(dirname(envOut), { recursive: true, mode: 0o700 })
       const pemOneLine = converted.value.pem.replace(/\n/g, '\\n')
-      await writeFile(envOut, `OCTORUN_GITHUB_APP_ID=${converted.value.appId}\nOCTORUN_WEBHOOK_SECRET=${converted.value.webhookSecret}\nOCTORUN_GITHUB_PRIVATE_KEY="${pemOneLine}"\n`, { mode: 0o600 })
-      return writeResult(ok({ appId: converted.value.appId, slug: converted.value.slug, installUrl: converted.value.htmlUrl, envFile: envOut, next: 'Install the App on your repository, source the env file, and run octorun init --repository owner/repo --app-id <ID>.' }), command.json)
+      await writeFile(envOut, `PULLD_GITHUB_APP_ID=${converted.value.appId}\nPULLD_WEBHOOK_SECRET=${converted.value.webhookSecret}\nPULLD_GITHUB_PRIVATE_KEY="${pemOneLine}"\n`, { mode: 0o600 })
+      return writeResult(ok({ appId: converted.value.appId, slug: converted.value.slug, installUrl: converted.value.htmlUrl, envFile: envOut, next: 'Install the App on your repository, source the env file, and run pulld init --repository owner/repo --app-id <ID>.' }), command.json)
     }
     finally {
       await setup.close()
@@ -170,8 +170,8 @@ async function main(args: string[]): Promise<number> {
   if (command._tag === 'Setup') {
     const resolvedTier = command.modelTier !== undefined
       ? ok(command.modelTier)
-      : process.env.OCTORUN_MODEL_TIER?.trim()
-        ? parseModelTier(process.env.OCTORUN_MODEL_TIER)
+      : process.env.PULLD_MODEL_TIER?.trim()
+        ? parseModelTier(process.env.PULLD_MODEL_TIER)
         : ok(undefined)
     if (resolvedTier._tag === 'Err')
       return writeResult(resolvedTier, command.json)
@@ -235,21 +235,21 @@ async function main(args: string[]): Promise<number> {
     return outcome.value.shouldFail ? 1 : code
   }
   if (command._tag === 'Bridge') {
-    const token = process.env.OCTORUN_BRIDGE_SECRET?.trim()
+    const token = process.env.PULLD_BRIDGE_SECRET?.trim()
     if (!token)
-      return writeResult(err({ _tag: 'Configuration', message: 'octorun bridge requires OCTORUN_BRIDGE_SECRET.' }), command.json)
+      return writeResult(err({ _tag: 'Configuration', message: 'pulld bridge requires PULLD_BRIDGE_SECRET.' }), command.json)
     const stateDir = resolvePaths().stateDir
     const allowedBridgeProviders: readonly BridgeProviderKind[] = ['http', 'claude', 'codex', 'agy', 'ollama', 'acp']
     let envProviders: BridgeProviderKind[] | undefined
-    if (!command.providers && !command.provider && process.env.OCTORUN_BRIDGE_PROVIDERS?.trim()) {
-      const parsed = process.env.OCTORUN_BRIDGE_PROVIDERS.split(',').map(item => item.trim().toLowerCase()).filter(Boolean)
+    if (!command.providers && !command.provider && process.env.PULLD_BRIDGE_PROVIDERS?.trim()) {
+      const parsed = process.env.PULLD_BRIDGE_PROVIDERS.split(',').map(item => item.trim().toLowerCase()).filter(Boolean)
       if (parsed.length === 0 || parsed.some(item => !allowedBridgeProviders.includes(item as BridgeProviderKind)))
-        return writeResult(err({ _tag: 'Configuration', message: 'OCTORUN_BRIDGE_PROVIDERS must be a comma-separated list of claude, agy, codex, ollama, acp, or http.' }), command.json)
+        return writeResult(err({ _tag: 'Configuration', message: 'PULLD_BRIDGE_PROVIDERS must be a comma-separated list of claude, agy, codex, ollama, acp, or http.' }), command.json)
       envProviders = parsed as BridgeProviderKind[]
     }
     const kinds: BridgeProviderKind[] = command.providers ?? (command.provider ? [command.provider] : envProviders ?? ['claude'])
     if (kinds.length > 1 && command.model)
-      return writeResult(err({ _tag: 'Configuration', message: 'bridge --model cannot be combined with multiple providers. Use --model-tier / OCTORUN_MODEL_TIER or per-provider OCTORUN_<PROVIDER>_MODEL overrides.' }), command.json)
+      return writeResult(err({ _tag: 'Configuration', message: 'bridge --model cannot be combined with multiple providers. Use --model-tier / PULLD_MODEL_TIER or per-provider PULLD_<PROVIDER>_MODEL overrides.' }), command.json)
     const allowGlobalModelEnv = kinds.length === 1
     const buildBridgeProvider = (kind: BridgeProviderKind): Result<AgentProvider> => {
       const resolvedModel = resolveProviderModel(kind, {
@@ -274,7 +274,7 @@ async function main(args: string[]): Promise<number> {
           return err({ _tag: 'Configuration', message: 'bridge --provider acp requires --command.' })
         return ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}), allowTools: true, readOnly: true }))
       }
-      return createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model: model ?? '', apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
+      return createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.PULLD_BASE_URL ?? 'https://api.openai.com/v1', model: model ?? '', apiKey: process.env.PULLD_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
     }
     const builtEntries: Array<{ kind: BridgeProviderKind, provider: AgentProvider }> = []
     for (const kind of kinds) {
@@ -346,13 +346,13 @@ async function main(args: string[]): Promise<number> {
     return 0
   }
   if (command._tag === 'Relay') {
-    const workerToken = process.env.OCTORUN_BRIDGE_SECRET?.trim()
-    const clientToken = process.env.OCTORUN_CLIENT_TOKEN?.trim()
+    const workerToken = process.env.PULLD_BRIDGE_SECRET?.trim()
+    const clientToken = process.env.PULLD_CLIENT_TOKEN?.trim()
     if (!workerToken || !clientToken)
-      return writeResult(err({ _tag: 'Configuration', message: 'octorun relay requires OCTORUN_BRIDGE_SECRET and OCTORUN_CLIENT_TOKEN.' }), command.json)
-    const fallbackApiKey = process.env.OCTORUN_FALLBACK_API_KEY?.trim()
+      return writeResult(err({ _tag: 'Configuration', message: 'pulld relay requires PULLD_BRIDGE_SECRET and PULLD_CLIENT_TOKEN.' }), command.json)
+    const fallbackApiKey = process.env.PULLD_FALLBACK_API_KEY?.trim()
     if (command.fallbackUrl && !fallbackApiKey)
-      return writeResult(err({ _tag: 'Configuration', message: 'relay --fallback-url requires OCTORUN_FALLBACK_API_KEY.' }), command.json)
+      return writeResult(err({ _tag: 'Configuration', message: 'relay --fallback-url requires PULLD_FALLBACK_API_KEY.' }), command.json)
     const relay = await startBridgeRelay({
       workerToken,
       clientToken,
@@ -393,7 +393,7 @@ async function main(args: string[]): Promise<number> {
         ? command.command
           ? ok(createAcpProvider({ command: command.command, ...(model ? { model } : {}) }))
           : err({ _tag: 'Configuration', message: 'bench --provider acp requires --command.' })
-        : createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.OCTORUN_BASE_URL ?? 'https://api.openai.com/v1', model, apiKey: process.env.OCTORUN_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
+        : createOpenAICompatibleProvider({ baseUrl: command.baseUrl ?? process.env.PULLD_BASE_URL ?? 'https://api.openai.com/v1', model, apiKey: process.env.PULLD_API_KEY ?? process.env.OPENAI_API_KEY ?? '' })
     if (provider._tag === 'Err')
       return writeResult(provider, command.json)
     const catalog = await loadModelCatalog({ cachePath: join(resolvePaths().stateDir, 'models-cache.json') })
@@ -413,7 +413,7 @@ async function main(args: string[]): Promise<number> {
       appId: command.appId,
       provider: command.provider,
     })
-    return writeResult(result._tag === 'Ok' ? ok({ ...result.value, next: 'Set the referenced environment variables, then run octorun doctor.' }) : result, command.json)
+    return writeResult(result._tag === 'Ok' ? ok({ ...result.value, next: 'Set the referenced environment variables, then run pulld doctor.' }) : result, command.json)
   }
   const loaded = await readConfig(command.configPath ? { path: command.configPath } : {})
   if (loaded._tag === 'Err')
@@ -424,7 +424,7 @@ async function main(args: string[]): Promise<number> {
   if (command._tag === 'Restore') {
     const existing = await requestControl({ path: join(config.stateDir, 'control.sock'), command: 'status', args: {} })
     if (existing !== null)
-      return writeResult(existing._tag === 'Err' ? existing : err({ _tag: 'Configuration', message: 'Stop the Octorun controller before restoring a backup.' }), command.json)
+      return writeResult(existing._tag === 'Err' ? existing : err({ _tag: 'Configuration', message: 'Stop the Pulld controller before restoring a backup.' }), command.json)
     const restored = await restoreStoreBackup({ source: resolve(command.source), destination: join(config.stateDir, 'state.sqlite') })
       .then(() => ok({ restored: true, stateDir: config.stateDir }))
       .catch(restoreFailure)
@@ -452,7 +452,7 @@ async function main(args: string[]): Promise<number> {
     if (existing !== null)
       return writeResult(existing, command.json, command._tag === 'Run' ? 'Run' : command._tag === 'Doctor' ? 'Doctor' : 'Operation')
   }
-  const created = await createOctorun({ config })
+  const created = await createPulld({ config })
   if (created._tag === 'Err')
     return writeResult(created, command.json)
   const service = created.value
@@ -484,7 +484,7 @@ async function main(args: string[]): Promise<number> {
       return status._tag === 'Ok' && !(typeof status.value === 'object' && status.value !== null && 'ready' in status.value && status.value.ready === false)
     },
     handleWebhook: service.handleWebhook,
-    onError: () => process.stderr.write('Webhook ingestion failed. Inspect Octorun logs.\n'),
+    onError: () => process.stderr.write('Webhook ingestion failed. Inspect Pulld logs.\n'),
   }).catch(async (error: unknown) => {
     await control.close()
     await service.close()
@@ -514,7 +514,7 @@ void main(process.argv.slice(2)).then((code) => {
   process.exitCode = code
 }).catch((error: unknown) => {
   const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'OPERATION_FAILED'
-  const message = `Octorun operation failed (${code}). Check configuration, file permissions, and controller logs.`
+  const message = `Pulld operation failed (${code}). Check configuration, file permissions, and controller logs.`
   process.stderr.write(`${process.argv.includes('--json') ? JSON.stringify({ _tag: 'Err', error: { _tag: 'Permanent', message } }) : message}\n`)
   process.exitCode = 1
 })

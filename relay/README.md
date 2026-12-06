@@ -1,4 +1,4 @@
-# Octorun Cloudflare Relay
+# Pulld Cloudflare Relay
 
 Deploy a private relay on Cloudflare Workers and Durable Objects for `/v1/jobs/review` and `/v1/chat/completions`.
 The Durable Object hibernates when idle, so idle connections cost zero compute duration.
@@ -22,26 +22,26 @@ Run one deploy command from the `relay` directory.
 pnpm deploy
 ```
 
-Note the deployed URL, such as `https://octorun-relay.<your-subdomain>.workers.dev`.
+Note the deployed URL, such as `https://pulld-relay.<your-subdomain>.workers.dev`.
 
 ### 3. Configure Required Secrets and OIDC Allowlist
 
 Generate a strong random bridge secret and set it on your deployed Cloudflare Worker.
-For GitHub Actions callers, configure an OIDC allowlist (`OCTORUN_OIDC_ALLOWED_REPOS` or `OCTORUN_OIDC_ALLOWED_OWNERS`) so workflows authenticate with short-lived GitHub OIDC JWTs and zero repository secrets.
-You can also set an optional `OCTORUN_CLIENT_TOKEN` for non-GitHub callers or `/v1/chat/completions`.
+For GitHub Actions callers, configure an OIDC allowlist (`PULLD_OIDC_ALLOWED_REPOS` or `PULLD_OIDC_ALLOWED_OWNERS`) so workflows authenticate with short-lived GitHub OIDC JWTs and zero repository secrets.
+You can also set an optional `PULLD_CLIENT_TOKEN` for non-GitHub callers or `/v1/chat/completions`.
 
 ```bash
-pnpm exec wrangler secret put OCTORUN_BRIDGE_SECRET
-pnpm exec wrangler secret put OCTORUN_OIDC_ALLOWED_REPOS
+pnpm exec wrangler secret put PULLD_BRIDGE_SECRET
+pnpm exec wrangler secret put PULLD_OIDC_ALLOWED_REPOS
 # Optional static token fallback (also required for /v1/chat/completions):
-pnpm exec wrangler secret put OCTORUN_CLIENT_TOKEN
+pnpm exec wrangler secret put PULLD_CLIENT_TOKEN
 ```
 
-- `OCTORUN_BRIDGE_SECRET`: Shared secret required by the `GET /worker/connect` handshake.
-- `OCTORUN_OIDC_ALLOWED_REPOS`: Comma-separated `owner/repo` allowlist verified against GitHub's JWKS and bound to each job payload's `repository`.
-- `OCTORUN_OIDC_ALLOWED_OWNERS`: Optional comma-separated GitHub owner allowlist for GitHub Actions OIDC JWTs.
-- `OCTORUN_OIDC_AUDIENCE`: Optional expected JWT audience (defaults to the relay origin URL).
-- `OCTORUN_CLIENT_TOKEN`: Optional static bearer token accepted by `POST /v1/jobs/review`, `POST /v1/jobs/conversation`, and `POST /v1/chat/completions`.
+- `PULLD_BRIDGE_SECRET`: Shared secret required by the `GET /worker/connect` handshake.
+- `PULLD_OIDC_ALLOWED_REPOS`: Comma-separated `owner/repo` allowlist verified against GitHub's JWKS and bound to each job payload's `repository`.
+- `PULLD_OIDC_ALLOWED_OWNERS`: Optional comma-separated GitHub owner allowlist for GitHub Actions OIDC JWTs.
+- `PULLD_OIDC_AUDIENCE`: Optional expected JWT audience (defaults to the relay origin URL).
+- `PULLD_CLIENT_TOKEN`: Optional static bearer token accepted by `POST /v1/jobs/review`, `POST /v1/jobs/conversation`, and `POST /v1/chat/completions`.
 
 ### 4. Configure Optional Fallback Secrets
 
@@ -60,13 +60,13 @@ pnpm exec wrangler secret put FALLBACK_MODEL
 
 If you omit fallback secrets, the relay returns HTTP `503` with `Retry-After: 30` when no bridge is available.
 
-### 5. Connect `octorun bridge` and Verify
+### 5. Connect `pulld bridge` and Verify
 
-Start the bridge on your machine with your relay URL and `OCTORUN_BRIDGE_SECRET`.
+Start the bridge on your machine with your relay URL and `PULLD_BRIDGE_SECRET`.
 Then check the health endpoint.
 
 ```bash
-curl https://octorun-relay.<your-subdomain>.workers.dev/health
+curl https://pulld-relay.<your-subdomain>.workers.dev/health
 ```
 
 A connected bridge returns `{ "ok": true, "connectedWorkers": 1, "activeJobs": 0, "providers": [...] }`.
@@ -77,13 +77,13 @@ The `providers` list aggregates provider readiness across connected bridges, ded
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Returns connected bridge count, active job count, and aggregated `providers` status. |
-| `GET` | `/worker/connect` | Accepts hibernatable WebSocket connections from `octorun bridge`. |
-| `POST` | `/v1/jobs/review` | Dispatches a structured pull request review job to a `review-job` capable bridge and returns the verified report. Accepts GitHub Actions OIDC JWTs or `OCTORUN_CLIENT_TOKEN`. |
-| `POST` | `/v1/jobs/conversation` | Dispatches a review thread reply job to a `review-job` capable bridge. Accepts GitHub Actions OIDC JWTs or `OCTORUN_CLIENT_TOKEN`. |
-| `POST` | `/v1/chat/completions` | Forwards OpenAI-compatible chat requests to an available bridge. Requires `OCTORUN_CLIENT_TOKEN`. |
+| `GET` | `/worker/connect` | Accepts hibernatable WebSocket connections from `pulld bridge`. |
+| `POST` | `/v1/jobs/review` | Dispatches a structured pull request review job to a `review-job` capable bridge and returns the verified report. Accepts GitHub Actions OIDC JWTs or `PULLD_CLIENT_TOKEN`. |
+| `POST` | `/v1/jobs/conversation` | Dispatches a review thread reply job to a `review-job` capable bridge. Accepts GitHub Actions OIDC JWTs or `PULLD_CLIENT_TOKEN`. |
+| `POST` | `/v1/chat/completions` | Forwards OpenAI-compatible chat requests to an available bridge. Requires `PULLD_CLIENT_TOKEN`. |
 
 ## Optional Pool Routing
 
-Send the `X-Octorun-Pool` header to isolate separate relay pools on one deployment.
+Send the `X-Pulld-Pool` header to isolate separate relay pools on one deployment.
 If you omit the header, requests route to the `default` pool.
 Pool names allow 1 to 64 letters, digits, dots, underscores, or hyphens.

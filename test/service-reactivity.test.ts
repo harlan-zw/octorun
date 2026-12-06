@@ -1,14 +1,14 @@
-import type { AgentProvider, GitHubClient, OctorunService, OperatorConfig, PullRequestSnapshot, Result, RunRecord, TaskType } from '../src/index.ts'
+import type { AgentProvider, GitHubClient, OperatorConfig, PulldService, PullRequestSnapshot, Result, RunRecord, TaskType } from '../src/index.ts'
 import { createHmac } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { adversarialReviewPreset, createOctorun, err, findingMarker, ok, publicationMarker } from '../src/index.ts'
+import { adversarialReviewPreset, createPulld, err, findingMarker, ok, publicationMarker } from '../src/index.ts'
 
 const repository = { id: 10, fullName: 'acme/project', installationId: 20 }
 const user = { id: 30, login: 'alice', kind: 'User' as const }
-const bot = { id: 90, login: 'octorun[bot]', kind: 'Bot' as const }
+const bot = { id: 90, login: 'pulld[bot]', kind: 'Bot' as const }
 const head = 'a'.repeat(40)
 const base = 'b'.repeat(40)
 const now = new Date('2026-10-22T06:00:00Z')
@@ -19,7 +19,7 @@ afterEach(async () => {
 })
 
 async function setup(options: { ownsFinding?: boolean, permission?: 'read' | 'write', webhook?: boolean, holdProvider?: boolean, authorizeRun?: (run: RunRecord) => Promise<Result<void>>, execute?: TaskType['execute'] } = {}) {
-  const stateDir = await mkdtemp(join(tmpdir(), 'octorun-reactivity-'))
+  const stateDir = await mkdtemp(join(tmpdir(), 'pulld-reactivity-'))
   let open = true
   let draft = false
   let archived = false
@@ -44,7 +44,7 @@ async function setup(options: { ownsFinding?: boolean, permission?: 'read' | 'wr
   }
   const snapshot = (): PullRequestSnapshot => ({ repository, number: 1, headSha: currentHead, baseSha: base, title: 'Change parser', body: '', author: user, draft, state: open ? 'open' : 'closed', changedFiles: 1, updatedAt: now.toISOString(), labels: [], headRepository: repository.fullName })
   const client: GitHubClient = {
-    auth: { appId: 7, token: async () => ok({ token: 'fixture', expiresAt: '2026-10-23T00:00:00Z', installationId: 20 }), identity: async () => ok({ id: 7, slug: 'octorun' }), invalidate: () => {} },
+    auth: { appId: 7, token: async () => ok({ token: 'fixture', expiresAt: '2026-10-23T00:00:00Z', installationId: 20 }), identity: async () => ok({ id: 7, slug: 'pulld' }), invalidate: () => {} },
     repository: async () => ok({ ref: repository, defaultBranch: 'main', private: false, archived }),
     snapshot: async () => ok(snapshot()),
     files: async () => ok([{ path: 'src/a.ts', patch: '@@ -1 +1 @@\n-old\n+new', status: 'modified', truncated: false, additions: 1, deletions: 1 }]),
@@ -104,7 +104,7 @@ async function setup(options: { ownsFinding?: boolean, permission?: 'read' | 'wr
     stateDir,
     host: '127.0.0.1',
     port: 0,
-    handle: 'octorun',
+    handle: 'pulld',
     github: { appId: '7', privateKeyEnv: 'APP_KEY', webhookSecretEnv: 'WEBHOOK_SECRET', apiUrl: 'https://api.github.com' },
     provider: { _tag: 'OpenAICompatible', baseUrl: 'https://provider.invalid/v1', model: 'test-model', apiKeyEnv: 'API_KEY', timeoutMs: 1000, maxResponseBytes: 10000, maxInputCharacters: 100000 },
     repositories: [{ ...repository, policy: { enabled: true, capabilities: ['repository:read', 'agent:invoke', 'github:comment', 'github:review', 'github:check'], maxConcurrency: 2 }, workflowSource: { _tag: 'Presets', presets: ['adversarial-review'] } }],
@@ -130,8 +130,8 @@ async function setup(options: { ownsFinding?: boolean, permission?: 'read' | 'wr
   if (options.execute) {
     config.repositories[0]!.workflowSource = { _tag: 'Inline', definitions: [{ version: 1, id: 'authority-test', name: 'Authority test', on: [], tasks: [{ id: 'execute', uses: 'fixture.authority', with: {} }], concurrency: { mode: 'queue', group: 'target' }, limits: { maxAttempts: 1, timeoutMs: 1000, maxTokens: 1000, maxCostUsd: null, maxDurationMs: 60000 } }] }
   }
-  const create = async (): Promise<OctorunService> => {
-    const created = await createOctorun({ config, env: { APP_KEY: 'fixture', ...(options.webhook === false ? {} : { WEBHOOK_SECRET: secret }) }, now: () => new Date(clockMs), client, provider, ...(options.authorizeRun ? { authorizeRun: options.authorizeRun } : {}), ...(options.execute ? { taskTypes: [{ id: 'fixture.authority', version: '1', capabilities: ['agent:invoke', 'github:comment'], input: () => ok(null), output: () => ok(null), execute: options.execute }] } : {}) })
+  const create = async (): Promise<PulldService> => {
+    const created = await createPulld({ config, env: { APP_KEY: 'fixture', ...(options.webhook === false ? {} : { WEBHOOK_SECRET: secret }) }, now: () => new Date(clockMs), client, provider, ...(options.authorizeRun ? { authorizeRun: options.authorizeRun } : {}), ...(options.execute ? { taskTypes: [{ id: 'fixture.authority', version: '1', capabilities: ['agent:invoke', 'github:comment'], input: () => ok(null), output: () => ok(null), execute: options.execute }] } : {}) })
     if (created._tag === 'Err')
       throw new Error(created.error.message)
     return created.value
@@ -170,7 +170,7 @@ async function setup(options: { ownsFinding?: boolean, permission?: 'read' | 'wr
   }
 }
 
-function seedHistory(service: OctorunService, count = 1001, prefix = 'history'): RunRecord {
+function seedHistory(service: PulldService, count = 1001, prefix = 'history'): RunRecord {
   const run: RunRecord = {
     id: 'history',
     event: { id: 'history', semanticKey: 'history', source: 'manual', name: 'pull_request', action: 'opened', repository, actor: null, target: { _tag: 'PullRequest', number: 2, headSha: head, baseSha: base }, occurredAt: now.toISOString(), receivedAt: now.toISOString(), data: null },
@@ -205,7 +205,7 @@ describe('controls with retained history', () => {
         test.service().store.createRun({ ...history, id, event: { ...history.event, target: { _tag: 'PullRequest', number: 1, headSha: head, baseSha: base } }, state: { _tag: 'Queued' }, finishedAt: null }, { trigger: id, group: id })
     })
     if (trigger === 'command') {
-      await test.comment('@octorun cancel', false)
+      await test.comment('@pulld cancel', false)
     }
     else {
       test.service().store.setCursor('poll:10', { version: 1, since: now.toISOString(), pullRequests: { 1: 'previous-observation' }, comments: {} })
@@ -227,7 +227,7 @@ describe('controls with retained history', () => {
     const id = 'latest-target-run'
     test.service().store.createRun({ ...history, id, event: { ...history.event, target: { _tag: 'PullRequest', number: 1, headSha: head, baseSha: base } }, definition: { ...history.definition, name: 'Latest target review' } }, { trigger: id, group: id })
     seedHistory(test.service(), 1001, 'later-history')
-    await test.comment('@octorun status', false)
+    await test.comment('@pulld status', false)
     await test.service().settle()
     expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Latest target review: Succeeded.')])
   })
@@ -252,7 +252,7 @@ describe('controls with retained history', () => {
     test.service().store.createRun({ ...history, id, event: { ...history.event, target: { _tag: 'PullRequest', number: 1, headSha: head, baseSha: base } }, policy: { ...history.policy, capabilities: ['github:check'] } }, { trigger: id, group: id })
     await test.restart()
     await test.service().settle()
-    expect(test.checks).toEqual([expect.objectContaining({ external_id: `octorun:${id}`, status: 'completed', conclusion: 'success' })])
+    expect(test.checks).toEqual([expect.objectContaining({ external_id: `pulld:${id}`, status: 'completed', conclusion: 'success' })])
   })
 })
 
@@ -269,7 +269,7 @@ describe('finding conversations', () => {
     expect(test.replies).toEqual([expect.objectContaining({ in_reply_to_id: 50, body: expect.stringContaining('The finding applies') })])
   })
 
-  it.each(['Why does this fail?', '@octorun Why does this fail?'])('answers an authorized finding question: %s', async (question) => {
+  it.each(['Why does this fail?', '@pulld Why does this fail?'])('answers an authorized finding question: %s', async (question) => {
     const test = await setup()
     expect((await test.comment(question))._tag).toBe('Ok')
     await test.service().settle()
@@ -280,7 +280,7 @@ describe('finding conversations', () => {
 
   it('keeps unknown mentions outside owned findings as help commands', async () => {
     const test = await setup({ ownsFinding: false })
-    await test.comment('@octorun why does this fail?')
+    await test.comment('@pulld why does this fail?')
     await test.service().settle()
     expect(test.calls()).toBe(0)
     expect(test.replies).toEqual([])
@@ -289,7 +289,7 @@ describe('finding conversations', () => {
 
   it('keeps unknown top-level mentions as help commands', async () => {
     const test = await setup()
-    await test.comment('@octorun why does this fail?', false)
+    await test.comment('@pulld why does this fail?', false)
     await test.service().settle()
     expect(test.calls()).toBe(0)
     expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Unknown command')])
@@ -297,7 +297,7 @@ describe('finding conversations', () => {
 
   it('denies paid finding questions from a repository reader', async () => {
     const test = await setup({ permission: 'read' })
-    await test.comment('@octorun why does this fail?')
+    await test.comment('@pulld why does this fail?')
     await test.service().settle()
     expect(test.calls()).toBe(0)
     expect(test.comments).toEqual([])
@@ -307,10 +307,10 @@ describe('finding conversations', () => {
   it('answers information commands on a draft without starting paid work', async () => {
     const test = await setup()
     test.setDraft()
-    await test.comment('@octorun help', false)
+    await test.comment('@pulld help', false)
     await test.service().settle()
     expect(test.calls()).toBe(0)
-    expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Start a comment with `@octorun`')])
+    expect(test.comments.map(comment => comment.body)).toEqual([expect.stringContaining('Start a comment with `@pulld`')])
   })
 })
 
@@ -481,7 +481,7 @@ describe('pull request eligibility', () => {
   it('rechecks the command actor before publishing a cancellation overview', async () => {
     const options = { holdProvider: true, permission: 'write' as 'read' | 'write' }
     const test = await setup(options)
-    await test.comment('@octorun review', false)
+    await test.comment('@pulld review', false)
     for (let pass = 0; pass < 10 && test.calls() === 0; pass++)
       await test.service().tick()
     const original = test.comments.map(comment => ({ id: comment.id, body: comment.body }))

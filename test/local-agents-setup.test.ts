@@ -86,7 +86,7 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
   let tempDir: string
 
   beforeEach(async () => {
-    tempDir = await mkdtemp(join(tmpdir(), 'octorun-local-agents-'))
+    tempDir = await mkdtemp(join(tmpdir(), 'pulld-local-agents-'))
   })
 
   afterEach(async () => {
@@ -108,8 +108,8 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(plan._tag).toBe('Ok')
     if (plan._tag !== 'Ok')
       return
-    await writeFile(join(tempDir, 'octorun'), '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({args:process.argv.slice(2),secretPresent:Boolean(process.env.OCTORUN_BRIDGE_SECRET)}))\n', { mode: 0o700 })
-    const launch = plan.value.nextSteps.find(step => step.includes('octorun bridge'))!
+    await writeFile(join(tempDir, 'pulld'), '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({args:process.argv.slice(2),secretPresent:Boolean(process.env.PULLD_BRIDGE_SECRET)}))\n', { mode: 0o700 })
+    const launch = plan.value.nextSteps.find(step => step.includes('pulld bridge'))!
     const output = await promisify(execFile)('bash', ['-c', launch], { env: { PATH: `${tempDir}:${process.env.PATH}` } })
     const invocation = JSON.parse(output.stdout) as { args: string[], secretPresent: boolean }
     expect(invocation.secretPresent).toBe(true)
@@ -121,8 +121,8 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(plan._tag).toBe('Ok')
     if (plan._tag !== 'Ok')
       return
-    const launch = plan.value.nextSteps.find(step => step.includes('octorun bridge'))!
-    await writeFile(join(tempDir, 'octorun'), '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))\n', { mode: 0o700 })
+    const launch = plan.value.nextSteps.find(step => step.includes('pulld bridge'))!
+    await writeFile(join(tempDir, 'pulld'), '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))\n', { mode: 0o700 })
     const output = await promisify(execFile)('bash', ['-c', launch], { env: { PATH: `${tempDir}:${process.env.PATH}` } })
     const args = JSON.parse(output.stdout) as string[]
     const parsed = parseCliArguments(args.includes('--relay') ? args : [...args, '--relay', 'https://relay.example.net'])
@@ -132,7 +132,7 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
   it('installs Claude before the generated hosted review step', () => {
     const workflow = parseYaml(renderGitHubActionWorkflow({ mode: 'action-claude' }))
     const steps = workflow.jobs.review.steps as Array<{ uses?: string, run?: string }>
-    const review = steps.findIndex(step => step.uses?.startsWith('harlan-zw/octorun@'))
+    const review = steps.findIndex(step => step.uses?.startsWith('harlan-zw/pulld@'))
     const install = steps.findIndex(step => step.run?.includes('https://claude.ai/install.sh'))
     expect(install).toBeGreaterThanOrEqual(0)
     expect(install).toBeLessThan(review)
@@ -166,7 +166,7 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     const provider = createCodexCliProvider({
       model: 'o4-mini',
       stateDir: join(tempDir, 'codex-state'),
-      env: { PATH: '/usr/bin', HOME: tempDir, GITHUB_TOKEN: 'secret-must-not-leak', OCTORUN_CLIENT_TOKEN: 'secret-must-not-leak' },
+      env: { PATH: '/usr/bin', HOME: tempDir, GITHUB_TOKEN: 'secret-must-not-leak', PULLD_CLIENT_TOKEN: 'secret-must-not-leak' },
       spawn: mockSpawn,
     })
 
@@ -188,7 +188,7 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(calls[0]!.args).toContain('never')
     expect(calls[0]!.args.slice(calls[0]!.args.indexOf('-m'), calls[0]!.args.indexOf('-m') + 2)).toEqual(['-m', 'o4-mini'])
     expect(calls[0]!.options.env?.GITHUB_TOKEN).toBeUndefined()
-    expect(calls[0]!.options.env?.OCTORUN_CLIENT_TOKEN).toBeUndefined()
+    expect(calls[0]!.options.env?.PULLD_CLIENT_TOKEN).toBeUndefined()
   })
 
   it('aborts a queued Codex turn immediately without blocking subsequent turns', async () => {
@@ -419,7 +419,7 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(/^[a-f0-9]{64}$/.test(secrets.clientToken)).toBe(true)
     expect(secrets.bridgeSecret === secrets.clientToken).toBe(false)
 
-    const envPath = join(tempDir, 'config', 'octorun', 'bridge.env')
+    const envPath = join(tempDir, 'config', 'pulld', 'bridge.env')
     const written = await writeBridgeEnvFile(envPath, {
       relayUrl: 'https://relay.example.workers.dev',
       bridgeSecret: secrets.bridgeSecret,
@@ -433,7 +433,7 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(fileInfo.mode & 0o777).toBe(0o600)
     expect(dirInfo.mode & 0o777).toBe(0o700)
 
-    const output = await promisify(execFile)('bash', ['-c', 'set -a; . "$1"; node -e \'process.stdout.write(JSON.stringify({relay:process.env.OCTORUN_RELAY_URL,bridge:process.env.OCTORUN_BRIDGE_SECRET===process.env.EXPECTED_BRIDGE,client:process.env.OCTORUN_CLIENT_TOKEN===process.env.EXPECTED_CLIENT,providers:process.env.OCTORUN_BRIDGE_PROVIDERS}))\' ', 'test', envPath], {
+    const output = await promisify(execFile)('bash', ['-c', 'set -a; . "$1"; node -e \'process.stdout.write(JSON.stringify({relay:process.env.PULLD_RELAY_URL,bridge:process.env.PULLD_BRIDGE_SECRET===process.env.EXPECTED_BRIDGE,client:process.env.PULLD_CLIENT_TOKEN===process.env.EXPECTED_CLIENT,providers:process.env.PULLD_BRIDGE_PROVIDERS}))\' ', 'test', envPath], {
       env: { PATH: process.env.PATH, EXPECTED_BRIDGE: secrets.bridgeSecret, EXPECTED_CLIENT: secrets.clientToken },
     })
     expect(JSON.parse(output.stdout)).toEqual({ relay: 'https://relay.example.workers.dev', bridge: true, client: true, providers: 'claude,codex' })
@@ -447,16 +447,16 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(bridgeParsed.jobs.review.steps[0]!.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/)
     expect(bridgeParsed.jobs.review.steps[0]!.with?.ref).toBe(gh('github.event.pull_request.head.sha'))
     expect(bridgeParsed.jobs.review.steps[1]!.with).toMatchObject({
-      'relay-url': gh('vars.OCTORUN_RELAY_URL'),
+      'relay-url': gh('vars.PULLD_RELAY_URL'),
       'relay-mode': 'job',
     })
     expect(bridgeParsed.jobs.review.steps[1]!.env).toEqual({
-      OCTORUN_CLIENT_TOKEN: gh('secrets.OCTORUN_CLIENT_TOKEN'),
+      PULLD_CLIENT_TOKEN: gh('secrets.PULLD_CLIENT_TOKEN'),
     })
 
     const claudeYaml = renderGitHubActionWorkflow({ mode: 'action-claude', model: 'claude-opus-5-5' })
     const claudeParsed = parseYaml(claudeYaml) as typeof bridgeParsed
-    const claudeStep = claudeParsed.jobs.review.steps.find(step => step.uses?.startsWith('harlan-zw/octorun@'))!
+    const claudeStep = claudeParsed.jobs.review.steps.find(step => step.uses?.startsWith('harlan-zw/pulld@'))!
     expect(claudeStep.with).toMatchObject({
       provider: 'claude',
       model: 'claude-opus-5-5',
@@ -471,18 +471,18 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
       'provider': 'http',
       'model': 'gpt-5',
       'base-url': 'https://api.openai.com/v1',
-      'api-key': gh('secrets.OCTORUN_API_KEY'),
+      'api-key': gh('secrets.PULLD_API_KEY'),
     })
   })
 
   it('builds a non-interactive setup plan, writes env + workflow files, and never exposes raw secrets in summary text', async () => {
     const envPath = join(tempDir, 'setup-config', 'bridge.env')
-    const workflowPath = join(tempDir, '.github', 'workflows', 'octorun-review.yml')
+    const workflowPath = join(tempDir, '.github', 'workflows', 'pulld-review.yml')
 
     const plan = await runSetupPlan({
       mode: 'bridge',
       relayUrl: 'https://my-relay.workers.dev',
-      repository: 'harlan-zw/octorun',
+      repository: 'harlan-zw/pulld',
       envFilePath: envPath,
       writeEnvFile: true,
       workflowFilePath: workflowPath,
@@ -504,11 +504,11 @@ describe('local CLI agent providers, failover, detection, and setup', () => {
     expect(plan.value.envFilePath).toBe(envPath)
     expect(plan.value.workflowFilePath).toBe(workflowPath)
     expect(plan.value.nextSteps).toContain('codex login')
-    expect(plan.value.nextSteps).toContain('gh variable set OCTORUN_RELAY_URL --body "https://my-relay.workers.dev" --repo harlan-zw/octorun')
-    expect(plan.value.nextSteps.some(step => step.startsWith('gh secret set OCTORUN_CLIENT_TOKEN --repo harlan-zw/octorun'))).toBe(true)
+    expect(plan.value.nextSteps).toContain('gh variable set PULLD_RELAY_URL --body "https://my-relay.workers.dev" --repo harlan-zw/pulld')
+    expect(plan.value.nextSteps.some(step => step.startsWith('gh secret set PULLD_CLIENT_TOKEN --repo harlan-zw/pulld'))).toBe(true)
 
     const writtenEnv = await readFile(envPath, 'utf8')
-    const secretMatch = writtenEnv.match(/OCTORUN_BRIDGE_SECRET='([a-f0-9]+)'/)
+    const secretMatch = writtenEnv.match(/PULLD_BRIDGE_SECRET='([a-f0-9]+)'/)
     expect(secretMatch !== null).toBe(true)
     expect(plan.value.summaryText.includes(secretMatch![1]!)).toBe(false)
 

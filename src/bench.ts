@@ -202,7 +202,7 @@ export function scoreBenchReport(benchCase: BenchCase, report: ReviewReport, lat
 
 /**
  * Executes a full golden pull request benchmark suite against one AgentProvider
- * using the exact Octorun review workflow (without posting to GitHub).
+ * using the exact Pulld review workflow (without posting to GitHub).
  */
 export async function runBenchSuite(options: {
   cases: readonly BenchCase[]
@@ -313,7 +313,7 @@ export async function runBenchSuite(options: {
 /** Formats a benchmark summary into a concise Markdown report table. */
 export function formatBenchMarkdown(summary: BenchSuiteSummary): string {
   const lines = [
-    `# Octorun Benchmark: ${summary.model} (${summary.providerId})`,
+    `# Pulld Benchmark: ${summary.model} (${summary.providerId})`,
     '',
     `- Cases: ${summary.casesRun}`,
     `- Precision: ${(summary.precision * 100).toFixed(1)}% | Recall: ${(summary.recall * 100).toFixed(1)}% | F1: ${(summary.f1 * 100).toFixed(1)}%`,

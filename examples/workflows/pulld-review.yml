@@ -1,15 +1,15 @@
-# Octorun Pull Request Review workflow.
+# Pulld Pull Request Review workflow.
 # Choose one provider mode below and remove the others.
 # See COMPLIANCE.md for provider terms and credential boundaries.
 
-name: Octorun Review
+name: Pulld Review
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: octorun-${{ github.event.pull_request.number }}
+  group: pulld-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 permissions:
@@ -27,19 +27,19 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
-      - name: Run Octorun review
-        uses: harlan-zw/octorun@v0.3.0
+      - name: Run Pulld review
+        uses: harlan-zw/pulld@v0.4.0
         with:
-          # Mode 1: Job-Dispatch relay (default when OCTORUN_RELAY_URL is set).
+          # Mode 1: Job-Dispatch relay (default when PULLD_RELAY_URL is set).
           # Dispatches one verified review job to your local bridge running unmodified CLIs.
-          # Set repository variable OCTORUN_RELAY_URL and secret OCTORUN_CLIENT_TOKEN.
-          relay-url: ${{ vars.OCTORUN_RELAY_URL }}
+          # Set repository variable PULLD_RELAY_URL and secret PULLD_CLIENT_TOKEN.
+          relay-url: ${{ vars.PULLD_RELAY_URL }}
           relay-mode: job
 
-          # Mode 2: Direct BYO API key (leave OCTORUN_RELAY_URL unset).
-          # Set secret OCTORUN_API_KEY. Model defaults to the flagship tier (override via OCTORUN_MODEL_TIER or model-tier).
+          # Mode 2: Direct BYO API key (leave PULLD_RELAY_URL unset).
+          # Set secret PULLD_API_KEY. Model defaults to the flagship tier (override via PULLD_MODEL_TIER or model-tier).
           provider: http
-          api-key: ${{ secrets.OCTORUN_API_KEY }}
+          api-key: ${{ secrets.PULLD_API_KEY }}
 
           # Mode 3: Single-user Claude CLI directly in GitHub Actions.
           # Run `claude setup-token` locally and store the result in secret CLAUDE_CODE_OAUTH_TOKEN.
@@ -49,5 +49,5 @@ jobs:
           proof-mode: node-permission
           github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
-          OCTORUN_CLIENT_TOKEN: ${{ secrets.OCTORUN_CLIENT_TOKEN }}
+          PULLD_CLIENT_TOKEN: ${{ secrets.PULLD_CLIENT_TOKEN }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

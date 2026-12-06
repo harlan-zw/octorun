@@ -1,5 +1,5 @@
 # Example repository configuration for harlan-zw/mdream.
-# Trusted default-branch `.octorun.yaml` enables the Stage 0 PR Gate,
+# Trusted default-branch `.pulld.yaml` enables the Stage 0 PR Gate,
 # Stage 1 Direction check, and Stage 2 bundle-cpu review on runtime code.
 version: 1
 

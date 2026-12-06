@@ -3,7 +3,7 @@ import { parseCliArguments } from '../src/cli-arguments.ts'
 import { parseConfig, resolveSecrets } from '../src/config.ts'
 
 const input = (provider: unknown) => ({ version: 1, github: { appId: '123', privateKeyEnv: 'APP_KEY', webhookSecretEnv: 'HOOK_KEY' }, provider, repositories: [{ id: 7, fullName: 'team/example', installationId: 8 }] })
-const context = { configDir: '/tmp/octorun-config', home: '/tmp/operator', env: {} }
+const context = { configDir: '/tmp/pulld-config', home: '/tmp/operator', env: {} }
 
 it('selects Claude without HTTP credentials and resolves only App authority', () => {
   const result = parseConfig(input({ _tag: 'Claude' }), context)

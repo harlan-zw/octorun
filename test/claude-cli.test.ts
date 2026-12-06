@@ -14,7 +14,7 @@ afterEach(async () => {
 })
 
 async function setup() {
-  const root = await mkdtemp(join(tmpdir(), 'octorun-claude-cli-'))
+  const root = await mkdtemp(join(tmpdir(), 'pulld-claude-cli-'))
   roots.push(root)
   const home = join(root, 'operator')
   await mkdir(home)

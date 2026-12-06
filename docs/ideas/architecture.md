@@ -1,6 +1,6 @@
 # Workflow architecture
 
-Build Octorun around durable workflow runs.
+Build Pulld around durable workflow runs.
 Use adversarial review as the first preset.
 Keep review-specific state outside the generic scheduler.
 

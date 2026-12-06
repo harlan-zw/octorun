@@ -42,7 +42,7 @@ export function normalizeExportManifest(input: unknown, versions: Record<string,
   manifest.devDependencies = devDependencies
   manifest.packageManager = packageManager
   manifest.scripts = { ...object(source.scripts), check: 'pnpm lint && pnpm typecheck && pnpm test:run && pnpm build', export: 'node --experimental-strip-types scripts/export.ts' }
-  manifest.repository = { type: 'git', url: 'git+https://github.com/harlan-zw/octorun.git' }
+  manifest.repository = { type: 'git', url: 'git+https://github.com/harlan-zw/pulld.git' }
   manifest.publishConfig = { access: 'public', provenance: true }
   delete manifest.private
   delete manifest.pnpm
@@ -182,11 +182,11 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node --experimental-strip-types scripts/check-release.ts
       - run: pnpm check
-      - run: pnpm pack --out octorun.tgz
-      - run: npm publish octorun.tgz --provenance --access public
+      - run: pnpm pack --out pulld.tgz
+      - run: npm publish pulld.tgz --provenance --access public
 `
 
-export async function exportOctorun(options: { destination: string, sourceDirectory?: string }): Promise<Result<{ destination: string, files: number, manifest: Record<string, unknown> }>> {
+export async function exportPulld(options: { destination: string, sourceDirectory?: string }): Promise<Result<{ destination: string, files: number, manifest: Record<string, unknown> }>> {
   const source = await realpath(options.sourceDirectory ?? fileURLToPath(new URL('../', import.meta.url)))
   const workspace = await workspaceRoot(source)
   const target = resolveExportDestination(workspace, source, options.destination)
@@ -297,7 +297,7 @@ export async function exportOctorun(options: { destination: string, sourceDirect
   }
   const readme = await optionalFile(join(canonical.value, 'README.md'))
   if (readme !== null)
-    await writeFile(join(canonical.value, 'README.md'), readme.replaceAll('pnpm --filter octorun ', 'pnpm ').replaceAll(`pnpm --filter ${String(manifest.value.name)} `, 'pnpm '))
+    await writeFile(join(canonical.value, 'README.md'), readme.replaceAll('pnpm --filter pulld ', 'pnpm ').replaceAll(`pnpm --filter ${String(manifest.value.name)} `, 'pnpm '))
   const glossary = await optionalFile(join(canonical.value, 'GLOSSARY.md'))
   if (glossary !== null)
     await writeFile(join(canonical.value, 'GLOSSARY.md'), glossary.replaceAll('](../harlan-github-agent/GLOSSARY.md)', '](https://github.com/harlan-zw/harlan-agent-kit/blob/main/packages/harlan-github-agent/GLOSSARY.md)'))
@@ -318,7 +318,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exitCode = 1
   }
   else {
-    const result = await exportOctorun({ destination, ...(sourceDirectory ? { sourceDirectory } : {}) })
+    const result = await exportPulld({ destination, ...(sourceDirectory ? { sourceDirectory } : {}) })
     process.stdout.write(`${JSON.stringify(result)}\n`)
     if (result._tag === 'Err')
       process.exitCode = 1

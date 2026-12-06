@@ -88,7 +88,7 @@ export function resolvePaths(options: { env?: NodeJS.ProcessEnv, home?: string }
   const stateHome = env.XDG_STATE_HOME || join(home, '.local', 'state')
   if (!isAbsolute(home) || !isAbsolute(configHome) || !isAbsolute(stateHome))
     throw new Error('Home and XDG paths must be absolute.')
-  return { configPath: join(configHome, 'octorun', 'config.yaml'), stateDir: join(stateHome, 'octorun') }
+  return { configPath: join(configHome, 'pulld', 'config.yaml'), stateDir: join(stateHome, 'pulld') }
 }
 
 function parseSource(value: unknown): Result<WorkflowSource> {
@@ -289,7 +289,7 @@ export function parseConfig(input: unknown, context: ConfigContext): Result<Oper
     return provider
   const host = input.host ?? '127.0.0.1'
   const port = input.port ?? 3333
-  const handle = input.handle ?? 'octorun'
+  const handle = input.handle ?? 'pulld'
   const pollIntervalMs = input.pollIntervalMs ?? 60000
   if (!text(host) || /[\s/\\]/.test(host) || !integer(port, 0, 65535))
     return invalid('host and port must identify a valid HTTP address.')
@@ -341,7 +341,7 @@ export async function readConfig(options: { path?: string, env?: NodeJS.ProcessE
   const path = options.path ?? resolvePaths(options).configPath
   const contents = await readFile(path, 'utf8').then(ok).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT')
-      return invalid('Configuration was not found. Run octorun init with your App and repository IDs.')
+      return invalid('Configuration was not found. Run pulld init with your App and repository IDs.')
     throw error
   })
   if (contents._tag === 'Err')
@@ -365,7 +365,7 @@ export function resolveSecrets(config: OperatorConfig, env: NodeJS.ProcessEnv = 
     references.push(config.github.webhookSecretEnv)
   for (const name of references) {
     if (!env[name]?.trim())
-      return invalid(`Set ${name} before starting Octorun.`)
+      return invalid(`Set ${name} before starting Pulld.`)
   }
   const webhookSecret = env[config.github.webhookSecretEnv]?.trim() || null
   if (webhookSecret !== null && webhookSecret.length < 16)
@@ -383,24 +383,24 @@ export async function initConfig(options: { path: string, repository: string, id
     return invalid('Configuration already exists. Choose another --output path.')
   const raw = {
     version: 1,
-    github: { appId: options.appId, privateKeyEnv: 'OCTORUN_GITHUB_PRIVATE_KEY', webhookSecretEnv: 'OCTORUN_WEBHOOK_SECRET' },
+    github: { appId: options.appId, privateKeyEnv: 'PULLD_GITHUB_PRIVATE_KEY', webhookSecretEnv: 'PULLD_WEBHOOK_SECRET' },
     provider: options.provider._tag === 'Claude' || options.provider._tag === 'Acp'
       ? options.provider
-      : { _tag: 'OpenAICompatible', baseUrl: options.provider.baseUrl ?? 'https://api.openai.com/v1', model: options.provider.model, apiKeyEnv: 'OCTORUN_API_KEY' },
+      : { _tag: 'OpenAICompatible', baseUrl: options.provider.baseUrl ?? 'https://api.openai.com/v1', model: options.provider.model, apiKeyEnv: 'PULLD_API_KEY' },
     repositories: [{ id: options.identity._tag === 'Explicit' ? options.identity.repositoryId : 1, fullName: options.repository, installationId: options.identity._tag === 'Explicit' ? options.identity.installationId : 1 }],
   }
   const parsed = parseConfig(raw, { configDir: dirname(resolve(options.path)) })
   if (parsed._tag === 'Err')
     return parsed
   if (options.identity._tag === 'Discover') {
-    const privateKey = (dependencies.env ?? process.env).OCTORUN_GITHUB_PRIVATE_KEY
+    const privateKey = (dependencies.env ?? process.env).PULLD_GITHUB_PRIVATE_KEY
     if (!privateKey?.trim())
-      return invalid('Set OCTORUN_GITHUB_PRIVATE_KEY before discovering repository IDs. For offline setup, provide both numeric IDs.')
-    const key = await Promise.resolve().then(() => createPrivateKey(privateKey)).then(ok).catch(() => invalid('GitHub App authentication failed. Check --app-id and OCTORUN_GITHUB_PRIVATE_KEY.'))
+      return invalid('Set PULLD_GITHUB_PRIVATE_KEY before discovering repository IDs. For offline setup, provide both numeric IDs.')
+    const key = await Promise.resolve().then(() => createPrivateKey(privateKey)).then(ok).catch(() => invalid('GitHub App authentication failed. Check --app-id and PULLD_GITHUB_PRIVATE_KEY.'))
     if (key._tag === 'Err')
       return key
     if (key.value.asymmetricKeyType !== 'rsa')
-      return invalid('GitHub App authentication needs an RSA private key. Check OCTORUN_GITHUB_PRIVATE_KEY.')
+      return invalid('GitHub App authentication needs an RSA private key. Check PULLD_GITHUB_PRIVATE_KEY.')
     const fetch = dependencies.fetch ?? globalThis.fetch
     const auth = createGitHubAppAuth({ appId: Number(options.appId), privateKey, fetch })
     const identity = await auth.identity()
@@ -410,7 +410,7 @@ export async function initConfig(options: { path: string, repository: string, id
     if (discovered._tag === 'Err')
       return discovered
     if (discovered.value.archived)
-      return invalid('This repository is archived. Choose an active repository before running Octorun.')
+      return invalid('This repository is archived. Choose an active repository before running Pulld.')
     raw.repositories = [{ id: discovered.value.ref.id, fullName: discovered.value.ref.fullName, installationId: discovered.value.ref.installationId }]
   }
   await mkdir(dirname(resolve(options.path)), { recursive: true, mode: 0o700 })

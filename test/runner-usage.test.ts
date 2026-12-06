@@ -94,7 +94,7 @@ describe('durable usage reservations', () => {
   })
 
   it('keeps a reservation after SIGKILL before a provider response', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-killed-reservation-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-killed-reservation-'))
     await (async () => {
       const path = join(directory, 'state.sqlite')
       const child = fork(new URL('./fixtures/runner-usage-crash.ts', import.meta.url), [path], { execArgv: ['--experimental-strip-types'], silent: true })
@@ -175,7 +175,7 @@ describe('durable usage reservations', () => {
   })
 
   it('retains an interrupted call charge across restart and rejects a retry beyond the remaining budget', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'octorun-reservations-'))
+    const directory = await mkdtemp(join(tmpdir(), 'pulld-reservations-'))
     await (async () => {
       const path = join(directory, 'state.sqlite')
       let reserved: (() => void) | undefined

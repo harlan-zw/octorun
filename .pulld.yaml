@@ -1,4 +1,4 @@
-# Octorun pull request review configuration for harlan-zw/octorun.
+# Pulld pull request review configuration for harlan-zw/pulld.
 # Enables Stage 0 PR Gate, live Stage 1 Direction scoring, and live Stage 2
 # runtime bundle/CPU and SQLite/Durable Object query checks.
 version: 1

@@ -32,11 +32,11 @@ Each selected file uses its current pull request patch, including unchanged hunk
 Files unchanged since the previous review do not enter the new agent requests.
 Their actionable findings remain in the result without another inline comment.
 
-Octorun checks commit ancestry before reusing coverage.
+Pulld checks commit ancestry before reusing coverage.
 The previous review must match the base commit, workflow, configuration, and task versions.
 A changed provider configuration also requires a full review.
 The newest incomplete review prevents reuse of an older complete review.
-If a workflow contains multiple `review.snapshot` or `review.verify` tasks, Octorun uses full reviews.
+If a workflow contains multiple `review.snapshot` or `review.verify` tasks, Pulld uses full reviews.
 
 | Condition | Review scope |
 | --- | --- |
@@ -44,17 +44,17 @@ If a workflow contains multiple `review.snapshot` or `review.verify` tasks, Octo
 | Same reviewed commit or an empty change | Keep previous findings without an agent request |
 | Rewritten history, changed base, or unavailable comparison | Full pull request |
 | Incomplete previous coverage or capped comparison | Full pull request |
-| `@octorun review full` | Full pull request, without inherited findings |
+| `@pulld review full` | Full pull request, without inherited findings |
 
-Use your configured handle instead of `@octorun`.
+Use your configured handle instead of `@pulld`.
 An explicit full review can become the baseline for later incremental reviews.
 The overview identifies the scope and reviewed commit.
 Changed files are reviewed again, so a fixed finding disappears when the review no longer confirms it.
-If the defect returns later, Octorun can publish it again.
+If the defect returns later, Pulld can publish it again.
 Incomplete patches retain uncertain earlier findings and mark coverage incomplete.
 
 GitHub caps comparison file lists at 300 files.
-Octorun conservatively uses a full review when that list reaches the cap.
+Pulld conservatively uses a full review when that list reaches the cap.
 See [GitHub's comparison contract](https://docs.github.com/en/rest/commits/commits#compare-two-commits).
 
 For custom hosts, `SnapshotReader.read` supplies the full current pull request snapshot.
@@ -71,10 +71,10 @@ Set a repository workflow source:
 ```yaml
 workflowSource:
   _tag: Repository
-  path: .github/octorun.yaml
+  path: .github/pulld.yaml
 ```
 
-Octorun reads this file from the repository's trusted default branch.
+Pulld reads this file from the repository's trusted default branch.
 It records the source revision and definition digest on the run.
 A pull request cannot change its own effective workflow by modifying that file.
 The file contains data, with no JavaScript imports or executable configuration.
@@ -117,18 +117,18 @@ workflows:
 
 By default, `changes.summarize` writes a short summary for a reviewer.
 To use your own writing brief, set `instructions` beside `changes`, up to 8,000 characters.
-Octorun still applies its untrusted data rule and reports incomplete coverage.
+Pulld still applies its untrusted data rule and reports incomplete coverage.
 
 Operator-owned definitions use `_tag: Inline` with a `definitions` list in the same format.
 Use `maxCostUsd: null` with the HTTP provider, which cannot establish the next request's price before sending it.
 Token and duration budgets still apply.
-Run `octorun validate` after changing operator configuration.
-Run `octorun plan --repository owner/repository --pr 7` to inspect selected workflows before execution.
+Run `pulld validate` after changing operator configuration.
+Run `pulld plan --repository owner/repository --pr 7` to inspect selected workflows before execution.
 For the summary workflow above, select its ID explicitly:
 
 ```bash
-octorun plan --repository owner/repository --pr 7 --workflow change-summary
-octorun run --repository owner/repository --pr 7 --workflow change-summary
+pulld plan --repository owner/repository --pr 7 --workflow change-summary
+pulld run --repository owner/repository --pr 7 --workflow change-summary
 ```
 
 The preview pins the current head and base revisions and checks registered tasks against repository policy.
@@ -146,8 +146,8 @@ The [complete custom task example](../../examples/custom-task.ts) runs in memory
 In a separate directory, install the package locally and run its example:
 
 ```bash
-pnpm add /tmp/octorun.tgz
-cp node_modules/@harlan-zw/octorun/examples/custom-task.ts ./custom-task.ts
+pnpm add /tmp/pulld.tgz
+cp node_modules/pulld/examples/custom-task.ts ./custom-task.ts
 node --experimental-strip-types custom-task.ts
 ```
 
@@ -155,8 +155,8 @@ It prints the `Succeeded` run state and the task's repository and target output.
 The smaller snippet below shows the registration contract.
 
 ```ts
-import type { TaskType } from '@harlan-zw/octorun'
-import { createRunner, openStore, parseJsonValue } from '@harlan-zw/octorun'
+import type { TaskType } from 'pulld'
+import { createRunner, openStore, parseJsonValue } from 'pulld'
 
 const describeTarget: TaskType = {
   id: 'example.describe-target',
@@ -173,7 +173,7 @@ const describeTarget: TaskType = {
   }),
 }
 
-const store = openStore({ path: '/srv/my-octorun/state.sqlite' })
+const store = openStore({ path: '/srv/my-pulld/state.sqlite' })
 const runner = createRunner({ store, taskTypes: [describeTarget] })
 // Supply parsed events, workflows, configuration sources, and repository policy through runner.ingest().
 // Call runner.tick() to process admitted tasks. Close the runner and store when your host stops.
@@ -198,7 +198,7 @@ For an attempt with reservations, the runtime uses its ledger instead of the tas
 A timeout or crash keeps unknown usage charged at the reserved ceiling.
 
 Use `context.publish(key, effect)` for durable GitHub writes.
-Octorun records the desired comment, review, reply, or check before dispatch.
+Pulld records the desired comment, review, reply, or check before dispatch.
 An unknown result must be reconciled against GitHub before another write.
 External effects cannot share a database transaction with SQLite.
 The runtime preserves identities and reconciles uncertain results to resist duplicates.

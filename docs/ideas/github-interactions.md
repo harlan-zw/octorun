@@ -11,7 +11,7 @@ It separates informational commands, fixes, and ongoing Autofix.
 Its walkthrough sections and review noise are configurable.
 Sources: [commands](https://docs.coderabbit.ai/reference/review-commands), [review controls](https://docs.coderabbit.ai/guides/commands), [walkthroughs](https://docs.coderabbit.ai/pr-reviews/walkthroughs), [configuration](https://docs.coderabbit.ai/reference/configuration).
 
-Adopt these interaction patterns for Octorun.
+Adopt these interaction patterns for Pulld.
 Keep the workflow name, result, and next action clear.
 Do not turn the first release into a copy of every CodeRabbit feature.
 

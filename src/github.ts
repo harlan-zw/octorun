@@ -108,7 +108,7 @@ export function createGitHubClient(options: { auth: GitHubAppAuth, fetch?: typeo
       const credential = await options.auth.token(repository, access, requestOptions.signal)
       if (credential._tag === 'Err')
         return credential
-      const response = await Promise.resolve().then(() => fetch(`${base}${path}`, { method: requestOptions.method ?? 'GET', headers: { 'authorization': `Bearer ${credential.value.token}`, 'accept': 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'octorun', 'x-github-api-version': '2022-11-28' }, ...(requestOptions.body === undefined ? {} : { body: JSON.stringify(requestOptions.body) }), signal: requestOptions.signal ? AbortSignal.any([requestOptions.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), redirect: 'error' })).then(ok).catch(() => err(githubTransportFailure(requestOptions.signal)))
+      const response = await Promise.resolve().then(() => fetch(`${base}${path}`, { method: requestOptions.method ?? 'GET', headers: { 'authorization': `Bearer ${credential.value.token}`, 'accept': 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'pulld', 'x-github-api-version': '2022-11-28' }, ...(requestOptions.body === undefined ? {} : { body: JSON.stringify(requestOptions.body) }), signal: requestOptions.signal ? AbortSignal.any([requestOptions.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), redirect: 'error' })).then(ok).catch(() => err(githubTransportFailure(requestOptions.signal)))
       if (response._tag === 'Err')
         return response
       if (!response.value.ok) {
@@ -143,7 +143,7 @@ export function createGitHubClient(options: { auth: GitHubAppAuth, fetch?: typeo
           'authorization': `Bearer ${credential.value.token}`,
           'accept': 'application/vnd.github+json',
           'content-type': 'application/json',
-          'user-agent': 'octorun',
+          'user-agent': 'pulld',
         },
         body: JSON.stringify(payload),
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
