@@ -325,9 +325,9 @@ describe('cloudflare relay GitHub Actions OIDC authentication', () => {
     // Fork-exposed pull_request_target is ALWAYS untrusted, even for trusted actors
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'pull_request_target', actor: 'harlan-zw', headRef: 'fix/bug', ref: 'refs/heads/main' }, policyWithTrustedActors)).toBe('untrusted')
 
-    // workflow_run is trusted ONLY for same-repo branch refs (refs/heads/*) with a trusted actor and no fork markers
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main', repositoryId: '123', headRepositoryId: '123' }, policyWithTrustedActors)).toBe('trusted')
-    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/feat/ci' }, policyWithTrustedActors)).toBe('trusted')
+    // workflow_run stays strictly untrusted because GitHub OIDC lacks verified workflow_run.head_repository provenance
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main', repositoryId: '123', headRepositoryId: '123' }, policyWithTrustedActors)).toBe('untrusted')
+    expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/feat/ci' }, policyWithTrustedActors)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw' }, policyWithTrustedActors)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/pull/12/merge' }, policyWithTrustedActors)).toBe('untrusted')
     expect(deriveMaxTrustTier({ ...baseIdentity, eventName: 'workflow_run', actor: 'harlan-zw', ref: 'refs/heads/main', subject: 'repo:harlan-zw/pulld:pull_request' }, policyWithTrustedActors)).toBe('untrusted')

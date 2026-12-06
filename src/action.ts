@@ -941,6 +941,21 @@ async function findBotOverviewComment(
   return ok(null)
 }
 
+function isTrustedCommentAuthor(eventPayload: JsonObject | undefined, ownerLogin: string): boolean {
+  if (!eventPayload)
+    return false
+  const comment = githubObject(eventPayload.comment)
+  if (comment && isTrustedMaintainerAuthor(comment))
+    return true
+  const sender = githubObject(eventPayload.sender)
+  const senderLogin = typeof sender?.login === 'string' ? sender.login.trim() : undefined
+  if (senderLogin && senderLogin.toLowerCase() === ownerLogin.toLowerCase())
+    return true
+  if (sender && isTrustedMaintainerAuthor(sender))
+    return true
+  return false
+}
+
 async function isTrustedCheckboxEditor(
   eventPayload: JsonObject,
   ownerLogin: string,
@@ -958,6 +973,8 @@ async function isTrustedCheckboxEditor(
     return true
   if (sender && isTrustedMaintainerAuthor(sender))
     return true
+  if (sender && typeof sender.author_association === 'string')
+    return false
   if (comment && isTrustedMaintainerAuthor(comment) && (!senderLogin || (commentUserLogin !== undefined && commentUserLogin.toLowerCase() === senderLogin.toLowerCase())))
     return true
   if (senderLogin && hasGitHubAuth) {
@@ -1219,6 +1236,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (parsedCommand._tag === 'Ignored')
         return returnNeutralNoOp('No @pulld command found in comment. Exiting neutrally.')
 
+      if (!isTrustedCommentAuthor(eventPayload, parsedRepo.value.owner))
+        return returnNeutralNoOp('Ignoring @pulld command from non-maintainer actor. Exiting neutrally.')
+
       if (parsedCommand._tag === 'Unknown') {
         if (parsedCommand.text.trim().toLowerCase() === 'repair') {
           const defaults = resolveZeroTouchDefaults({
@@ -1320,6 +1340,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     }
   }
   else if (normalizedEventName && ZERO_TOUCH_EVENTS.has(normalizedEventName) && (effectivePrompt.length === 0 || resolvedOutputs === undefined)) {
+    if (normalizedEventName === 'pull_request_review_comment' && effectivePrompt.length === 0) {
+      if (!isTrustedCommentAuthor(eventPayload, parsedRepo.value.owner))
+        return returnNeutralNoOp('Ignoring pull request review comment from non-maintainer actor. Exiting neutrally.')
+    }
     const labelObj = githubObject(eventPayload?.label)
     const labelName = typeof labelObj?.name === 'string' ? labelObj.name : undefined
     const defaults = resolveZeroTouchDefaults({
@@ -2276,7 +2300,7 @@ export async function runActionFromEnv(
   const eventPayload = overrides.eventPayload ?? await readEventPayload(env.GITHUB_EVENT_PATH)
   const eventMeta = extractEventMetadata(eventPayload)
   const eventName = overrides.eventName ?? (env.GITHUB_EVENT_NAME?.trim() || undefined)
-  const headSha = overrides.headSha ?? eventMeta.headSha ?? env.GITHUB_SHA ?? ''
+  const headSha = overrides.headSha ?? (env.INPUT_HEAD_SHA?.trim() || env.PULLD_HEAD_SHA?.trim() || eventMeta.headSha || env.GITHUB_SHA?.trim() || '')
   if (!headSha.trim())
     return err({ _tag: 'Configuration', message: 'GITHUB_SHA is required.' })
 
@@ -2347,7 +2371,7 @@ export async function runActionFromEnv(
     })
   }
 
-  const baseRef = overrides.baseRef ?? env.GITHUB_BASE_REF ?? eventMeta.baseRef
+  const baseRef = overrides.baseRef ?? (env.INPUT_BASE_REF?.trim() || env.PULLD_BASE_REF?.trim() || env.GITHUB_BASE_REF?.trim() || eventMeta.baseRef)
   const workspaceDir = overrides.workspaceDir ?? env.GITHUB_WORKSPACE ?? process.cwd()
   const skipSnapshot = overrides.skipSnapshot ?? (env.INPUT_SKIP_SNAPSHOT === 'true')
   const verifyCommand = overrides.verifyCommand ?? (env.INPUT_VERIFY?.trim() || undefined)

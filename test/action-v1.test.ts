@@ -1533,7 +1533,7 @@ describe('pulld action v1', () => {
       body: { status: 'completed', conclusion: 'success' },
     })
 
-    // Verify pull_request_review_comment infers review_comment trigger and reply_review_comment output
+    // Verify pull_request_review_comment infers review_comment trigger and reply_review_comment output for maintainers
     submittedJob = null
     const rcRes = await runAction({
       relayUrl: 'https://relay.pulld.dev',
@@ -1543,7 +1543,8 @@ describe('pulld action v1', () => {
       eventPayload: {
         action: 'created',
         pull_request: { number: 55 },
-        comment: { id: 888, path: 'src/index.ts', line: 10, body: 'Why export this?', user: { login: 'harlan-zw' } },
+        sender: { login: 'harlan-zw' },
+        comment: { id: 888, path: 'src/index.ts', line: 10, body: 'Why export this?', author_association: 'OWNER', user: { login: 'harlan-zw' } },
       },
       skipSnapshot: true,
       relayToken: 'static-client-token',
@@ -1579,5 +1580,169 @@ describe('pulld action v1', () => {
     expect(summaryMd).toContain('Review reply #321 on PR #55 (comment #888)')
     expect(summaryMd).toContain('Auto-merge on PR #55 (`SQUASH`, enabled)')
     expect(summaryMd).toContain('Patch pushed to PR #55 on `feat/fix`')
+  })
+
+  it('rejects untrusted external commenters on @pulld commands and pull_request_review_comment with zero GitHub or relay calls', async () => {
+    const fetchFn = vi.fn(async () => new Response('{}', { status: 500 })) as unknown as typeof globalThis.fetch
+
+    // 1. External non-maintainer invoking @pulld repair -> neutral no_op, 0 calls
+    const repairRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'created',
+        issue: { number: 52, pull_request: {} },
+        sender: { login: 'external-attacker' },
+        comment: { id: 201, body: '@pulld repair', author_association: 'NONE', user: { login: 'external-attacker' } },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(repairRes._tag).toBe('Ok')
+    if (repairRes._tag === 'Ok') {
+      expect(repairRes.value.status).toBe('neutral')
+      expect(repairRes.value.neutralReason).toBe('no_op')
+      expect(repairRes.value.shouldFail).toBe(false)
+    }
+
+    // 2. External non-maintainer invoking @pulld help -> neutral no_op, 0 GitHub writes or relay calls
+    const helpRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'issue_comment',
+      eventPayload: {
+        action: 'created',
+        issue: { number: 52, pull_request: {} },
+        sender: { login: 'external-attacker' },
+        comment: { id: 202, body: '@pulld help', author_association: 'FIRST_TIME_CONTRIBUTOR', user: { login: 'external-attacker' } },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(helpRes._tag).toBe('Ok')
+    if (helpRes._tag === 'Ok') {
+      expect(helpRes.value.status).toBe('neutral')
+      expect(helpRes.value.neutralReason).toBe('no_op')
+    }
+
+    // 3. External non-maintainer posting inline pull_request_review_comment -> neutral no_op, 0 calls
+    const reviewCommentRes = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'pull_request_review_comment',
+      eventPayload: {
+        action: 'created',
+        pull_request: { number: 52 },
+        sender: { login: 'external-attacker' },
+        comment: { id: 203, path: 'src/action.ts', line: 10, body: 'Explain this secret', author_association: 'NONE', user: { login: 'external-attacker' } },
+      },
+      skipSnapshot: true,
+      githubToken: 'ghs_test_token',
+      relayToken: 'static-client-token',
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(reviewCommentRes._tag).toBe('Ok')
+    if (reviewCommentRes._tag === 'Ok') {
+      expect(reviewCommentRes.value.status).toBe('neutral')
+      expect(reviewCommentRes.value.neutralReason).toBe('no_op')
+    }
+
+    expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('falls through empty GITHUB_BASE_REF to eventMeta.baseRef and honors PULLD_HEAD_SHA / PULLD_BASE_REF overrides', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-action-baseref-'))
+    tempDirs.push(wsDir)
+
+    const prEventPath = join(wsDir, 'pr-event.json')
+    await writeFile(prEventPath, JSON.stringify({
+      action: 'opened',
+      pull_request: {
+        number: 60,
+        head: { sha: '1111111222222233333334444444555555566666', repo: { full_name: 'harlan-zw/pulld' } },
+        base: { ref: 'release/v1' },
+      },
+      repository: { full_name: 'harlan-zw/pulld' },
+    }), 'utf8')
+
+    const captured: { job: Record<string, unknown> | null } = { job: null }
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/v1/jobs') && init?.method === 'POST') {
+        captured.job = JSON.parse(String(init.body)) as Record<string, unknown>
+        return new Response(JSON.stringify({ message: 'offline' }), { status: 503 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    // Empty GITHUB_BASE_REF="" must fall through to eventMeta.baseRef ("release/v1")
+    const res1 = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      GITHUB_BASE_REF: '',
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: prEventPath,
+      GITHUB_WORKSPACE: wsDir,
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(res1._tag).toBe('Ok')
+    expect(captured.job).toMatchObject({
+      repo: {
+        baseRef: 'release/v1',
+        headSha: '1111111222222233333334444444555555566666',
+      },
+    })
+
+    // PULLD_HEAD_SHA and PULLD_BASE_REF override default branch GITHUB_SHA on issue_comment
+    const commentEventPath = join(wsDir, 'comment-event.json')
+    await writeFile(commentEventPath, JSON.stringify({
+      action: 'created',
+      issue: { number: 60, pull_request: {} },
+      sender: { login: 'harlan-zw' },
+      comment: { id: 301, body: '@pulld review', author_association: 'OWNER' },
+    }), 'utf8')
+
+    captured.job = null
+    const res2 = await runActionFromEnv({
+      INPUT_RELAY_URL: 'https://relay.pulld.dev',
+      GITHUB_REPOSITORY: 'harlan-zw/pulld',
+      GITHUB_SHA: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      GITHUB_BASE_REF: '',
+      PULLD_HEAD_SHA: '9999999888888877777776666666555555544444',
+      PULLD_BASE_REF: 'main',
+      GITHUB_EVENT_NAME: 'issue_comment',
+      GITHUB_EVENT_PATH: commentEventPath,
+      GITHUB_WORKSPACE: wsDir,
+      INPUT_SKIP_SNAPSHOT: 'true',
+      PULLD_CLIENT_TOKEN: 'static-client-token',
+    }, {
+      fetch: fetchFn,
+      onLog: () => {},
+    })
+    expect(res2._tag).toBe('Ok')
+    expect(captured.job).toMatchObject({
+      trigger: 'pr_review',
+      repo: {
+        prNumber: 60,
+        headSha: '9999999888888877777776666666555555544444',
+        baseRef: 'main',
+      },
+    })
   })
 })

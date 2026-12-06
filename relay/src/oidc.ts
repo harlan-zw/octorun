@@ -145,8 +145,9 @@ export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcP
   if (eventName === 'schedule')
     return 'trusted'
 
-  // Fork-exposed pull_request_target must never escalate to trusted via OIDC claims alone.
-  if (eventName === 'pull_request_target')
+  // Fork-exposed pull_request_target and workflow_run must never escalate to trusted via OIDC claims alone
+  // because GitHub's OIDC JWT does not carry a verified workflow_run.head_repository claim for fork provenance.
+  if (eventName === 'pull_request_target' || eventName === 'workflow_run')
     return 'untrusted'
 
   const actor = identity.actor?.trim().toLowerCase()
@@ -156,18 +157,6 @@ export function deriveMaxTrustTier(identity: VerifiedOidcIdentity, policy: OidcP
     return actor !== undefined && isAllowedTrustedActor(actor, policy)
       ? 'trusted'
       : 'untrusted'
-  }
-
-  if (eventName === 'workflow_run') {
-    if (!actor || policy.allowedTrustedActors.length === 0 || !isAllowedTrustedActor(actor, policy))
-      return 'untrusted'
-    if (!identity.ref || !identity.ref.startsWith('refs/heads/'))
-      return 'untrusted'
-    if (identity.subject.toLowerCase().includes(':pull_request'))
-      return 'untrusted'
-    if (isForkIdentity(identity))
-      return 'untrusted'
-    return 'trusted'
   }
 
   if (eventName === 'issues' || eventName === 'issue_comment' || eventName === 'pull_request_review_comment') {
