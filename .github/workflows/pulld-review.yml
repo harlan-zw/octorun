@@ -3,35 +3,20 @@ name: Pulld Review
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-
-concurrency:
-  group: pulld-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened, labeled]
 
 permissions:
-  contents: read
+  id-token: write
+  contents: write
   pull-requests: write
   issues: write
-  id-token: write
 
 jobs:
   review:
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout pull request
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Run Pulld review
-        uses: ./
-        with:
-          relay-url: ${{ vars.PULLD_RELAY_URL }}
-          prompt: Review this pull request diff for correctness, security issues, and regressions. Emit structured post_review findings with severity and confidence (and optional worth 0 to 5).
-          allowed-outputs: post_review,comment
-          trust-tier: trusted
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
+    uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0

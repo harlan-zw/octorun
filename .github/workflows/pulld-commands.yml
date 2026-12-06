@@ -17,21 +17,4 @@ permissions:
 jobs:
   command:
     if: github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open' && github.event.label.name == 'pulld:review' && github.event.sender.type == 'User'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout default branch action
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Run fork-safe Pulld review
-        uses: ./
-        with:
-          relay-url: ${{ vars.PULLD_RELAY_URL }}
-          prompt: Review this pull request diff for correctness, security issues, and regressions. Emit structured post_review findings with severity and confidence (and optional worth 0 to 5).
-          allowed-outputs: post_review,comment
-          trust-tier: untrusted
-          skip-snapshot: 'true'
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+    uses: harlan-zw/pulld/.github/workflows/run-fork-review.yml@v0
