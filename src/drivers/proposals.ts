@@ -9,6 +9,7 @@ const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
   propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<unified diff>","branchName":"<optional>","draft":false,"targetPrNumber":<optional int>}',
   create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
+  upsert_issue: '{"type":"upsert_issue","stateKey":"<key>","title":"<title>","body":"<markdown>","state":"open"|"closed","labels":["<label>"]}',
 }
 
 export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): string {

@@ -21,16 +21,25 @@ import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { createGitHubAppAuth, parseRepositoryName } from './github-auth.ts'
+import {
+  createGitHubAppAuth,
+  githubHttpFailure,
+  githubId,
+  githubObject,
+  githubTransportFailure,
+  parseRepositoryName,
+  readGitHubJson,
+} from './github-auth.ts'
 import {
   clampAllowedOutputsForTrustTier,
+  isValidStateKey,
   MAX_VERIFY_OUTPUT_CHARS,
   VALID_BACKENDS,
   VALID_SAFE_OUTPUTS,
   VALID_TRIGGERS,
   VALID_TRUST_TIERS,
 } from './protocol.ts'
-import { createSafeOutputsPublisher, validateProposalPolicy } from './publisher.ts'
+import { createSafeOutputsPublisher, formatStateMarker, validateProposalPolicy } from './publisher.ts'
 import { truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
@@ -80,6 +89,8 @@ export interface RunActionOptions {
   timeoutSec?: number
   maxTurns?: number
   waitForDaemonSec?: number
+  priority?: number
+  stateKey?: string
   idempotencyKey?: string
   metadata?: JsonObject
   dryRun?: boolean
@@ -116,6 +127,188 @@ export interface ActionRunResult {
   proposals: SafeOutputProposal[]
   published: PublishedOutput[]
   shouldFail: boolean
+}
+
+export interface LoadStateIssueOptions {
+  repository: string
+  stateKey: string
+  token?: string
+  appAuth?: GitHubAppAuth
+  githubApiUrl?: string
+  fetch?: typeof globalThis.fetch
+  signal?: AbortSignal
+}
+
+export interface StateIssueComment {
+  id: number
+  author: string
+  authorAssociation: string
+  createdAt: string
+  body: string
+}
+
+export interface StateIssueContext {
+  stateKey: string
+  number: number
+  title: string
+  state: 'open'
+  url: string
+  updatedAt: string
+  labels: string[]
+  body: string
+  comments: StateIssueComment[]
+}
+
+function toStateIssueJson(stateIssue: StateIssueContext): JsonObject {
+  return {
+    stateKey: stateIssue.stateKey,
+    number: stateIssue.number,
+    title: stateIssue.title,
+    state: stateIssue.state,
+    url: stateIssue.url,
+    updatedAt: stateIssue.updatedAt,
+    labels: [...stateIssue.labels],
+    body: stateIssue.body,
+    comments: stateIssue.comments.map(comment => ({
+      id: comment.id,
+      author: comment.author,
+      authorAssociation: comment.authorAssociation,
+      createdAt: comment.createdAt,
+      body: comment.body,
+    })),
+  }
+}
+
+const MAX_STATE_ISSUE_BODY_CHARS = 12_000
+const MAX_STATE_COMMENT_BODY_CHARS = 2_000
+const MAX_STATE_COMMENTS = 20
+
+export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Result<StateIssueContext | null, TaskFailure>> {
+  const parsedRepo = parseRepositoryName(options.repository)
+  if (parsedRepo._tag === 'Err')
+    return parsedRepo
+  if (!isValidStateKey(options.stateKey))
+    return err({ _tag: 'Configuration', message: `Invalid stateKey: "${options.stateKey}".` })
+
+  let authToken: string | undefined
+  if (options.appAuth) {
+    const credential = await options.appAuth.token(options.repository, 'comment', options.signal)
+    if (credential._tag === 'Err')
+      return credential
+    authToken = credential.value.token
+  }
+  else if (options.token && options.token.trim().length > 0) {
+    authToken = options.token.trim()
+  }
+  if (!authToken)
+    return ok(null)
+
+  const fetchFn = options.fetch ?? globalThis.fetch
+  const apiBase = (options.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
+  const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
+
+  const githubGet = async (path: string): Promise<Result<unknown, TaskFailure>> => {
+    const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${path}`, {
+      method: 'GET',
+      headers: {
+        'authorization': `Bearer ${authToken}`,
+        'accept': 'application/vnd.github+json',
+        'user-agent': 'pulld',
+        'x-github-api-version': '2022-11-28',
+      },
+      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+      redirect: 'error',
+    })).then(ok, () => err<TaskFailure>(githubTransportFailure(options.signal)))
+
+    if (response._tag === 'Err')
+      return response
+    if (!response.value.ok) {
+      const failure = githubHttpFailure(response.value, Date.now())
+      await response.value.body?.cancel().catch(() => {
+        // Response already failed with an HTTP status; cancel errors cannot change the failure.
+      })
+      return err(failure)
+    }
+    return readGitHubJson(response.value, undefined, options.signal)
+  }
+
+  const stateMarker = formatStateMarker(options.stateKey)
+  const listed = await githubGet(`${repoPath}/issues?state=open&per_page=100`)
+  if (listed._tag === 'Err')
+    return listed
+
+  const existing = Array.isArray(listed.value)
+    ? listed.value
+        .map(githubObject)
+        .find(item => item !== null && !('pull_request' in item) && githubId(item.number) && typeof item.body === 'string' && item.body.includes(stateMarker))
+    : undefined
+
+  if (!existing || !githubId(existing.number))
+    return ok(null)
+
+  const commentsRes = await githubGet(`${repoPath}/issues/${existing.number}/comments?per_page=100`)
+  if (commentsRes._tag === 'Err')
+    return commentsRes
+
+  const labels: string[] = []
+  if (Array.isArray(existing.labels)) {
+    for (const rawLabel of existing.labels) {
+      if (typeof rawLabel === 'string' && rawLabel.trim().length > 0) {
+        labels.push(rawLabel.trim())
+      }
+      else {
+        const labelObj = githubObject(rawLabel)
+        if (typeof labelObj?.name === 'string' && labelObj.name.trim().length > 0)
+          labels.push(labelObj.name.trim())
+      }
+    }
+  }
+
+  const rawComments = Array.isArray(commentsRes.value) ? commentsRes.value.slice(-MAX_STATE_COMMENTS) : []
+  const comments: StateIssueComment[] = []
+  for (const rawComment of rawComments) {
+    const commentObj = githubObject(rawComment)
+    if (!commentObj || !githubId(commentObj.id))
+      continue
+    const userObj = githubObject(commentObj.user)
+    comments.push({
+      id: commentObj.id,
+      author: typeof userObj?.login === 'string' ? userObj.login : 'unknown',
+      authorAssociation: typeof commentObj.author_association === 'string' ? commentObj.author_association : 'NONE',
+      createdAt: typeof commentObj.created_at === 'string' ? commentObj.created_at : '',
+      body: typeof commentObj.body === 'string' ? truncateOutput(commentObj.body, MAX_STATE_COMMENT_BODY_CHARS) : '',
+    })
+  }
+
+  return ok({
+    stateKey: options.stateKey,
+    number: existing.number,
+    title: typeof existing.title === 'string' ? existing.title : '',
+    state: 'open',
+    url: typeof existing.html_url === 'string' ? existing.html_url : '',
+    updatedAt: typeof existing.updated_at === 'string' ? existing.updated_at : '',
+    labels,
+    body: truncateOutput(typeof existing.body === 'string' ? existing.body : '', MAX_STATE_ISSUE_BODY_CHARS),
+    comments,
+  })
+}
+
+function formatStatePromptInstructions(stateKey: string, stateIssue: StateIssueContext | null): string {
+  if (stateIssue) {
+    return [
+      '## Persistent Issue State',
+      `State key: \`${stateKey}\`.`,
+      `An open tracking issue exists: #${stateIssue.number} (${stateIssue.title}).`,
+      'Read `.pulld-context.json` (`stateIssue`) before acting, including any maintainer comments (`authorAssociation` of `OWNER`, `MEMBER`, or `COLLABORATOR`).',
+      `Use \`upsert_issue\` with \`stateKey: "${stateKey}"\` to update issue #${stateIssue.number} in place, or set \`state: "closed"\` when all findings are resolved.`,
+    ].join('\n')
+  }
+  return [
+    '## Persistent Issue State',
+    `State key: \`${stateKey}\`.`,
+    'No open tracking issue exists yet for this state key.',
+    `Use \`upsert_issue\` with \`stateKey: "${stateKey}"\` only if actionable findings remain. If everything is clean, omit \`upsert_issue\` or emit \`state: "closed"\`.`,
+  ].join('\n')
 }
 
 export async function mintGitHubOidcToken(options: {
@@ -421,6 +614,12 @@ export function formatActionSummaryMarkdown(result: ActionRunResult): string {
         case 'create_issue':
           lines.push(`- Issue #${item.number} (${item.created ? 'created' : 'existing'})${item.url ? `: ${item.url}` : ''}`)
           break
+        case 'upsert_issue':
+          if (item.number > 0)
+            lines.push(`- State issue #${item.number} (\`${item.stateKey}\`, ${item.action})${item.url ? `: ${item.url}` : ''}`)
+          else
+            lines.push(`- State issue \`${item.stateKey}\` (${item.action})`)
+          break
         case 'propose_patch':
           lines.push(`- Patch PR #${item.prNumber} on \`${item.branch}\` (${item.draft ? 'draft' : 'ready'})${item.url ? `: ${item.url}` : ''}`)
           break
@@ -486,6 +685,55 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (allowedOutputs.length === 0)
     return err({ _tag: 'Configuration', message: 'No permitted outputs remain for this trustTier.' })
 
+  if (options.priority !== undefined && (!Number.isSafeInteger(options.priority) || options.priority < -1000 || options.priority > 1000))
+    return err({ _tag: 'Configuration', message: 'priority must be an integer between -1000 and 1000.' })
+
+  const rawStateKey = options.stateKey?.trim()
+  const stateKey = rawStateKey && rawStateKey.toLowerCase() !== 'none' ? rawStateKey : undefined
+  if (stateKey !== undefined && !isValidStateKey(stateKey))
+    return err({ _tag: 'Configuration', message: `Invalid stateKey: "${stateKey}".` })
+
+  let effectivePrompt = options.prompt
+  let effectiveContextJson: JsonObject | undefined = options.contextJson
+  if (stateKey) {
+    const stateAppAuth = options.appAuth ?? (
+      options.identity?.appId && options.identity?.privateKey
+        ? createGitHubAppAuth({
+            appId: options.identity.appId,
+            privateKey: options.identity.privateKey,
+            fetch: fetchFn,
+            ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+          })
+        : undefined
+    )
+    const loadedState = await loadStateIssue({
+      repository: options.repository,
+      stateKey,
+      ...(options.githubToken ? { token: options.githubToken } : {}),
+      ...(stateAppAuth ? { appAuth: stateAppAuth } : {}),
+      ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
+      fetch: fetchFn,
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    let stateIssue: StateIssueContext | null = null
+    if (loadedState._tag === 'Err') {
+      log(`[pulld] system: Warning: failed to load state issue for "${stateKey}": ${loadedState.error.message} Proceeding without prior state.`)
+    }
+    else {
+      stateIssue = loadedState.value
+      if (stateIssue)
+        log(`[pulld] system: Loaded open state issue #${stateIssue.number} for "${stateKey}" (${stateIssue.comments.length} comment(s)).`)
+      else
+        log(`[pulld] system: No open state issue found for "${stateKey}".`)
+    }
+
+    effectiveContextJson = {
+      ...(options.contextJson ?? {}),
+      stateIssue: stateIssue ? toStateIssueJson(stateIssue) : { stateKey, number: null },
+    }
+    effectivePrompt = `${options.prompt.trimEnd()}\n\n${formatStatePromptInstructions(stateKey, stateIssue)}`
+  }
+
   const jobId = `job-${randomUUID().replace(/-/g, '').slice(0, 16)}`
 
   // 2. Build and upload stripped snapshot unless skipped.
@@ -494,7 +742,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     const built = await buildStrippedSnapshot({
       workspaceDir: options.workspaceDir,
       ...(options.baseRef ? { baseRef: options.baseRef } : {}),
-      ...(options.contextJson ? { contextJson: options.contextJson } : {}),
+      ...(effectiveContextJson ? { contextJson: effectiveContextJson } : {}),
     })
     if (built._tag === 'Err')
       return built
@@ -544,7 +792,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     },
     trigger: options.trigger ?? 'manual',
     trustTier,
-    prompt: options.prompt,
+    prompt: effectivePrompt,
     ...(snapshotUrl ? { snapshotUrl } : {}),
     backend: options.agent ?? 'auto',
     ...(options.model ? { model: options.model } : {}),
@@ -554,6 +802,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
       ...(options.maxVerifyRounds !== undefined ? { maxVerifyRounds: options.maxVerifyRounds } : {}),
     },
+    ...(options.priority !== undefined ? { priority: options.priority } : {}),
     ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(options.metadata ? { metadata: options.metadata } : {}),
   }
@@ -1181,6 +1430,23 @@ export async function runActionFromEnv(
   const prNumber = overrides.prNumber ?? eventMeta.prNumber
   const issueNumber = overrides.issueNumber ?? eventMeta.issueNumber
 
+  let priority = overrides.priority
+  const rawPriority = env.INPUT_PRIORITY?.trim()
+  if (priority === undefined && rawPriority) {
+    if (!/^[+-]?\d+$/.test(rawPriority))
+      return err({ _tag: 'Configuration', message: 'priority must be an integer between -1000 and 1000.' })
+    const parsedPriority = Number(rawPriority)
+    if (!Number.isSafeInteger(parsedPriority) || parsedPriority < -1000 || parsedPriority > 1000)
+      return err({ _tag: 'Configuration', message: 'priority must be an integer between -1000 and 1000.' })
+    priority = parsedPriority === 0 ? 0 : parsedPriority
+  }
+
+  const rawStateKey = overrides.stateKey !== undefined ? overrides.stateKey : env.INPUT_STATE_KEY
+  const trimmedStateKey = rawStateKey?.trim()
+  const stateKey = trimmedStateKey && trimmedStateKey.toLowerCase() !== 'none' ? trimmedStateKey : undefined
+  if (stateKey !== undefined && !isValidStateKey(stateKey))
+    return err({ _tag: 'Configuration', message: `Invalid state-key: "${stateKey}".` })
+
   let metadata = overrides.metadata
   const rawMetadataJson = env.INPUT_METADATA_JSON?.trim()
   if (metadata === undefined && rawMetadataJson) {
@@ -1284,6 +1550,8 @@ export async function runActionFromEnv(
     ...(summaryPath ? { summaryPath } : {}),
     ...(prNumber !== undefined ? { prNumber } : {}),
     ...(issueNumber !== undefined ? { issueNumber } : {}),
+    ...(priority !== undefined ? { priority } : {}),
+    ...(stateKey !== undefined ? { stateKey } : {}),
     ...(mergedContextJson ? { contextJson: mergedContextJson } : {}),
     ...(metadata ? { metadata } : {}),
   })

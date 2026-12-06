@@ -68,6 +68,12 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
         title: clean(proposal.title),
         body: clean(proposal.body),
       }
+    case 'upsert_issue':
+      return {
+        ...proposal,
+        title: clean(proposal.title),
+        body: clean(proposal.body),
+      }
   }
 }
 

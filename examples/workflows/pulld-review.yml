@@ -1,6 +1,5 @@
-# Pulld Pull Request Review workflow.
-# Choose one provider mode below and remove the others.
-# See COMPLIANCE.md for provider terms and credential boundaries.
+# Same-repo pull request review workflow using Pulld reusable workflow.
+# Requires repository variable PULLD_RELAY_URL (OIDC authentication, no static relay token).
 
 name: Pulld Review
 
@@ -9,45 +8,23 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: pulld-${{ github.event.pull_request.number }}
+  group: pulld-review-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  id-token: write
+  contents: write
   pull-requests: write
   issues: write
-  id-token: write
 
 jobs:
   review:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout pull request
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-
-      - name: Run Pulld review
-        uses: harlan-zw/pulld@v0.4.0
-        with:
-          # Mode 1: Job-Dispatch relay (default when PULLD_RELAY_URL is set).
-          # Dispatches one verified review job to your local bridge running unmodified CLIs.
-          # Set repository variable PULLD_RELAY_URL and secret PULLD_CLIENT_TOKEN.
-          relay-url: ${{ vars.PULLD_RELAY_URL }}
-          relay-mode: job
-
-          # Mode 2: Direct BYO API key (leave PULLD_RELAY_URL unset).
-          # Set secret PULLD_API_KEY. Model defaults to the flagship tier (override via PULLD_MODEL_TIER or model-tier).
-          provider: http
-          api-key: ${{ secrets.PULLD_API_KEY }}
-
-          # Mode 3: Single-user Claude CLI directly in GitHub Actions.
-          # Run `claude setup-token` locally and store the result in secret CLAUDE_CODE_OAUTH_TOKEN.
-          # Install the `claude` CLI in a prior step, then set:
-          # provider: claude
-
-          proof-mode: node-permission
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-        env:
-          PULLD_CLIENT_TOKEN: ${{ secrets.PULLD_CLIENT_TOKEN }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    uses: harlan-zw/pulld/.github/workflows/run.yml@v0
+    with:
+      relay-url: ${{ vars.PULLD_RELAY_URL }}
+      prompt: Review this pull request diff for correctness, security issues, and regressions.
+      agent: auto
+      allowed-outputs: post_review,comment
+      trust-tier: trusted
+      priority: 10

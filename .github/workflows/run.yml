@@ -28,7 +28,7 @@ on:
         default: ''
         type: string
       allowed-outputs:
-        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue).
+        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue).
         required: false
         default: comment,post_review
         type: string
@@ -52,6 +52,11 @@ on:
         required: false
         default: 30
         type: number
+      priority:
+        description: Scheduling priority from -1000 to 1000 (higher claimed first; default 0).
+        required: false
+        default: 0
+        type: number
       app-id:
         description: Optional GitHub App ID for bot-attributed publishing (e.g. harlan-github-agent).
         required: false
@@ -74,6 +79,11 @@ on:
         type: string
       metadata-json:
         description: Optional JSON object passed as JobSpec.metadata for downstream plugins.
+        required: false
+        default: ''
+        type: string
+      state-key:
+        description: Optional GitHub Issue state key for cross-run memory (empty or none to disable).
         required: false
         default: ''
         type: string
@@ -120,10 +130,12 @@ jobs:
           max-verify-rounds: ${{ inputs.max-verify-rounds }}
           trust-tier: ${{ inputs.trust-tier }}
           wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
+          priority: ${{ inputs.priority }}
           app-id: ${{ inputs.app-id }}
           app-private-key: ${{ secrets.app-private-key }}
           bot-name: ${{ inputs.bot-name }}
           bot-email: ${{ inputs.bot-email }}
           oidc-audience: ${{ inputs.oidc-audience }}
           metadata-json: ${{ inputs.metadata-json }}
+          state-key: ${{ inputs.state-key }}
           github-token: ${{ secrets.github-token || github.token }}

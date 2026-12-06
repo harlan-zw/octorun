@@ -2,9 +2,15 @@ import type { GitHubAppAuth } from '../src/github-auth.ts'
 import type { SafeOutputProposal } from '../src/protocol.ts'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  clampAllowedOutputsForTrustTier,
+  isValidStateKey,
+  parseSafeOutputProposal,
+} from '../src/protocol.ts'
+import {
   createSafeOutputsPublisher,
   extractPatchPaths,
   formatIdempotencyMarker,
+  formatStateMarker,
   validateProposalPolicy,
 } from '../src/publisher.ts'
 import { ok } from '../src/types.ts'
@@ -325,5 +331,191 @@ describe('createSafeOutputsPublisher', () => {
       base: 'main',
       draft: true,
     })
+  })
+
+  it('validates upsert_issue proposals and clamps upsert_issue out of untrusted outputs', () => {
+    expect(isValidStateKey('ci-review')).toBe(true)
+    expect(isValidStateKey('routine:deps_v2.1')).toBe(true)
+    expect(isValidStateKey('foo --> bar')).toBe(false)
+    expect(isValidStateKey('')).toBe(false)
+    expect(isValidStateKey('-leading-dash')).toBe(false)
+
+    const valid = parseSafeOutputProposal({
+      type: 'upsert_issue',
+      stateKey: ' ci-review ',
+      title: ' CI Review Tracker ',
+      body: 'Current failures.',
+      state: 'closed',
+      labels: [' ci ', 'tracking'],
+    })
+    expect(valid).toEqual(ok({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review Tracker',
+      body: 'Current failures.',
+      state: 'closed',
+      labels: ['ci', 'tracking'],
+    }))
+
+    const breakout = parseSafeOutputProposal({
+      type: 'upsert_issue',
+      stateKey: 'foo --> bar',
+      title: 'Bad',
+      body: 'Body',
+    })
+    expect(breakout).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+
+    const badState = parseSafeOutputProposal({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'Bad state',
+      body: 'Body',
+      state: 'archived',
+    })
+    expect(badState).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
+
+    expect(clampAllowedOutputsForTrustTier(['comment', 'upsert_issue', 'propose_patch'], 'untrusted')).toEqual(['comment'])
+    expect(clampAllowedOutputsForTrustTier(['comment', 'upsert_issue', 'propose_patch'], 'trusted')).toEqual(['comment', 'upsert_issue', 'propose_patch'])
+  })
+
+  it('publishes upsert_issue: creates, updates in place, closes, noops when missing, and ignores PRs', async () => {
+    const requests: Array<{ method: string, path: string, body?: unknown }> = []
+    const store: {
+      openStateIssue: { number: number, title: string, body: string, state: 'open' | 'closed', labels?: string[], html_url: string } | null
+    } = { openStateIssue: null }
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      requests.push({ method, path: `${url.pathname}${url.search}`, body })
+
+      if (method === 'GET' && url.pathname.endsWith('/issues')) {
+        const prWithMarker = {
+          number: 400,
+          body: `PR mentioning ${formatStateMarker('ci-review')}`,
+          html_url: 'https://github.com/harlan-zw/pulld/pull/400',
+          pull_request: { url: 'https://api.github.com/repos/harlan-zw/pulld/pulls/400' },
+        }
+        const list = store.openStateIssue && store.openStateIssue.state === 'open'
+          ? [prWithMarker, store.openStateIssue]
+          : [prWithMarker]
+        return new Response(JSON.stringify(list), { status: 200 })
+      }
+      if (method === 'POST' && url.pathname.endsWith('/issues')) {
+        store.openStateIssue = {
+          number: 88,
+          title: String(body?.title ?? ''),
+          body: String(body?.body ?? ''),
+          state: 'open',
+          ...(Array.isArray(body?.labels) ? { labels: body.labels as string[] } : {}),
+          html_url: 'https://github.com/harlan-zw/pulld/issues/88',
+        }
+        return new Response(JSON.stringify(store.openStateIssue), { status: 201 })
+      }
+      if (method === 'PATCH' && url.pathname.endsWith('/issues/88')) {
+        if (!store.openStateIssue)
+          return new Response('{}', { status: 404 })
+        store.openStateIssue = {
+          ...store.openStateIssue,
+          title: String(body?.title ?? store.openStateIssue.title),
+          body: String(body?.body ?? store.openStateIssue.body),
+          state: (body?.state as 'open' | 'closed' | undefined) ?? store.openStateIssue.state,
+          ...(Array.isArray(body?.labels) ? { labels: body.labels as string[] } : {}),
+        }
+        return new Response(JSON.stringify(store.openStateIssue), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['upsert_issue'],
+      token: 'ghs_test_token_1234567890123456',
+      idempotencyKey: 'schedule-ci-review',
+      identity: {
+        actorLogin: 'harlan-github-agent[bot]',
+        disclosure: '_Automated by harlan-github-agent[bot]_',
+      },
+      fetch: mockFetch,
+    })
+
+    // 1. Missing issue + state: 'closed' -> noop without POST
+    const noopRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review',
+      body: 'All green.',
+      state: 'closed',
+    })
+    expect(noopRes).toEqual(ok({
+      type: 'upsert_issue',
+      number: 0,
+      stateKey: 'ci-review',
+      action: 'noop',
+    }))
+    expect(requests.some(r => r.method === 'POST')).toBe(false)
+
+    // 2. Missing issue (PR with marker ignored) -> creates new issue #88
+    const createdRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review: 2 failures',
+      body: 'Failure details here.',
+      labels: ['ci'],
+    })
+    expect(createdRes).toEqual(ok({
+      type: 'upsert_issue',
+      number: 88,
+      stateKey: 'ci-review',
+      url: 'https://github.com/harlan-zw/pulld/issues/88',
+      action: 'created',
+    }))
+    expect(store.openStateIssue?.body).toContain(formatStateMarker('ci-review'))
+    expect(store.openStateIssue?.body).toContain(formatIdempotencyMarker('schedule-ci-review'))
+    expect(store.openStateIssue?.body).toContain('_Automated by harlan-github-agent[bot]_')
+
+    // 3. Existing open issue -> updates #88 in place without duplicating markers
+    const updatedRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review: 1 failure remaining',
+      body: `Updated summary.\n\n${formatStateMarker('ci-review')}`,
+      labels: ['ci', 'triage'],
+    })
+    expect(updatedRes).toEqual(ok({
+      type: 'upsert_issue',
+      number: 88,
+      stateKey: 'ci-review',
+      url: 'https://github.com/harlan-zw/pulld/issues/88',
+      action: 'updated',
+    }))
+    expect(store.openStateIssue?.body.match(/<!-- pulld:state:ci-review -->/g)).toHaveLength(1)
+
+    // 4. Existing open issue + state: 'closed' -> patches #88 to closed
+    const closedRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI Review: resolved',
+      body: 'All checks pass.',
+      state: 'closed',
+    })
+    expect(closedRes).toEqual(ok({
+      type: 'upsert_issue',
+      number: 88,
+      stateKey: 'ci-review',
+      url: 'https://github.com/harlan-zw/pulld/issues/88',
+      action: 'closed',
+    }))
+    expect(store.openStateIssue?.state).toBe('closed')
+
+    // 5. Defensive invalid stateKey check
+    const invalidRes = await publisher.publish({
+      type: 'upsert_issue',
+      stateKey: 'bad --> key',
+      title: 'Bad',
+      body: 'Bad',
+    })
+    expect(invalidRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Configuration' } })
   })
 })

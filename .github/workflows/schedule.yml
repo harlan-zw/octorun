@@ -1,0 +1,258 @@
+name: Pulld Schedule
+
+on:
+  workflow_call:
+    inputs:
+      relay-url:
+        description: URL of the Pulld relay Worker.
+        required: true
+        type: string
+      routine:
+        description: Built-in maintenance routine (ci-review, dependency-updates, stale-prs, or custom).
+        required: false
+        default: custom
+        type: string
+      prompt:
+        description: Inline task prompt for the agent (overrides the default routine prompt).
+        required: false
+        default: ''
+        type: string
+      prompt-file:
+        description: Repository-relative path to a Markdown prompt file.
+        required: false
+        default: ''
+        type: string
+      collect-command:
+        description: Optional shell command run in a sanitized env to collect live evidence into .pulld-context.json.
+        required: false
+        default: ''
+        type: string
+      verify:
+        description: Optional shell command run in-runner to verify agent patches before publishing.
+        required: false
+        default: ''
+        type: string
+      max-verify-rounds:
+        description: Maximum warm verify rounds for proposed patches.
+        required: false
+        default: 2
+        type: number
+      agent:
+        description: Agent backend (auto, claude, codex, agy, or opencode).
+        required: false
+        default: auto
+        type: string
+      model:
+        description: Optional explicit model override.
+        required: false
+        default: ''
+        type: string
+      allowed-outputs:
+        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue).
+        required: false
+        default: propose_patch,upsert_issue,comment
+        type: string
+      state-key:
+        description: GitHub Issue state key for cross-run memory; defaults to the routine name, or set to none to disable.
+        required: false
+        default: ''
+        type: string
+      priority:
+        description: Scheduling priority from -1000 to 1000 (higher claimed first; default -10 for scheduled routines).
+        required: false
+        default: -10
+        type: number
+      wait-for-daemon:
+        description: Seconds to wait for an online daemon before exiting neutrally.
+        required: false
+        default: 30
+        type: number
+      app-id:
+        description: Optional GitHub App ID for bot-attributed publishing.
+        required: false
+        default: ''
+        type: string
+      bot-name:
+        description: Optional git commit author and bot display name.
+        required: false
+        default: ''
+        type: string
+      bot-email:
+        description: Optional git commit author email.
+        required: false
+        default: ''
+        type: string
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+      metadata-json:
+        description: Optional JSON object passed as JobSpec.metadata for downstream plugins.
+        required: false
+        default: ''
+        type: string
+    secrets:
+      app-private-key:
+        description: Optional GitHub App PEM private key for bot-attributed publishing.
+        required: false
+      github-token:
+        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        required: false
+
+jobs:
+  schedule:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure bubblewrap for isolated verify
+        if: ${{ inputs.verify != '' }}
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+          fi
+
+      - name: Prepare schedule context and routine prompt
+        id: prepare
+        shell: bash
+        env:
+          ROUTINE: ${{ inputs.routine }}
+          STATE_KEY: ${{ inputs.state-key }}
+          PROMPT: ${{ inputs.prompt }}
+          PROMPT_FILE: ${{ inputs.prompt-file }}
+          COLLECT_COMMAND: ${{ inputs.collect-command }}
+          GH_TOKEN: ${{ secrets.github-token || github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          CONTEXT_PATH="/tmp/pulld-schedule-context.json"
+          FAILED_RUNS_FILE="/tmp/pulld-failed-runs.json"
+          OPEN_PRS_FILE="/tmp/pulld-open-prs.json"
+          COLLECT_OUTPUT_FILE="/tmp/pulld-collect-output.log"
+          : > "$COLLECT_OUTPUT_FILE"
+          rm -f "$FAILED_RUNS_FILE" "$OPEN_PRS_FILE"
+
+          if [ "$ROUTINE" = "ci-review" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
+            gh run list --repo "$GITHUB_REPOSITORY" --status failure --limit 10 \
+              --json databaseId,name,workflowName,headBranch,headSha,event,conclusion,createdAt,url \
+              > "$FAILED_RUNS_FILE" 2>/dev/null || echo "[]" > "$FAILED_RUNS_FILE"
+          fi
+
+          if [ "$ROUTINE" = "stale-prs" ] && [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
+            gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 10 \
+              --json number,title,author,isDraft,createdAt,updatedAt,headRefName,mergeable,reviewDecision,url \
+              > "$OPEN_PRS_FILE" 2>/dev/null || echo "[]" > "$OPEN_PRS_FILE"
+          fi
+
+          COLLECT_EXIT_CODE=""
+          if [ -n "$COLLECT_COMMAND" ]; then
+            set +e
+            env -i \
+              PATH="$PATH" \
+              HOME="$HOME" \
+              USER="${USER:-runner}" \
+              LANG="${LANG:-C.UTF-8}" \
+              TMPDIR="${TMPDIR:-/tmp}" \
+              CI="true" \
+              bash -lc "$COLLECT_COMMAND" > "$COLLECT_OUTPUT_FILE" 2>&1
+            COLLECT_EXIT_CODE="$?"
+            set -e
+          fi
+
+          CONTEXT_PATH="$CONTEXT_PATH" \
+          FAILED_RUNS_FILE="$FAILED_RUNS_FILE" \
+          OPEN_PRS_FILE="$OPEN_PRS_FILE" \
+          COLLECT_OUTPUT_FILE="$COLLECT_OUTPUT_FILE" \
+          COLLECT_EXIT_CODE="$COLLECT_EXIT_CODE" \
+          node -e '
+            const fs = require("node:fs")
+            const readJsonArray = (filePath) => {
+              if (!fs.existsSync(filePath)) return undefined
+              try {
+                const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"))
+                return Array.isArray(parsed) ? parsed : []
+              }
+              catch {
+                return []
+              }
+            }
+            const ctx = {
+              routine: process.env.ROUTINE || "custom",
+              collectedAt: new Date().toISOString(),
+            }
+            const failedRuns = readJsonArray(process.env.FAILED_RUNS_FILE)
+            if (failedRuns !== undefined) ctx.failedRuns = failedRuns
+            const openPullRequests = readJsonArray(process.env.OPEN_PRS_FILE)
+            if (openPullRequests !== undefined) ctx.openPullRequests = openPullRequests
+            if (process.env.COLLECT_COMMAND) {
+              const raw = fs.readFileSync(process.env.COLLECT_OUTPUT_FILE, "utf8")
+              ctx.collectCommand = process.env.COLLECT_COMMAND
+              ctx.collectExitCode = Number(process.env.COLLECT_EXIT_CODE)
+              ctx.collectOutput = raw.length > 32000 ? raw.slice(-32000) : raw
+            }
+            fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
+          '
+
+          DEFAULT_PROMPT=""
+          if [ -z "$PROMPT" ] && [ -z "$PROMPT_FILE" ]; then
+            case "$ROUTINE" in
+              ci-review)
+                DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and recent failed GitHub Actions runs. Triage actionable root causes, propose a minimal verified fix PR when practical, and use upsert_issue to update or close the single tracking issue instead of opening duplicates."
+                ;;
+              dependency-updates)
+                DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context and maintainer comments, then inspect repository dependency manifests for outdated minor or patch dependencies. Propose a clean verified update PR if safe updates exist, and use upsert_issue to track remaining items or close the tracking issue when dependencies are up to date."
+                ;;
+              stale-prs)
+                DEFAULT_PROMPT="Inspect .pulld-context.json for prior stateIssue context, maintainer comments, and open pull requests. Summarize actionable blockers or needed follow-ups in the single tracking issue via upsert_issue, or close it when no pull requests need attention."
+                ;;
+            esac
+          fi
+          echo "default_prompt=${DEFAULT_PROMPT}" >> "$GITHUB_OUTPUT"
+
+          EFFECTIVE_STATE_KEY=""
+          if [ "$STATE_KEY" = "none" ]; then
+            EFFECTIVE_STATE_KEY=""
+          elif [ -n "$STATE_KEY" ]; then
+            EFFECTIVE_STATE_KEY="$STATE_KEY"
+          else
+            EFFECTIVE_STATE_KEY="$ROUTINE"
+          fi
+          echo "state_key=${EFFECTIVE_STATE_KEY}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Pulld Scheduled Action
+        uses: harlan-zw/pulld@main
+        with:
+          relay-url: ${{ inputs.relay-url }}
+          trigger: schedule
+          trust-tier: trusted
+          priority: ${{ inputs.priority }}
+          prompt: ${{ inputs.prompt || steps.prepare.outputs.default_prompt }}
+          prompt-file: ${{ inputs.prompt-file }}
+          agent: ${{ inputs.agent }}
+          model: ${{ inputs.model }}
+          allowed-outputs: ${{ inputs.allowed-outputs }}
+          verify: ${{ inputs.verify }}
+          max-verify-rounds: ${{ inputs.max-verify-rounds }}
+          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
+          context-file: /tmp/pulld-schedule-context.json
+          state-key: ${{ steps.prepare.outputs.state_key }}
+          app-id: ${{ inputs.app-id }}
+          app-private-key: ${{ secrets.app-private-key }}
+          bot-name: ${{ inputs.bot-name }}
+          bot-email: ${{ inputs.bot-email }}
+          oidc-audience: ${{ inputs.oidc-audience }}
+          metadata-json: ${{ inputs.metadata-json }}
+          github-token: ${{ secrets.github-token || github.token }}

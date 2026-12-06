@@ -18,6 +18,7 @@ import {
   readGitHubJson,
 } from './github-auth.ts'
 import { isProtectedPath } from './profile.ts'
+import { isValidStateKey } from './protocol.ts'
 import { scrubProposal } from './scrubber.ts'
 import { err, ok } from './types.ts'
 
@@ -47,6 +48,7 @@ export type PublishedOutput
     | { type: 'post_review', id: number, url?: string }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }
+    | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }
     | { type: 'propose_patch', branch: string, prNumber: number, url?: string, created: boolean, draft: boolean }
 
 export interface SafeOutputsPublisher {
@@ -228,6 +230,13 @@ export function validateProposalPolicy(
     }
   }
 
+  if (proposal.type === 'upsert_issue' && !isValidStateKey(proposal.stateKey)) {
+    return err({
+      _tag: 'Configuration',
+      message: `Invalid stateKey for upsert_issue: "${proposal.stateKey}".`,
+    })
+  }
+
   return ok(undefined)
 }
 
@@ -235,13 +244,22 @@ export function formatIdempotencyMarker(key: string): string {
   return `<!-- pulld:idempotency:${key} -->`
 }
 
-function decorateBody(body: string, marker?: string, disclosure?: string): string {
+export function formatStateMarker(stateKey: string): string {
+  return `<!-- pulld:state:${stateKey} -->`
+}
+
+function decorateBody(body: string, markers: readonly (string | undefined)[], disclosure?: string): string {
   const parts: string[] = [body.trimEnd()]
   const trimmedDisclosure = disclosure?.trim()
   if (trimmedDisclosure && !body.includes(trimmedDisclosure))
     parts.push(trimmedDisclosure)
-  if (marker && !body.includes(marker))
-    parts.push(marker)
+  const seen = new Set<string>()
+  for (const marker of markers) {
+    if (marker && !seen.has(marker) && !body.includes(marker)) {
+      seen.add(marker)
+      parts.push(marker)
+    }
+  }
   return parts.filter(part => part.length > 0).join('\n\n')
 }
 
@@ -405,7 +423,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
 
     switch (scrubbed.type) {
       case 'comment': {
-        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         if (marker) {
           const listed = await githubRequest('comment', `${repoPath}/issues/${scrubbed.number}/comments?per_page=100`, { signal })
           if (listed._tag === 'Err')
@@ -442,7 +460,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       }
 
       case 'post_review': {
-        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         const reviewEvent = scrubbed.event === 'APPROVE' && options.allowApprove !== true ? 'COMMENT' : scrubbed.event
         const comments = scrubbed.comments.map(c => ({
           path: c.path,
@@ -461,7 +479,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           const inlineNotes = comments.length > 0
             ? `\n\n### Review notes\n\n${comments.map(c => `- \`${c.path}:${c.line}\`: ${c.body}`).join('\n')}`
             : ''
-          const fallbackBody = decorateBody(`${scrubbed.body}${inlineNotes}`, marker, options.identity?.disclosure)
+          const fallbackBody = decorateBody(`${scrubbed.body}${inlineNotes}`, [marker], options.identity?.disclosure)
           created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
             method: 'POST',
             body: { event: 'COMMENT', body: fallbackBody, comments: [] },
@@ -500,7 +518,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       }
 
       case 'create_issue': {
-        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         if (marker) {
           const listed = await githubRequest('comment', `${repoPath}/issues?state=open&per_page=100`, { signal })
           if (listed._tag === 'Err')
@@ -530,6 +548,85 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const number = githubId(obj?.number) ? obj.number : 0
         const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
         return ok({ type: 'create_issue', number, ...(url ? { url } : {}), created: true })
+      }
+
+      case 'upsert_issue': {
+        if (!isValidStateKey(scrubbed.stateKey)) {
+          return err({
+            _tag: 'Configuration',
+            message: `Invalid stateKey for upsert_issue: "${scrubbed.stateKey}".`,
+          })
+        }
+        const stateMarker = formatStateMarker(scrubbed.stateKey)
+        const body = decorateBody(scrubbed.body, [stateMarker, marker], options.identity?.disclosure)
+        const listed = await githubRequest('comment', `${repoPath}/issues?state=open&per_page=100`, { signal })
+        if (listed._tag === 'Err')
+          return listed
+
+        const existing = Array.isArray(listed.value.data)
+          ? listed.value.data
+              .map(githubObject)
+              .find(item => item !== null && !('pull_request' in item) && githubId(item.number) && typeof item.body === 'string' && item.body.includes(stateMarker))
+          : undefined
+
+        if (existing && githubId(existing.number)) {
+          const updated = await githubRequest('comment', `${repoPath}/issues/${existing.number}`, {
+            method: 'PATCH',
+            body: {
+              title: scrubbed.title,
+              body,
+              ...(scrubbed.state ? { state: scrubbed.state } : {}),
+              ...(scrubbed.labels ? { labels: scrubbed.labels } : {}),
+            },
+            signal,
+          })
+          if (updated._tag === 'Err')
+            return updated
+          const obj = githubObject(updated.value.data)
+          const url = typeof obj?.html_url === 'string'
+            ? obj.html_url
+            : typeof existing.html_url === 'string'
+              ? existing.html_url
+              : undefined
+          return ok({
+            type: 'upsert_issue',
+            number: existing.number,
+            stateKey: scrubbed.stateKey,
+            ...(url ? { url } : {}),
+            action: scrubbed.state === 'closed' ? 'closed' : 'updated',
+          })
+        }
+
+        if (scrubbed.state === 'closed') {
+          return ok({
+            type: 'upsert_issue',
+            number: 0,
+            stateKey: scrubbed.stateKey,
+            action: 'noop',
+          })
+        }
+
+        const created = await githubRequest('comment', `${repoPath}/issues`, {
+          method: 'POST',
+          body: {
+            title: scrubbed.title,
+            body,
+            ...(scrubbed.labels ? { labels: scrubbed.labels } : {}),
+          },
+          signal,
+        })
+        if (created._tag === 'Err')
+          return created
+        const obj = githubObject(created.value.data)
+        const number = githubId(obj?.number) ? obj.number : 0
+        const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        return ok({
+          type: 'upsert_issue',
+          number,
+          stateKey: scrubbed.stateKey,
+          ...(url ? { url } : {}),
+          action: 'created',
+        })
       }
 
       case 'propose_patch': {
@@ -584,7 +681,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         if (pushed._tag === 'Err')
           return pushed
 
-        const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
         const draft = scrubbed.draft ?? true
 
         const existingPrs = await githubRequest(

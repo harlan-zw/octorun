@@ -26,7 +26,7 @@ inputs:
     required: false
     default: ''
   allowed-outputs:
-    description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue).
+    description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue,upsert_issue).
     required: false
     default: comment,post_review
   trust-tier:
@@ -45,6 +45,10 @@ inputs:
     description: Seconds to wait for an online daemon before exiting neutrally.
     required: false
     default: '30'
+  priority:
+    description: Scheduling priority from -1000 to 1000 (higher claimed first; default 0).
+    required: false
+    default: '0'
   github-token:
     description: GitHub token used by Safe Outputs Publisher (defaults to github.token).
     required: false
@@ -85,6 +89,10 @@ inputs:
     description: Optional JSON file merged into .pulld-context.json inside the snapshot.
     required: false
     default: ''
+  state-key:
+    description: Optional GitHub Issue state key for cross-run memory (empty or none to disable).
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -108,6 +116,7 @@ runs:
         INPUT_VERIFY: ${{ inputs.verify }}
         INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
         INPUT_WAIT_FOR_DAEMON_SEC: ${{ inputs.wait-for-daemon-sec }}
+        INPUT_PRIORITY: ${{ inputs.priority }}
         INPUT_APP_ID: ${{ inputs.app-id }}
         INPUT_APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
         INPUT_BOT_NAME: ${{ inputs.bot-name }}
@@ -117,6 +126,7 @@ runs:
         INPUT_SKIP_SNAPSHOT: ${{ inputs.skip-snapshot }}
         INPUT_TRIGGER: ${{ inputs.trigger }}
         INPUT_CONTEXT_FILE: ${{ inputs.context-file }}
+        INPUT_STATE_KEY: ${{ inputs.state-key }}
       run: |
         set -euo pipefail
         node "${ACTION_PATH}/dist/action.mjs"

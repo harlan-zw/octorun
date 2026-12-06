@@ -128,6 +128,24 @@ describe('scrubProposal', () => {
       expect(scrubbedIssue.title).toBe('Rotate github_pat_***')
       expect(scrubbedIssue.body).toBe('Host path [REDACTED_PRIVATE]')
     }
+
+    const stateIssue: SafeOutputProposal = {
+      type: 'upsert_issue',
+      stateKey: 'ci-review',
+      title: 'CI failure with ghp_1234567890abcdef1234567890abcdef',
+      body: 'Failed on /home/alice-dev with sk-ant-api03-abcdef123456',
+      state: 'open',
+      labels: ['ci', 'automated'],
+    }
+    const scrubbedStateIssue = scrubProposal(stateIssue, opts)
+    expect(scrubbedStateIssue.type).toBe('upsert_issue')
+    if (scrubbedStateIssue.type === 'upsert_issue') {
+      expect(scrubbedStateIssue.stateKey).toBe('ci-review')
+      expect(scrubbedStateIssue.title).toBe('CI failure with ghp_***')
+      expect(scrubbedStateIssue.body).toBe('Failed on [REDACTED_PRIVATE] with sk-ant-***')
+      expect(scrubbedStateIssue.state).toBe('open')
+      expect(scrubbedStateIssue.labels).toEqual(['ci', 'automated'])
+    }
   })
 })
 
