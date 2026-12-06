@@ -179,6 +179,34 @@ describe('createSafeOutputsPublisher', () => {
     if (reviewRes._tag === 'Ok')
       expect(reviewRes.value).toMatchObject({ type: 'post_review', id: 501 })
 
+    // Verify HTTP 422 fallback folds out-of-range inline comments into the review body and retries as COMMENT.
+    const retryBodies: Array<Record<string, unknown>> = []
+    let attempt = 0
+    const fallbackPublisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: vi.fn(async (_url: string, init?: RequestInit) => {
+        attempt++
+        retryBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        if (attempt === 1)
+          return new Response(JSON.stringify({ message: 'Unprocessable Entity' }), { status: 422 })
+        return new Response(JSON.stringify({ id: 502, html_url: 'https://github.com/harlan-zw/pulld/pull/5#pullrequestreview-502' }), { status: 200 })
+      }) as unknown as typeof globalThis.fetch,
+    })
+    const fallbackRes = await fallbackPublisher.publish({
+      type: 'post_review',
+      prNumber: 5,
+      event: 'REQUEST_CHANGES',
+      body: 'Found one issue.',
+      comments: [{ path: '.github/workflows/pulld-review.yml', line: 42, body: 'Line out of range.' }],
+    })
+    expect(fallbackRes._tag).toBe('Ok')
+    expect(retryBodies).toHaveLength(2)
+    expect(retryBodies[1]?.event).toBe('COMMENT')
+    expect(retryBodies[1]?.comments).toEqual([])
+    expect(String(retryBodies[1]?.body)).toContain('.github/workflows/pulld-review.yml:42')
+
     const labelsRes = await publisher.publish({
       type: 'set_labels',
       number: 5,

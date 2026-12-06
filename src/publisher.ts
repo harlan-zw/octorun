@@ -450,11 +450,24 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           ...(c.side !== undefined ? { side: c.side } : {}),
           body: c.body,
         }))
-        const created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
+        let created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
           method: 'POST',
           body: { event: reviewEvent, body, comments },
           signal,
         })
+        // GitHub returns HTTP 422 when any inline comment references an out-of-diff/out-of-range line
+        // or when REQUEST_CHANGES targets the token owner's own PR. Fold notes into the body and retry as COMMENT.
+        if (created._tag === 'Err' && created.error.message.includes('HTTP 422') && (comments.length > 0 || reviewEvent !== 'COMMENT')) {
+          const inlineNotes = comments.length > 0
+            ? `\n\n### Review notes\n\n${comments.map(c => `- \`${c.path}:${c.line}\`: ${c.body}`).join('\n')}`
+            : ''
+          const fallbackBody = decorateBody(`${scrubbed.body}${inlineNotes}`, marker, options.identity?.disclosure)
+          created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
+            method: 'POST',
+            body: { event: 'COMMENT', body: fallbackBody, comments: [] },
+            signal,
+          })
+        }
         if (created._tag === 'Err')
           return created
         const obj = githubObject(created.value.data)
