@@ -380,6 +380,8 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         // Already inside an outer bwrap sandbox or bubblewrap is unavailable.
       }
 
+      stdout(`[pulld] Per-job bwrap isolation: ${bwrapAvailable ? 'enabled' : 'delegated (outer sandbox or unavailable)'}\n`)
+
       const daemon = startPulldDaemon({
         relayUrl: relayRes.value,
         token,

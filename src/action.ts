@@ -27,6 +27,7 @@ import {
   MAX_VERIFY_OUTPUT_CHARS,
   VALID_BACKENDS,
   VALID_SAFE_OUTPUTS,
+  VALID_TRIGGERS,
   VALID_TRUST_TIERS,
 } from './protocol.ts'
 import { createSafeOutputsPublisher, validateProposalPolicy } from './publisher.ts'
@@ -245,6 +246,62 @@ export function buildVerifyEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Reco
   return safe
 }
 
+export function buildVerifyInvocation(
+  verifyCommand: string,
+  workspaceDir: string,
+  useBwrap: boolean,
+): { command: string, args: string[] } {
+  if (!useBwrap) {
+    return {
+      command: 'bash',
+      args: ['-lc', verifyCommand],
+    }
+  }
+  const resolvedWorkspace = resolve(workspaceDir)
+  // Mount --ro-bind / / before --proc /proc and --dev /dev so the new PID
+  // namespace's /proc hides the parent node process's /proc/$PPID/environ, and
+  // mount --tmpfs /tmp before --bind workspaceDir so workspaces under /tmp remain visible.
+  return {
+    command: 'bwrap',
+    args: [
+      '--die-with-parent',
+      '--unshare-pid',
+      '--unshare-ipc',
+      '--ro-bind',
+      '/',
+      '/',
+      '--proc',
+      '/proc',
+      '--dev',
+      '/dev',
+      '--tmpfs',
+      '/tmp',
+      '--bind',
+      resolvedWorkspace,
+      resolvedWorkspace,
+      '--chdir',
+      resolvedWorkspace,
+      '--',
+      'bash',
+      '-lc',
+      verifyCommand,
+    ],
+  }
+}
+
+let verifyBwrapAvailableCache: boolean | undefined
+
+async function probeVerifyBwrapAvailable(): Promise<boolean> {
+  if (verifyBwrapAvailableCache !== undefined)
+    return verifyBwrapAvailableCache
+  verifyBwrapAvailableCache = await execFileAsync(
+    'bwrap',
+    ['--unshare-pid', '--ro-bind', '/', '/', 'true'],
+    { timeout: 2000 },
+  ).then(() => true, () => false)
+  return verifyBwrapAvailableCache
+}
+
 async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed: boolean, output: string }> {
   const tempDir = await mkdtemp(join(tmpdir(), 'pulld-verify-'))
   const patchPath = join(tempDir, `round-${input.round}.patch`)
@@ -269,7 +326,9 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
       }
     }
 
-    const verifyOutcome = await execFileAsync('bash', ['-lc', input.verifyCommand], {
+    const useBwrap = await probeVerifyBwrapAvailable()
+    const invocation = buildVerifyInvocation(input.verifyCommand, input.workspaceDir, useBwrap)
+    const verifyOutcome = await execFileAsync(invocation.command, invocation.args, {
       cwd: input.workspaceDir,
       env: buildVerifyEnv(process.env),
       maxBuffer: 4 * 1024 * 1024,
@@ -929,6 +988,8 @@ function inferTriggerFromEvent(eventName: string | undefined): JobTrigger {
       return 'ci_failure'
     case 'schedule':
       return 'schedule'
+    case 'release':
+      return 'post_release'
     default:
       return 'manual'
   }
@@ -1135,6 +1196,45 @@ export async function runActionFromEnv(
     metadata = parsedMetadata as JsonObject
   }
 
+  let trigger: JobTrigger
+  if (overrides.trigger !== undefined) {
+    trigger = overrides.trigger
+  }
+  else {
+    const rawTrigger = env.INPUT_TRIGGER?.trim()
+    if (rawTrigger) {
+      if (!VALID_TRIGGERS.has(rawTrigger as JobTrigger))
+        return err({ _tag: 'Configuration', message: `Unsupported trigger: "${rawTrigger}".` })
+      trigger = rawTrigger as JobTrigger
+    }
+    else {
+      trigger = inferTriggerFromEvent(env.GITHUB_EVENT_NAME)
+    }
+  }
+
+  let fileContextJson: JsonObject | undefined
+  const rawContextFile = env.INPUT_CONTEXT_FILE?.trim()
+  if (rawContextFile) {
+    const fileRes = await readFile(resolve(workspaceDir, rawContextFile), 'utf8').then(ok, () => err<TaskFailure>({
+      _tag: 'Configuration',
+      message: `Cannot read context-file: ${rawContextFile}.`,
+    }))
+    if (fileRes._tag === 'Err')
+      return fileRes
+    let parsedContext: unknown
+    try {
+      parsedContext = JSON.parse(fileRes.value)
+    }
+    catch {
+      return err({ _tag: 'Configuration', message: 'context-file must contain valid JSON.' })
+    }
+    if (!isPlainObject(parsedContext) || !isJsonValue(parsedContext))
+      return err({ _tag: 'Configuration', message: 'context-file must contain a JSON object.' })
+    fileContextJson = parsedContext as JsonObject
+  }
+
+  const smokeOutput = env.INPUT_SMOKE_OUTPUT?.trim()
+
   const prDiffContext = !skipSnapshot && prNumber !== undefined
     ? await buildPullRequestDiffContext(workspaceDir, baseRef)
     : {}
@@ -1149,6 +1249,8 @@ export async function runActionFromEnv(
     ...(eventMeta.commentBody ? { commentBody: eventMeta.commentBody } : {}),
     ...(prDiffContext.diffStat ? { diffStat: prDiffContext.diffStat } : {}),
     ...(prDiffContext.diff ? { diff: prDiffContext.diff } : {}),
+    ...(fileContextJson ?? {}),
+    ...(smokeOutput ? { smokeOutput: smokeOutput.slice(0, MAX_VERIFY_OUTPUT_CHARS) } : {}),
   }
   const mergedContextJson = overrides.contextJson
     ?? (Object.keys(eventContextJson).length > 0 ? eventContextJson : undefined)
@@ -1159,7 +1261,7 @@ export async function runActionFromEnv(
     repository,
     headSha,
     prompt,
-    trigger: overrides.trigger ?? inferTriggerFromEvent(env.GITHUB_EVENT_NAME),
+    trigger,
     trustTier,
     agent: rawAgent as AgentBackend,
     allowedOutputs: parsedOutputs.value,

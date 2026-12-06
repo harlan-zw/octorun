@@ -1,18 +1,23 @@
 import type { DaemonProfile } from '../src/profile.ts'
 import type { JobSpec } from '../src/protocol.ts'
+import { Buffer } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_DAEMON_PROFILE } from '../src/profile.ts'
 import {
   buildBwrapCommand,
   createPathGuardHookScript,
   FORBIDDEN_HOST_SUFFIXES,
+  inspectTarArchiveSafety,
   isPermittedHostPath,
+  MAX_SNAPSHOT_ENTRIES,
+  MAX_SNAPSHOT_UNCOMPRESSED_BYTES,
   prepareJobSandbox,
   validateGuardPath,
 } from '../src/sandbox.ts'
@@ -252,6 +257,149 @@ describe('buildBwrapCommand', () => {
   })
 })
 
+function createSyntheticTarGz(entries: ReadonlyArray<{ name: string, content?: string, typeFlag?: string, linkName?: string }>): Buffer {
+  const blocks: Buffer[] = []
+  for (const entry of entries) {
+    const header = Buffer.alloc(512, 0)
+    const contentBuf = Buffer.from(entry.content ?? '', 'utf8')
+    const typeFlag = entry.typeFlag ?? '0'
+    header.write(entry.name, 0, 100, 'utf8')
+    header.write('0000644\0', 100, 8, 'ascii')
+    header.write('0001750\0', 108, 8, 'ascii')
+    header.write('0001750\0', 116, 8, 'ascii')
+    header.write(`${contentBuf.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii')
+    header.write(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 136, 12, 'ascii')
+    header.fill(0x20, 148, 156)
+    header.write(typeFlag, 156, 1, 'ascii')
+    if (entry.linkName)
+      header.write(entry.linkName, 157, 100, 'utf8')
+    header.write('ustar\0', 257, 6, 'ascii')
+    header.write('00', 263, 2, 'ascii')
+    header.write('user', 265, 32, 'utf8')
+    header.write('group', 297, 32, 'utf8')
+
+    let checksum = 0
+    for (let i = 0; i < 512; i++)
+      checksum += header[i]!
+    header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii')
+    blocks.push(header)
+
+    if (contentBuf.length > 0) {
+      const paddedSize = Math.ceil(contentBuf.length / 512) * 512
+      const dataBlock = Buffer.alloc(paddedSize, 0)
+      contentBuf.copy(dataBlock)
+      blocks.push(dataBlock)
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0))
+  return gzipSync(Buffer.concat(blocks))
+}
+
+describe('inspectTarArchiveSafety', () => {
+  it('allows normal tar.gz archives and reports entry count and uncompressed bytes', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'pulld-tar-safe-'))
+    try {
+      const archive = await createTarGzBuffer(async (dir) => {
+        await mkdir(join(dir, 'src'), { recursive: true })
+        await writeFile(join(dir, 'src', 'index.ts'), 'export const value = 42\n')
+        await writeFile(join(dir, 'README.md'), '# Widget\n')
+      })
+      const tarPath = join(tempDir, 'normal.tar.gz')
+      await writeFile(tarPath, archive)
+
+      const res = await inspectTarArchiveSafety(tarPath)
+      expect(res._tag).toBe('Ok')
+      if (res._tag === 'Ok') {
+        expect(res.value.entryCount).toBeGreaterThanOrEqual(3)
+        expect(res.value.totalBytes).toBe('export const value = 42\n'.length + '# Widget\n'.length)
+      }
+      expect(MAX_SNAPSHOT_ENTRIES).toBe(10_000)
+      expect(MAX_SNAPSHOT_UNCOMPRESSED_BYTES).toBe(100 * 1024 * 1024)
+    }
+    finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects symlink and hardlink entries before extraction', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'pulld-tar-links-'))
+    try {
+      const symlinkArchive = await createTarGzBuffer(async (dir) => {
+        await writeFile(join(dir, 'ok.txt'), 'ok\n')
+        await symlink('/etc/passwd', join(dir, 'passwd-link'))
+      })
+      const symlinkTarPath = join(tempDir, 'symlink.tar.gz')
+      await writeFile(symlinkTarPath, symlinkArchive)
+
+      const symlinkRes = await inspectTarArchiveSafety(symlinkTarPath)
+      expect(symlinkRes._tag).toBe('Err')
+      if (symlinkRes._tag === 'Err') {
+        expect(symlinkRes.error._tag).toBe('Authorization')
+        expect(symlinkRes.error.message).toContain('symlink')
+      }
+
+      const hardlinkArchive = await createTarGzBuffer(async (dir) => {
+        await writeFile(join(dir, 'a.txt'), 'hello\n')
+        await link(join(dir, 'a.txt'), join(dir, 'b.txt'))
+      })
+      const hardlinkTarPath = join(tempDir, 'hardlink.tar.gz')
+      await writeFile(hardlinkTarPath, hardlinkArchive)
+
+      const hardlinkRes = await inspectTarArchiveSafety(hardlinkTarPath)
+      expect(hardlinkRes._tag).toBe('Err')
+      if (hardlinkRes._tag === 'Err') {
+        expect(hardlinkRes.error._tag).toBe('Authorization')
+        expect(hardlinkRes.error.message).toContain('hardlink')
+      }
+    }
+    finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects path-traversal, absolute-path, entry-count, and uncompressed-byte bombs', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'pulld-tar-bombs-'))
+    try {
+      const traversalTar = join(tempDir, 'traversal.tar.gz')
+      await writeFile(traversalTar, createSyntheticTarGz([{ name: '../escape.txt', content: 'pwned\n' }]))
+      const traversalRes = await inspectTarArchiveSafety(traversalTar)
+      expect(traversalRes._tag).toBe('Err')
+      if (traversalRes._tag === 'Err') {
+        expect(traversalRes.error._tag).toBe('Authorization')
+        expect(traversalRes.error.message).toContain('path traversal')
+      }
+
+      const absoluteTar = join(tempDir, 'absolute.tar.gz')
+      await writeFile(absoluteTar, createSyntheticTarGz([{ name: '/etc/evil.txt', content: 'pwned\n' }]))
+      const absoluteRes = await inspectTarArchiveSafety(absoluteTar)
+      expect(absoluteRes._tag).toBe('Err')
+      if (absoluteRes._tag === 'Err') {
+        expect(absoluteRes.error._tag).toBe('Authorization')
+        expect(absoluteRes.error.message).toContain('absolute')
+      }
+
+      const manyEntriesTar = join(tempDir, 'many.tar.gz')
+      await writeFile(manyEntriesTar, createSyntheticTarGz([
+        { name: 'a.txt', content: '1' },
+        { name: 'b.txt', content: '2' },
+        { name: 'c.txt', content: '3' },
+      ]))
+      const countRes = await inspectTarArchiveSafety(manyEntriesTar, { maxEntries: 2 })
+      expect(countRes._tag).toBe('Err')
+      if (countRes._tag === 'Err')
+        expect(countRes.error._tag).toBe('Capacity')
+
+      const bytesRes = await inspectTarArchiveSafety(manyEntriesTar, { maxUncompressedBytes: 2 })
+      expect(bytesRes._tag).toBe('Err')
+      if (bytesRes._tag === 'Err')
+        expect(bytesRes.error._tag).toBe('Capacity')
+    }
+    finally {
+      await rm(tempDir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('prepareJobSandbox', () => {
   it('unpacks tarball, strips hostile agent configs & git hooks, projects permitted rules, and enforces untrusted MCP empty set', async () => {
     const hostAssets = await mkdtemp(join(tmpdir(), 'pulld-host-assets-'))
@@ -376,7 +524,7 @@ describe('prepareJobSandbox', () => {
     expect(result._tag).toBe('Err')
     if (result._tag === 'Err') {
       expect(result.error._tag).toBe('Authorization')
-      expect(result.error.message).toContain('symlink escaping workspace')
+      expect(result.error.message).toContain('symlink')
     }
   })
 })

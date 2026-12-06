@@ -1,0 +1,226 @@
+name: Pulld Verify Release
+
+on:
+  workflow_call:
+    inputs:
+      relay-url:
+        description: URL of the Pulld relay Worker.
+        required: true
+        type: string
+      release-tag:
+        description: Release tag being verified (defaults to the release tag or ref name).
+        required: false
+        default: ''
+        type: string
+      deploy-url:
+        description: Optional live deployment URL under verification.
+        required: false
+        default: ''
+        type: string
+      smoke-command:
+        description: Optional shell command run in-runner against the live release or deployment.
+        required: false
+        default: ''
+        type: string
+      always-run-agent:
+        description: Run the agent even when the smoke check succeeds.
+        required: false
+        default: false
+        type: boolean
+      verify:
+        description: Optional shell command run in-runner to verify agent-proposed fix patches.
+        required: false
+        default: ''
+        type: string
+      max-verify-rounds:
+        description: Maximum warm verify rounds for proposed fix patches.
+        required: false
+        default: 2
+        type: number
+      prompt:
+        description: Inline task prompt for post-release verification and auto-fix.
+        required: false
+        default: Inspect .pulld-context.json for the release tag, deploy URL, and live smoke-check output. Diagnose any post-release failure, propose a minimal verified fix patch if the root cause is in this repository, or open a clear regression issue with reproduction details.
+        type: string
+      prompt-file:
+        description: Repository-relative path to a Markdown prompt file.
+        required: false
+        default: ''
+        type: string
+      agent:
+        description: Agent backend (auto, claude, codex, agy, or opencode).
+        required: false
+        default: auto
+        type: string
+      model:
+        description: Optional explicit model override.
+        required: false
+        default: ''
+        type: string
+      allowed-outputs:
+        description: Comma-separated safe outputs (comment,post_review,set_labels,propose_patch,create_issue).
+        required: false
+        default: propose_patch,create_issue,comment
+        type: string
+      wait-for-daemon:
+        description: Seconds to wait for an online daemon before exiting neutrally.
+        required: false
+        default: 30
+        type: number
+      app-id:
+        description: Optional GitHub App ID for bot-attributed publishing.
+        required: false
+        default: ''
+        type: string
+      bot-name:
+        description: Optional git commit author and bot display name.
+        required: false
+        default: ''
+        type: string
+      bot-email:
+        description: Optional git commit author email.
+        required: false
+        default: ''
+        type: string
+      oidc-audience:
+        description: Optional OIDC audience (defaults to the relay origin).
+        required: false
+        default: ''
+        type: string
+      metadata-json:
+        description: Optional JSON object passed as JobSpec.metadata for downstream plugins.
+        required: false
+        default: ''
+        type: string
+    secrets:
+      app-private-key:
+        description: Optional GitHub App PEM private key for bot-attributed publishing.
+        required: false
+      github-token:
+        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        required: false
+
+jobs:
+  verify-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure bubblewrap for isolated verify
+        if: ${{ inputs.verify != '' }}
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
+          fi
+
+      - name: Run live smoke check and build release context
+        id: smoke
+        shell: bash
+        env:
+          SMOKE_COMMAND: ${{ inputs.smoke-command }}
+          RELEASE_TAG: ${{ inputs.release-tag || github.event.release.tag_name || github.ref_name }}
+          DEPLOY_URL: ${{ inputs.deploy-url }}
+          ALWAYS_RUN_AGENT: ${{ inputs.always-run-agent }}
+        run: |
+          set -euo pipefail
+          CONTEXT_PATH="/tmp/pulld-smoke-context.json"
+          OUTPUT_FILE="/tmp/pulld-smoke-output.log"
+          : > "$OUTPUT_FILE"
+
+          if [ -n "$SMOKE_COMMAND" ]; then
+            set +e
+            env -i \
+              PATH="$PATH" \
+              HOME="$HOME" \
+              USER="${USER:-runner}" \
+              LANG="${LANG:-C.UTF-8}" \
+              TMPDIR="${TMPDIR:-/tmp}" \
+              CI="true" \
+              RELEASE_TAG="$RELEASE_TAG" \
+              DEPLOY_URL="$DEPLOY_URL" \
+              bash -lc "$SMOKE_COMMAND" > "$OUTPUT_FILE" 2>&1
+            SMOKE_EXIT_CODE=$?
+            set -e
+
+            SMOKE_EXIT_CODE="$SMOKE_EXIT_CODE" \
+            CONTEXT_PATH="$CONTEXT_PATH" \
+            OUTPUT_FILE="$OUTPUT_FILE" \
+            node -e '
+              const fs = require("node:fs")
+              const raw = fs.readFileSync(process.env.OUTPUT_FILE, "utf8")
+              const tail = raw.length > 32000 ? raw.slice(-32000) : raw
+              const exitCode = Number(process.env.SMOKE_EXIT_CODE)
+              const ctx = {
+                releaseTag: process.env.RELEASE_TAG || undefined,
+                deployUrl: process.env.DEPLOY_URL || undefined,
+                smokeCommand: process.env.SMOKE_COMMAND,
+                smokeExitCode: exitCode,
+                smokePassed: exitCode === 0,
+                smokeOutput: tail,
+              }
+              fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
+            '
+
+            if [ "$SMOKE_EXIT_CODE" -eq 0 ] && [ "$ALWAYS_RUN_AGENT" != "true" ]; then
+              {
+                echo "## Post-Release Smoke Verification Passed"
+                echo ""
+                echo "| Field | Value |"
+                echo "| --- | --- |"
+                echo "| Release | \`${RELEASE_TAG}\` |"
+                if [ -n "$DEPLOY_URL" ]; then
+                  echo "| Deploy URL | ${DEPLOY_URL} |"
+                fi
+                echo "| Smoke exit code | \`0\` |"
+                echo "| Agent dispatch | Skipped (smoke check passed) |"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "should_run_agent=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            CONTEXT_PATH="$CONTEXT_PATH" \
+            node -e '
+              const fs = require("node:fs")
+              const ctx = {}
+              if (process.env.RELEASE_TAG) ctx.releaseTag = process.env.RELEASE_TAG
+              if (process.env.DEPLOY_URL) ctx.deployUrl = process.env.DEPLOY_URL
+              fs.writeFileSync(process.env.CONTEXT_PATH, JSON.stringify(ctx, null, 2))
+            '
+          fi
+
+          echo "should_run_agent=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run Pulld Post-Release Verification Action
+        if: ${{ steps.smoke.outputs.should_run_agent == 'true' }}
+        uses: harlan-zw/pulld@main
+        with:
+          relay-url: ${{ inputs.relay-url }}
+          trigger: post_release
+          trust-tier: trusted
+          prompt: ${{ inputs.prompt }}
+          prompt-file: ${{ inputs.prompt-file }}
+          agent: ${{ inputs.agent }}
+          model: ${{ inputs.model }}
+          allowed-outputs: ${{ inputs.allowed-outputs }}
+          verify: ${{ inputs.verify }}
+          max-verify-rounds: ${{ inputs.max-verify-rounds }}
+          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
+          context-file: /tmp/pulld-smoke-context.json
+          app-id: ${{ inputs.app-id }}
+          app-private-key: ${{ secrets.app-private-key }}
+          bot-name: ${{ inputs.bot-name }}
+          bot-email: ${{ inputs.bot-email }}
+          oidc-audience: ${{ inputs.oidc-audience }}
+          metadata-json: ${{ inputs.metadata-json }}
+          github-token: ${{ secrets.github-token || github.token }}

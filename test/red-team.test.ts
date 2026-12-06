@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { buildVerifyEnv } from '../src/action.ts'
+import { buildVerifyEnv, buildVerifyInvocation } from '../src/action.ts'
 import { createSafeOutputsPublisher, validateProposalPolicy } from '../src/publisher.ts'
 import { createPathGuardHookScript, isPermittedHostPath, validateGuardPath } from '../src/sandbox.ts'
 import { buildStrippedSnapshot } from '../src/snapshot.ts'
@@ -224,5 +224,49 @@ describe('phase 1 red-team security suite', () => {
     expect(safe.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined()
     expect(safe.ACTIONS_ID_TOKEN_REQUEST_URL).toBeUndefined()
     expect(safe.PULLD_DAEMON_TOKEN).toBeUndefined()
+  })
+
+  it('attack 7: isolates verifyCommand in bwrap PID namespace so /proc/$PPID/environ is hidden', async () => {
+    const workspaceDir = '/home/runner/work/pulld/pulld'
+    const isolated = buildVerifyInvocation('pnpm test:run', workspaceDir, true)
+    expect(isolated.command).toBe('bwrap')
+    expect(isolated.args).toContain('--die-with-parent')
+    expect(isolated.args).toContain('--unshare-pid')
+    expect(isolated.args).toContain('--unshare-ipc')
+
+    // --ro-bind / / must precede --proc /proc and --dev /dev so host /proc is shadowed by fresh PID namespace
+    const roBindRootIdx = isolated.args.indexOf('--ro-bind')
+    const procIdx = isolated.args.indexOf('--proc')
+    const devIdx = isolated.args.indexOf('--dev')
+    expect(roBindRootIdx).toBeGreaterThan(-1)
+    expect(procIdx).toBeGreaterThan(roBindRootIdx)
+    expect(isolated.args[procIdx + 1]).toBe('/proc')
+    expect(devIdx).toBeGreaterThan(roBindRootIdx)
+    expect(isolated.args[devIdx + 1]).toBe('/dev')
+
+    // --tmpfs /tmp must precede --bind workspaceDir so workspaces under /tmp remain accessible
+    const tmpfsIdx = isolated.args.indexOf('--tmpfs')
+    const bindWsIdx = isolated.args.indexOf('--bind')
+    expect(tmpfsIdx).toBeGreaterThan(-1)
+    expect(bindWsIdx).toBeGreaterThan(tmpfsIdx)
+    expect(isolated.args.slice(bindWsIdx, bindWsIdx + 3)).toEqual(['--bind', workspaceDir, workspaceDir])
+
+    const sepIdx = isolated.args.lastIndexOf('--')
+    expect(isolated.args.slice(sepIdx)).toEqual(['--', 'bash', '-lc', 'pnpm test:run'])
+
+    const fallback = buildVerifyInvocation('pnpm test:run', workspaceDir, false)
+    expect(fallback).toEqual({ command: 'bash', args: ['-lc', 'pnpm test:run'] })
+
+    // If bwrap is usable on this host, prove parent PID environ is unreachable inside the isolated verify shell
+    const canRunBwrap = await execFileAsync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true']).then(() => true, () => false)
+    if (canRunBwrap) {
+      const ws = await makeTempDir('pulld-rt-bwrap-')
+      const probe = buildVerifyInvocation(`test ! -e /proc/${process.pid}/environ && echo HIDDEN`, ws, true)
+      const { stdout } = await execFileAsync(probe.command, probe.args, {
+        cwd: ws,
+        env: buildVerifyEnv(process.env),
+      })
+      expect(stdout.trim()).toBe('HIDDEN')
+    }
   })
 })
