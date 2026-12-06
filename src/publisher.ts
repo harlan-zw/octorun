@@ -20,6 +20,7 @@ import {
 import { isProtectedPath } from './profile.ts'
 import { isValidStateKey, normalizeStateKey } from './protocol.ts'
 import {
+  cleanFindingSummary,
   extractBlockingSummaries,
   extractFindingFingerprints,
   findingFingerprint,
@@ -650,7 +651,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             const currentBlocking = new Set(
               scrubbed.findings
                 .filter(f => f.blocking)
-                .map(f => f.summary.trim().replace(/\.+$/, '').toLowerCase()),
+                .map(f => cleanFindingSummary(f.summary).toLowerCase()),
             )
             const fixed = previousBlocking.filter(summary => !currentBlocking.has(summary.toLowerCase()))
             if (fixed.length > 0)
@@ -778,7 +779,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             if (Array.isArray(listed.value.data)) {
               for (const rawItem of listed.value.data) {
                 const item = githubObject(rawItem)
-                if (!item || typeof item.body !== 'string' || !isTrustedStateAuthor(item, trustOptions))
+                if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
                   continue
                 for (const fp of extractFindingFingerprints(item.body))
                   existingFingerprints.add(fp)

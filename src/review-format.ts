@@ -89,7 +89,7 @@ function cleanText(value: string): string {
     .trim()
 }
 
-function cleanFindingSummary(value: string): string {
+export function cleanFindingSummary(value: string): string {
   return cleanLine(value)
     .replace(OPTIONAL_FOLLOW_UP_PREFIX, '')
     .replace(/\.+$/, '')
