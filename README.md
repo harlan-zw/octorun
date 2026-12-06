@@ -13,6 +13,12 @@ Pulld requires Node.js 24 or newer.
 Set `PULLD_RELAY_URL` once as an organization or repository variable.
 No static relay secret is required.
 
+For custom bot attribution, add `secrets: inherit` and configure one optional credential pair:
+
+- **GitHub App bot:** Set `PULLD_APP_ID` as a variable and `PULLD_APP_PRIVATE_KEY` as a secret.
+- **User bot:** Set `PULLD_GITHUB_TOKEN` as a secret.
+- **Default:** Leave both unset to publish with `GITHUB_TOKEN`.
+
 Add `.github/workflows/pulld.yml` to any repository (see [examples/workflows/pulld.yml](examples/workflows/pulld.yml)):
 
 ```yaml
@@ -36,32 +42,54 @@ permissions:
 
 jobs:
   pulld:
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
+    secrets: inherit
 ```
 
 You never need to edit this GitHub Actions workflow again.
-Pulld reads `vars.PULLD_RELAY_URL` automatically and exits neutrally when `PULLD_RELAY_URL` is unset or no daemon is online.
+Pulld reads `vars.PULLD_RELAY_URL` automatically.
+If `PULLD_RELAY_URL` is unset or no daemon is online, Pulld exits neutrally.
 Pulld resolves prompts, triggers, and safe output defaults from `.pulld.yaml` and the GitHub event.
 
 ### Customize in `.pulld.yaml`
 
-Keep repository policy and review configuration declarative in `.pulld.yaml` on your default branch:
+Keep repository policy and review settings declarative in `.pulld.yaml` on your default branch:
 
 ```yaml
-version: 1
-
-review:
-  roles:
-    - correctness
-    - security
+preset: balanced
+verify: pnpm check
+autoMerge: false
+reviewers:
+  - correctness
+  - security
+mergeRisk:
   ignorePaths:
     - '**/dist/**'
-
-gate:
-  enabled: true
-  skipProseOnly: true
-  directionMode: live
+    - '**/*.snap'
+  sensitivePaths:
+    - '**/migrations/**'
+    - '**/auth/**'
+protectedPaths:
+  - 'deploy/**'
+labels:
+  ready: ready
+  spec: needs-spec
+  needsInfo: needs-info
 ```
+
+Active `.pulld.yaml` fields:
+
+| Field | Purpose |
+| --- | --- |
+| `preset` | Starter review preset (`strict`, `balanced`, `frugal`, or `rapid`). Defaults to `balanced`. |
+| `verify` | Shell command run in-runner inside Bubblewrap to verify agent patches. |
+| `autoMerge` | Enable opt-in auto-merge for verified low-risk pull requests (`true` or `false`). |
+| `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |
+| `mergeRisk.sensitivePaths` | Glob patterns that elevate review risk and model tier. |
+| `mergeRisk.ignorePaths` | Glob patterns excluded from merge-risk scoring and review noise. |
+| `protectedPaths` | Glob patterns that block agent patch proposals. |
+| `labels` | Label names for `ready`, `spec`, and `needsInfo`. |
 
 ### Start the Local Daemon
 
@@ -95,6 +123,7 @@ For Linux hosts, install [examples/sandbox/pulld-daemon-bwrap.service](examples/
 
 Call any reusable GitHub Actions workflow pinned to `@v0`.
 Every reusable workflow treats `relay-url` as optional and falls back to `vars.PULLD_RELAY_URL`.
+Pass `secrets: inherit` to also inherit optional bot identity (`PULLD_APP_ID` + `PULLD_APP_PRIVATE_KEY`, or `PULLD_GITHUB_TOKEN`).
 
 | Reusable workflow | Purpose | Example |
 | --- | --- | --- |
@@ -134,23 +163,21 @@ Pass a repository-relative TypeScript or JavaScript file via `script` (for examp
 
 Import `pulld/presets` to resolve typed review policies and merge-risk gates from four built-in presets:
 
-| Preset | Focus | Reviewers | Default model tier | Post-merge check |
-| --- | --- | --- | --- | --- |
-| `strict` | Maximum safety | `correctness`, `security`, `regression` | `flagship` | `release-and-smoke` |
-| `balanced` | Speed and safety | `correctness` | `flagship` (`standard` stage 1) | `deploy-and-smoke` |
-| `frugal` | Minimum token cost | `correctness` | `standard` (`fast` stage 1) | `ci-only` |
-| `rapid` | Maximum ship speed | `correctness` | `fast` | `light-smoke` |
+| Preset | Focus | Reviewers | Default model tier |
+| --- | --- | --- | --- |
+| `strict` | Maximum safety | `correctness`, `security`, `regression` | `flagship` |
+| `balanced` | Speed and safety | `correctness` | `flagship` (`standard` stage 1) |
+| `frugal` | Minimum token cost | `correctness` | `standard` (`fast` stage 1) |
+| `rapid` | Maximum ship speed | `correctness` | `fast` |
 
 High-risk changes (sensitive paths, external forks, or low ease scores) always elevate to the `flagship` model tier across every preset.
 
 ```ts
-import { createPresetPlugin, resolveReviewPolicy } from 'pulld/presets'
+import { resolveReviewPolicy } from 'pulld/presets'
 
 const resolved = resolveReviewPolicy({ preset: 'strict' })
-if (resolved._tag === 'Ok') {
-  const plugin = createPresetPlugin({ policy: resolved.value })
-  console.log(plugin.name)
-}
+if (resolved._tag === 'Ok')
+  console.log(resolved.value.reviewers)
 ```
 
 ## CLI Commands

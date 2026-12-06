@@ -89,6 +89,12 @@ export interface IssueTriageCommentInput {
   disclosure?: string
 }
 
+export interface ReviewRiskFlag {
+  kind: 'delicate' | 'review'
+  label: string
+  reason?: string
+}
+
 export interface CanonicalReviewInput {
   repository?: string
   headSha?: string
@@ -98,6 +104,8 @@ export interface CanonicalReviewInput {
   worth?: ReviewWorthTier
   visionFit?: ReviewVisionFit
   scopeFit?: ReviewScopeFit
+  riskFlag?: ReviewRiskFlag
+  autoMergeEnabled?: boolean
   summaryNote?: string
   backend?: string
   model?: string
@@ -633,15 +641,36 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     ? `V${isHardReject ? 0 : worthToValue(input.worth, input.visionFit ?? 'Aligned')}`
     : undefined
 
+  const riskLabel = input.riskFlag ? cleanLine(input.riskFlag.label) : ''
+  const riskReason = !isHardReject && blocking.length === 0 && input.riskFlag?.reason
+    ? cleanLine(input.riskFlag.reason)
+    : ''
+
   const status = isHardReject
     ? statusLine('act', 'Dismissal recommended', valueBadge)
     : blocking.length > 0
       ? statusLine('act', 'Blocked', joinDetail(`${plural(blocking.length, 'issue')} to fix before merge`, valueBadge))
-      : advisoryRisk
-        ? statusLine('work', 'Review', joinDetail(listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined, valueBadge))
-        : listedFollowUps.length > 0
-          ? statusLine('ready', 'Ready', joinDetail(plural(listedFollowUps.length, 'follow-up'), valueBadge))
-          : statusLine('ready', 'Ready', valueBadge)
+      : input.riskFlag
+        ? statusLine(
+            'work',
+            input.riskFlag.kind === 'delicate' ? 'Delicate' : 'Review',
+            joinDetail(
+              riskLabel || undefined,
+              listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined,
+              valueBadge,
+            ),
+          )
+        : advisoryRisk
+          ? statusLine('work', 'Review', joinDetail(listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined, valueBadge))
+          : statusLine(
+              'ready',
+              'Ready',
+              joinDetail(
+                input.autoMergeEnabled === true ? 'auto-merge' : undefined,
+                listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined,
+                valueBadge,
+              ),
+            )
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
@@ -655,10 +684,11 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
 
   const commitRef = commitLink(input.repository, input.headSha)
   const cleanReviewLine = !isHardReject && blocking.length === 0
-    ? listedFollowUps.length === 0
+    ? listedFollowUps.length === 0 && !input.riskFlag
       ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
       : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
     : ''
+  const riskReasonLine = riskReason ? `Needs human review: ${riskReason}` : ''
 
   const cleanSummaryNote = input.summaryNote ? cleanLine(input.summaryNote) : ''
 
@@ -680,6 +710,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
   const fixedAndReviewLines: string[] = [
     ...(fixedLines.length > 0 ? [...fixedLines, ''] : []),
     ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
+    ...(riskReasonLine ? [riskReasonLine, ''] : []),
     ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
   ]
 
@@ -939,7 +970,7 @@ export function renderIssueTriageComment(input: IssueTriageCommentInput): string
     )
   }
 
-  if (input.showImplementCheckbox)
+  if (input.showImplementCheckbox && input.outcome === 'ready')
     lines.push('', '- [ ] Implement this plan <!-- pulld:action:implement-plan -->')
 
   lines.push(

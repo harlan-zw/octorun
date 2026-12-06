@@ -1,4 +1,5 @@
 import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
+import type { EaseTier, MergeRiskFloorResult, PullRequestFile } from './presets/merge-risk.ts'
 import type { PublisherIdentity } from './profile.ts'
 import type {
   AgentBackend,
@@ -7,6 +8,7 @@ import type {
   JobSpec,
   JobTerminalStatus,
   JobTrigger,
+  ModelTier,
   RelayToClientFrame,
   SafeOutputProposal,
   SafeOutputType,
@@ -14,6 +16,7 @@ import type {
 } from './protocol.ts'
 import type { PublishedOutput, SafeOutputsPublisher, TrustedStateAuthorOptions } from './publisher.ts'
 import type { RepoPulldConfig } from './repo-policy.ts'
+import type { ReviewRiskFlag } from './review-format.ts'
 import type { JsonObject, Result, TaskFailure, Usage } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
@@ -35,7 +38,9 @@ import {
 } from './github-auth.ts'
 import { parseGitHubCommand } from './github-commands.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
-import { isBlockingFinding } from './presets/scoring.ts'
+import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
+import { selectEffectiveModelTier } from './presets/policy.ts'
+import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, isBlockingFinding } from './presets/scoring.ts'
 import {
   clampAllowedOutputsForTrustTier,
   isValidStateKey,
@@ -48,6 +53,7 @@ import {
 } from './protocol.ts'
 import {
   createSafeOutputsPublisher,
+  extractPatchPaths,
   formatStateMarker,
   isTrustedBotAuthor,
   isTrustedMaintainerAuthor,
@@ -73,6 +79,7 @@ import {
   formatOverviewMarker,
   formatReviewedShaMarker,
   formatReviewFooter,
+  formatTriageMarker,
 } from './review-format.ts'
 import { truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
@@ -1083,6 +1090,489 @@ async function isTrustedCheckboxEditor(
   return false
 }
 
+const MAX_PR_FILES_PAGES = 5
+const VALID_PR_FILE_STATUSES = new Set<PullRequestFile['status']>([
+  'added',
+  'removed',
+  'modified',
+  'renamed',
+  'copied',
+  'changed',
+  'unchanged',
+])
+const TRIAGE_EASE_REGEX = /\bease\s+([0-5])\/5\b/i
+
+async function fetchPullRequestFiles(
+  repoPath: string,
+  prNumber: number,
+  apiBase: string,
+  githubRest: GitHubRestFn,
+): Promise<Result<{ files: PullRequestFile[], hasBinaryFiles: boolean }, TaskFailure>> {
+  const files: PullRequestFile[] = []
+  let hasBinaryFiles = false
+  let nextPath: string | null = `${repoPath}/pulls/${prNumber}/files?per_page=100`
+  let pages = 0
+  while (nextPath && pages < MAX_PR_FILES_PAGES) {
+    pages++
+    const res = await githubRest('read', nextPath)
+    if (res._tag === 'Err')
+      return res
+    if (!Array.isArray(res.value.data)) {
+      return err({
+        _tag: 'Permanent',
+        message: `GitHub returned an invalid file list for PR #${prNumber}.`,
+      })
+    }
+    for (const rawFile of res.value.data) {
+      const fileObj = githubObject(rawFile)
+      const filename = typeof fileObj?.filename === 'string' && fileObj.filename.trim().length > 0
+        ? fileObj.filename.trim()
+        : undefined
+      if (!filename)
+        continue
+      const rawStatus = typeof fileObj?.status === 'string' ? fileObj.status.trim().toLowerCase() : 'modified'
+      const status: PullRequestFile['status'] = VALID_PR_FILE_STATUSES.has(rawStatus as PullRequestFile['status'])
+        ? (rawStatus as PullRequestFile['status'])
+        : 'modified'
+      const additions = typeof fileObj?.additions === 'number' && Number.isFinite(fileObj.additions) && fileObj.additions >= 0
+        ? Math.trunc(fileObj.additions)
+        : 0
+      const deletions = typeof fileObj?.deletions === 'number' && Number.isFinite(fileObj.deletions) && fileObj.deletions >= 0
+        ? Math.trunc(fileObj.deletions)
+        : 0
+      const previousFilename = typeof fileObj?.previous_filename === 'string' && fileObj.previous_filename.trim().length > 0
+        ? fileObj.previous_filename.trim()
+        : null
+      files.push({
+        path: filename,
+        status,
+        additions,
+        deletions,
+        previousFilename,
+      })
+    }
+    const links = parseGitHubLinkHeader(res.value.linkHeader)
+    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+  }
+  if (nextPath !== null) {
+    // Fail closed when PR exceeds 5 file pages so risk floor never underestimates.
+    hasBinaryFiles = true
+    files.push({
+      path: '__pulld_truncated_pr_files__',
+      status: 'modified',
+      additions: 1000,
+      deletions: 0,
+      previousFilename: null,
+    })
+  }
+  return ok({ files, hasBinaryFiles })
+}
+
+function mapGitStatusCode(rawCode: string): PullRequestFile['status'] {
+  const code = rawCode.charAt(0).toUpperCase()
+  switch (code) {
+    case 'A':
+      return 'added'
+    case 'D':
+      return 'removed'
+    case 'R':
+      return 'renamed'
+    case 'C':
+      return 'copied'
+    default:
+      return 'modified'
+  }
+}
+
+async function collectPullRequestFilesFromGit(
+  workspaceDir: string,
+  baseRef: string | undefined,
+): Promise<{ files: PullRequestFile[], hasBinaryFiles: boolean } | null> {
+  if (!baseRef || !/^[\w./-]{1,256}$/.test(baseRef) || baseRef.startsWith('-') || baseRef.includes('..'))
+    return null
+  const candidates = baseRef.startsWith('origin/') || baseRef.startsWith('refs/')
+    ? [baseRef]
+    : [`origin/${baseRef}`, baseRef]
+  let resolvedBase: string | null = null
+  for (const candidate of candidates) {
+    const verified = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
+      cwd: workspaceDir,
+      maxBuffer: 64 * 1024,
+    }).then(() => candidate, () => null)
+    if (verified !== null) {
+      resolvedBase = verified
+      break
+    }
+  }
+  if (!resolvedBase)
+    return null
+
+  const nameStatusRes = await execFileAsync('git', ['diff', '--name-status', '-z', `${resolvedBase}...HEAD`], {
+    cwd: workspaceDir,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  }).then(r => r.stdout, () => null)
+  const numstatRes = await execFileAsync('git', ['diff', '--numstat', '-z', `${resolvedBase}...HEAD`], {
+    cwd: workspaceDir,
+    encoding: 'utf8',
+    maxBuffer: 4 * 1024 * 1024,
+  }).then(r => r.stdout, () => null)
+  if (nameStatusRes === null || numstatRes === null)
+    return null
+
+  const statusByPath = new Map<string, { status: PullRequestFile['status'], previousFilename: string | null }>()
+  const nsTokens = nameStatusRes.split('\0')
+  for (let i = 0; i < nsTokens.length; i++) {
+    const code = nsTokens[i]
+    if (!code)
+      continue
+    const upper = code.charAt(0).toUpperCase()
+    if (upper === 'R' || upper === 'C') {
+      const oldPath = nsTokens[i + 1] ?? ''
+      const newPath = nsTokens[i + 2] ?? ''
+      i += 2
+      if (newPath)
+        statusByPath.set(newPath, { status: mapGitStatusCode(code), previousFilename: oldPath || null })
+    }
+    else {
+      const filePath = nsTokens[i + 1] ?? ''
+      i += 1
+      if (filePath)
+        statusByPath.set(filePath, { status: mapGitStatusCode(code), previousFilename: null })
+    }
+  }
+
+  const files: PullRequestFile[] = []
+  let hasBinaryFiles = false
+  const numTokens = numstatRes.split('\0')
+  for (let i = 0; i < numTokens.length; i++) {
+    const entry = numTokens[i]
+    if (!entry)
+      continue
+    const tabParts = entry.split('\t')
+    if (tabParts.length < 3)
+      continue
+    const rawAdd = tabParts[0] ?? '0'
+    const rawDel = tabParts[1] ?? '0'
+    let filePath = tabParts.slice(2).join('\t')
+    let previousFilename: string | null = null
+    if (filePath === '') {
+      previousFilename = (numTokens[i + 1] ?? '') || null
+      filePath = numTokens[i + 2] ?? ''
+      i += 2
+    }
+    if (!filePath)
+      continue
+    if (rawAdd === '-' || rawDel === '-')
+      hasBinaryFiles = true
+    const additions = rawAdd === '-' ? 0 : Math.max(0, Number.parseInt(rawAdd, 10) || 0)
+    const deletions = rawDel === '-' ? 0 : Math.max(0, Number.parseInt(rawDel, 10) || 0)
+    const statusInfo = statusByPath.get(filePath)
+    files.push({
+      path: filePath,
+      status: statusInfo?.status ?? 'modified',
+      additions,
+      deletions,
+      previousFilename: statusInfo?.previousFilename ?? previousFilename,
+    })
+  }
+
+  return { files, hasBinaryFiles }
+}
+
+function buildPatchPullRequestFiles(diff: string): PullRequestFile[] {
+  const filesByPath = new Map<string, PullRequestFile>()
+  const lines = diff.replace(/\r\n/g, '\n').split('\n')
+
+  let currentPath: string | null = null
+  let currentPrev: string | null = null
+  let currentStatus: PullRequestFile['status'] = 'modified'
+  let currentAdditions = 0
+  let currentDeletions = 0
+
+  const flush = () => {
+    if (!currentPath)
+      return
+    const existing = filesByPath.get(currentPath)
+    if (existing) {
+      existing.additions += currentAdditions
+      existing.deletions += currentDeletions
+      if (existing.previousFilename === null && currentPrev !== null)
+        existing.previousFilename = currentPrev
+    }
+    else {
+      filesByPath.set(currentPath, {
+        path: currentPath,
+        status: currentStatus,
+        additions: currentAdditions,
+        deletions: currentDeletions,
+        previousFilename: currentPrev,
+      })
+    }
+    currentPath = null
+    currentPrev = null
+    currentStatus = 'modified'
+    currentAdditions = 0
+    currentDeletions = 0
+  }
+
+  const stripDiffPrefix = (raw: string, prefix: 'a/' | 'b/'): string => {
+    const trimmed = raw.trim().replace(/^"(.*)"$/, '$1')
+    if (trimmed === '/dev/null')
+      return ''
+    return trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed
+  }
+
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      flush()
+      const sectionPaths = extractPatchPaths(line)
+      if (sectionPaths.length >= 2) {
+        currentPrev = sectionPaths[0] !== sectionPaths[1] ? sectionPaths[0]! : null
+        currentPath = sectionPaths[1]!
+      }
+      else if (sectionPaths.length === 1) {
+        currentPath = sectionPaths[0]!
+      }
+      continue
+    }
+    if (line.startsWith('new file mode ')) {
+      currentStatus = 'added'
+      continue
+    }
+    if (line.startsWith('deleted file mode ')) {
+      currentStatus = 'removed'
+      continue
+    }
+    if (line.startsWith('rename from ')) {
+      currentStatus = 'renamed'
+      const fromPath = stripDiffPrefix(line.slice('rename from '.length), 'a/')
+      if (fromPath)
+        currentPrev = fromPath
+      continue
+    }
+    if (line.startsWith('rename to ')) {
+      currentStatus = 'renamed'
+      const toPath = stripDiffPrefix(line.slice('rename to '.length), 'b/')
+      if (toPath)
+        currentPath = toPath
+      continue
+    }
+    if (line.startsWith('--- ')) {
+      const raw = (line.slice(4).split('\t')[0] ?? '').trim()
+      if (raw === '/dev/null') {
+        currentStatus = 'added'
+      }
+      else if (!currentPath) {
+        const stripped = stripDiffPrefix(raw, 'a/')
+        if (stripped)
+          currentPath = stripped
+      }
+      continue
+    }
+    if (line.startsWith('+++ ')) {
+      const raw = (line.slice(4).split('\t')[0] ?? '').trim()
+      if (raw === '/dev/null') {
+        currentStatus = 'removed'
+      }
+      else {
+        const stripped = stripDiffPrefix(raw, 'b/')
+        if (stripped) {
+          if (currentPath && currentPath !== stripped && currentPrev === null)
+            currentPrev = currentPath
+          currentPath = stripped
+        }
+      }
+      continue
+    }
+    if (line.startsWith('+') && !line.startsWith('+++'))
+      currentAdditions++
+    else if (line.startsWith('-') && !line.startsWith('---'))
+      currentDeletions++
+  }
+  flush()
+
+  const coveredPaths = new Set<string>()
+  for (const file of filesByPath.values()) {
+    coveredPaths.add(file.path)
+    if (file.previousFilename)
+      coveredPaths.add(file.previousFilename)
+  }
+  for (const extractedPath of extractPatchPaths(diff)) {
+    if (!coveredPaths.has(extractedPath)) {
+      coveredPaths.add(extractedPath)
+      filesByPath.set(extractedPath, {
+        path: extractedPath,
+        status: 'modified',
+        additions: 1,
+        deletions: 0,
+        previousFilename: null,
+      })
+    }
+  }
+
+  return [...filesByPath.values()]
+}
+
+async function fetchIssueTriageEase(
+  repoPath: string,
+  issueNumber: number,
+  trustOptions: TrustedStateAuthorOptions,
+  apiBase: string,
+  githubRest: GitHubRestFn,
+): Promise<Result<EaseTier | null, TaskFailure>> {
+  const triageMarker = formatTriageMarker(issueNumber)
+  let nextPath: string | null = `${repoPath}/issues/${issueNumber}/comments?per_page=100`
+  for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
+    const listed = await githubRest('comment', nextPath)
+    if (listed._tag === 'Err')
+      return listed
+    if (Array.isArray(listed.value.data)) {
+      for (const rawItem of listed.value.data) {
+        const item = githubObject(rawItem)
+        if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
+          continue
+        if (!item.body.trimStart().startsWith(triageMarker))
+          continue
+        const match = TRIAGE_EASE_REGEX.exec(item.body)
+        if (match?.[1])
+          return ok(Number(match[1]) as EaseTier)
+      }
+    }
+    const links = parseGitHubLinkHeader(listed.value.linkHeader)
+    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+  }
+  return ok(null)
+}
+
+function evaluatePostReviewGovernance(input: {
+  postReview: Extract<SafeOutputProposal, { type: 'post_review' }> | undefined
+  floor: MergeRiskFloorResult | undefined
+  trustTier: TrustTier
+  dismissedFingerprints: ReadonlySet<string>
+  repoConfig: RepoPulldConfig
+}): {
+  riskFlag: ReviewRiskFlag | undefined
+  autoMergeAllowed: boolean
+  autoMergeDenyReason: string | undefined
+} {
+  const { postReview, floor, trustTier, dismissedFingerprints, repoConfig } = input
+  const activeFindings = postReview?.findings !== undefined
+    ? (dismissedFingerprints.size > 0
+        ? postReview.findings.filter(f => !dismissedFingerprints.has(findingFingerprint(f)))
+        : postReview.findings)
+    : undefined
+  const blockingCount = activeFindings !== undefined
+    ? activeFindings.filter(isBlockingFinding).length
+    : postReview?.event === 'REQUEST_CHANGES'
+      ? 1
+      : 0
+  const advisoryRisk = activeFindings !== undefined ? hasAdvisoryFindingRisk(activeFindings) : false
+  const worth = postReview?.worth
+  const visionFit = postReview?.visionFit
+  const scopeFit = postReview?.scopeFit
+  const isHardReject = worth === 0 || visionFit === 'Misaligned' || scopeFit === 'WrongPremise'
+
+  if (floor) {
+    assessPullRequest({
+      worth: worth ?? 3,
+      ...(visionFit !== undefined ? { visionFit } : {}),
+      ...(scopeFit !== undefined ? { scopeFit } : {}),
+      floor,
+      ciStatus: 'pending',
+      ...(activeFindings !== undefined ? { findings: activeFindings } : {}),
+      isUntrustedAuthor: trustTier === 'untrusted',
+      isFork: trustTier === 'untrusted',
+      isProseOnly: floor.isProseOnly,
+      hasTargetedTest: floor.testFiles > 0,
+      policy: repoConfig.policy,
+    })
+  }
+
+  let riskFlag: ReviewRiskFlag | undefined
+  if (blockingCount === 0 && !isHardReject) {
+    if (floor?.hasProtectedPaths) {
+      riskFlag = {
+        kind: 'delicate',
+        label: 'protected path',
+        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+      }
+    }
+    else if (floor?.hasSensitivePaths) {
+      riskFlag = {
+        kind: 'delicate',
+        label: 'sensitive path',
+        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+      }
+    }
+    else if (worth === 5) {
+      riskFlag = {
+        kind: 'delicate',
+        label: 'critical change',
+        reason: 'Critical-worth change requires human sign-off.',
+      }
+    }
+    else if (trustTier === 'untrusted') {
+      riskFlag = {
+        kind: 'review',
+        label: 'fork PR',
+        reason: 'External fork pull request requires maintainer review.',
+      }
+    }
+    else if (scopeFit === 'ScopeCreep') {
+      riskFlag = {
+        kind: 'review',
+        label: 'scope creep',
+        reason: 'Pull request scope extends beyond its stated goal.',
+      }
+    }
+    else if (visionFit === 'Reconsider') {
+      riskFlag = {
+        kind: 'review',
+        label: 'vision check',
+        reason: 'Alignment with repository direction needs confirmation.',
+      }
+    }
+    else if (floor && (floor.risk._tag === 'Sensitive' || floor.easeFloor <= 2)) {
+      riskFlag = {
+        kind: 'delicate',
+        label: 'high risk',
+        ...(floor.reasons[0] ? { reason: floor.reasons[0] } : {}),
+      }
+    }
+  }
+
+  let autoMergeDenyReason: string | undefined
+  if (!floor)
+    autoMergeDenyReason = 'merge risk floor could not be verified'
+  else if (floor.risk._tag !== 'Contained')
+    autoMergeDenyReason = `merge risk is ${floor.risk._tag} (${floor.reasons[0] ?? floor.risk.reason})`
+  else if (floor.hasProtectedPaths)
+    autoMergeDenyReason = 'pull request touches protected paths'
+  else if (floor.hasSensitivePaths)
+    autoMergeDenyReason = 'pull request touches sensitive paths'
+  else if (trustTier === 'untrusted')
+    autoMergeDenyReason = 'untrusted or external fork pull requests are not eligible'
+  else if (blockingCount > 0)
+    autoMergeDenyReason = `${blockingCount} blocking finding(s) remain`
+  else if (advisoryRisk)
+    autoMergeDenyReason = 'advisory finding risk requires human review'
+  else if (visionFit !== undefined && visionFit !== 'Aligned')
+    autoMergeDenyReason = `visionFit is ${visionFit}`
+  else if (scopeFit !== undefined && scopeFit !== 'Focused')
+    autoMergeDenyReason = `scopeFit is ${scopeFit}`
+  else if (worth !== undefined && (worth <= 1 || worth >= 5))
+    autoMergeDenyReason = `worth ${worth} is outside auto-merge range (2 to 4)`
+  else if (floor.easeFloor < repoConfig.policy.fastMerge.minEase)
+    autoMergeDenyReason = `ease floor ${floor.easeFloor} is below fastMerge.minEase ${repoConfig.policy.fastMerge.minEase}`
+
+  return {
+    riskFlag,
+    autoMergeAllowed: autoMergeDenyReason === undefined,
+    autoMergeDenyReason,
+  }
+}
+
 function hasBlockingReviewOutcome(
   proposals: readonly SafeOutputProposal[],
   dismissedFingerprints?: ReadonlySet<string>,
@@ -1144,11 +1634,6 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const apiBase = (options.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
   const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
   const hasGitHubAuth = Boolean(derivedAppAuth || options.githubToken?.trim())
-  const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
-  const trustOptions: TrustedStateAuthorOptions = {
-    ...(options.identity?.actorLogin ? { actorLogin: options.identity.actorLogin } : {}),
-    ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
-  }
 
   const githubRest: GitHubRestFn = async (access, path, init = {}) => {
     let authToken: string | undefined
@@ -1193,6 +1678,36 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     if (json._tag === 'Err')
       return json
     return ok({ status: response.value.status, data: json.value, linkHeader })
+  }
+
+  let resolvedIdentity: PublisherIdentity | undefined = options.identity
+  let botIdentityLookupAttempted = false
+  const ensureBotIdentityResolved = async (): Promise<void> => {
+    if (botIdentityLookupAttempted)
+      return
+    botIdentityLookupAttempted = true
+    if (!options.githubToken?.trim() || derivedAppAuth || options.identity?.actorLogin?.trim())
+      return
+    const userRes = await githubRest('read', '/user')
+    if (userRes._tag === 'Ok' && userRes.value.status === 200) {
+      const userObj = githubObject(userRes.value.data)
+      const login = typeof userObj?.login === 'string' ? userObj.login.trim() : ''
+      if (login.length > 0) {
+        resolvedIdentity = {
+          ...(options.identity ?? {}),
+          actorLogin: login,
+        }
+      }
+    }
+    // Best-effort: GITHUB_TOKEN installation tokens cannot call /user and default to github-actions[bot].
+  }
+
+  const getTrustOptions = (): TrustedStateAuthorOptions => {
+    const trustAppId = derivedAppAuth?.appId ?? resolvedIdentity?.appId
+    return {
+      ...(resolvedIdentity?.actorLogin ? { actorLogin: resolvedIdentity.actorLogin } : {}),
+      ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
+    }
   }
 
   // Load repository `.pulld.yaml` defaults (best-effort fallback to balanced defaults).
@@ -1263,7 +1778,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   if (normalizedEventName === 'issue_comment' && effectivePrompt.length === 0) {
     const commentBody = typeof payloadComment?.body === 'string' ? payloadComment.body : ''
     if (eventAction === 'edited') {
-      if (!payloadComment || !isTrustedBotAuthor(payloadComment, trustOptions))
+      if (!payloadComment)
         return returnNeutralNoOp('Ignoring edited comment not owned by Pulld bot. Exiting neutrally.')
 
       const changesObj = githubObject(eventPayload?.changes)
@@ -1272,6 +1787,10 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       const checkedControls = detectCheckedControls(beforeBody, commentBody)
       if (checkedControls.length === 0)
         return returnNeutralNoOp('Comment edit did not check a Pulld action control. Exiting neutrally.')
+
+      await ensureBotIdentityResolved()
+      if (!isTrustedBotAuthor(payloadComment, getTrustOptions()))
+        return returnNeutralNoOp('Ignoring edited comment not owned by Pulld bot. Exiting neutrally.')
 
       const trustedEditor = eventPayload
         ? await isTrustedCheckboxEditor(eventPayload, parsedRepo.value.owner, repoPath, hasGitHubAuth, githubRest)
@@ -1331,7 +1850,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
             allowedOutputs: ['create_issue'],
             ...(options.githubToken ? { token: options.githubToken } : {}),
             ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
-            ...(options.identity ? { identity: options.identity } : {}),
+            ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
             ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
             idempotencyKey: `followup-${control.fingerprint}`,
             fetch: fetchFn,
@@ -1434,10 +1953,17 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       }
     }
     else if (!eventAction || eventAction === 'created') {
-      const configuredHandle = options.identity?.actorLogin?.replace(/\[bot\]$/i, '').trim()
       let parsedCommand = parseGitHubCommand(commentBody, 'pulld')
-      if (parsedCommand._tag === 'Ignored' && configuredHandle && configuredHandle.toLowerCase() !== 'pulld')
-        parsedCommand = parseGitHubCommand(commentBody, configuredHandle)
+      if (parsedCommand._tag === 'Ignored') {
+        if (!isTrustedCommentAuthor(eventPayload, parsedRepo.value.owner))
+          return returnNeutralNoOp('No @pulld command found in comment. Exiting neutrally.')
+        if (/@[a-z0-9]/i.test(commentBody)) {
+          await ensureBotIdentityResolved()
+          const configuredHandle = resolvedIdentity?.actorLogin?.replace(/\[bot\]$/i, '').trim()
+          if (configuredHandle && configuredHandle.toLowerCase() !== 'pulld')
+            parsedCommand = parseGitHubCommand(commentBody, configuredHandle)
+        }
+      }
 
       if (parsedCommand._tag === 'Ignored')
         return returnNeutralNoOp('No @pulld command found in comment. Exiting neutrally.')
@@ -1561,8 +2087,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       if (!isTrustedCommentAuthor(eventPayload, parsedRepo.value.owner))
         return returnNeutralNoOp('Ignoring pull request review comment from non-maintainer actor. Exiting neutrally.')
 
+      await ensureBotIdentityResolved()
       const reviewCommentBody = typeof payloadComment?.body === 'string' ? payloadComment.body : ''
-      const configuredHandle = options.identity?.actorLogin?.replace(/\[bot\]$/i, '').trim()
+      const configuredHandle = resolvedIdentity?.actorLogin?.replace(/\[bot\]$/i, '').trim()
       const escapedHandle = configuredHandle ? configuredHandle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : ''
       const hasBotMention = parseGitHubCommand(reviewCommentBody, 'pulld')._tag !== 'Ignored'
         || /@pulld\b/i.test(reviewCommentBody)
@@ -1575,7 +2102,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           const parentRes = await githubRest('review', `${repoPath}/pulls/comments/${inReplyToId}`)
           if (parentRes._tag === 'Ok') {
             const parentObj = githubObject(parentRes.value.data)
-            if (parentObj && isTrustedBotAuthor(parentObj, trustOptions))
+            if (parentObj && isTrustedBotAuthor(parentObj, getTrustOptions()))
               isReplyToBotComment = true
           }
         }
@@ -1613,6 +2140,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
 
   if (effectivePrompt.length === 0 && !automationScript && !routineName)
     return err({ _tag: 'Configuration', message: 'prompt or prompt-file is required.' })
+
+  await ensureBotIdentityResolved()
+  const trustOptions = getTrustOptions()
 
   // Enrich revert pull requests and inline review comment replies.
   if (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target') {
@@ -1689,7 +2219,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       stateKey,
       ...(options.githubToken ? { token: options.githubToken } : {}),
       ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
-      ...(options.identity ? { identity: options.identity } : {}),
+      ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
       ...(options.githubApiUrl ? { githubApiUrl: options.githubApiUrl } : {}),
       fetch: fetchFn,
       ...(options.signal ? { signal: options.signal } : {}),
@@ -1732,7 +2262,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         allowedOutputs: ['upsert_issue'],
         ...(options.githubToken ? { token: options.githubToken } : {}),
         ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
-        ...(options.identity ? { identity: options.identity } : {}),
+        ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
         ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
         allowedStateKey: stateKey,
         fetch: fetchFn,
@@ -1866,6 +2396,58 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const trigger: JobTrigger = resolvedTrigger ?? inferTriggerFromEvent(options.eventName)
   if (trigger === 'pr_review' && allowedOutputs.includes('post_review') && !/\bfindings\b/i.test(effectivePrompt)) {
     effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${STRUCTURED_REVIEW_PROMPT_ADDENDUM}`
+  }
+
+  // PR pre-flight deterministic merge risk floor and modelTier routing.
+  let mergeRiskFloor: MergeRiskFloorResult | undefined
+  let effectiveModelTier: ModelTier | undefined
+  const isPrPreFlight = trigger === 'pr_review'
+    || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
+  if (isPrPreFlight) {
+    let collectedFiles: { files: PullRequestFile[], hasBinaryFiles: boolean } | null = null
+    if (hasGitHubAuth && effectivePrNumber !== undefined) {
+      const filesRes = await fetchPullRequestFiles(repoPath, effectivePrNumber, apiBase, githubRest)
+      if (filesRes._tag === 'Ok')
+        collectedFiles = filesRes.value
+      else
+        log(`[pulld] system: Warning: failed to fetch pull request files for merge risk floor: ${filesRes.error.message}`)
+    }
+    else if (!hasGitHubAuth && !options.skipSnapshot && options.workspaceDir) {
+      collectedFiles = await collectPullRequestFilesFromGit(options.workspaceDir, options.baseRef)
+    }
+
+    if (collectedFiles !== null) {
+      const hasMergeConflicts = payloadPr?.mergeable_state === 'dirty'
+        || effectiveContextJson?.mergeable_state === 'dirty'
+        || effectiveContextJson?.mergeableState === 'dirty'
+      mergeRiskFloor = evaluateMergeRiskFloor(collectedFiles.files, repoConfig.policy.mergeRisk, {
+        ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
+        ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
+        ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+        ...(collectedFiles.hasBinaryFiles ? { hasBinaryFiles: true } : {}),
+      })
+      effectiveContextJson = {
+        ...(effectiveContextJson ?? {}),
+        mergeRiskFloor: {
+          risk: mergeRiskFloor.risk._tag,
+          easeFloor: mergeRiskFloor.easeFloor,
+          reasons: [...mergeRiskFloor.reasons],
+          isProseOnly: mergeRiskFloor.isProseOnly,
+          hasSensitivePaths: mergeRiskFloor.hasSensitivePaths,
+          hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
+        },
+      }
+      if (trigger === 'pr_review' && !effectiveModel) {
+        effectiveModelTier = selectEffectiveModelTier(repoConfig.policy, {
+          ease: mergeRiskFloor.easeFloor,
+          worth: 3,
+          hasProtectedPaths: mergeRiskFloor.hasProtectedPaths,
+          hasSensitivePaths: mergeRiskFloor.hasSensitivePaths,
+          isExternalFork: trustTier === 'untrusted',
+          isTrivial: mergeRiskFloor.isProseOnly || mergeRiskFloor.prodFiles === 0,
+        })
+      }
+    }
   }
 
   // PR review pre-flight: lookup prior overview, dismissed fingerprints, open inline findings, incremental diff, live Reviewing placeholder, and Check Run mirror.
@@ -2124,6 +2706,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     ...(snapshotUrl ? { snapshotUrl } : {}),
     backend: effectiveAgent,
     ...(effectiveModel ? { model: effectiveModel } : {}),
+    ...(effectiveModelTier ? { modelTier: effectiveModelTier } : {}),
     allowedOutputs,
     limits: {
       timeoutSec: options.timeoutSec ?? 900,
@@ -2513,41 +3096,127 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     finalProposals.push(latestPatchProposal)
 
   const finalStatus: JobTerminalStatus = terminalStatus ?? 'failed'
+
+  // Issue-to-PR implementation drift guard: force draft PR if diff risk dropped sharply from triaged ease.
+  if (finalStatus === 'succeeded' && effectiveIssueNumber !== undefined && hasGitHubAuth && finalProposals.some(p => p.type === 'propose_patch')) {
+    const easeRes = await fetchIssueTriageEase(repoPath, effectiveIssueNumber, trustOptions, apiBase, githubRest)
+    if (easeRes._tag === 'Err') {
+      log(`[pulld] system: Warning: failed to inspect issue #${effectiveIssueNumber} triage comments for drift guard: ${easeRes.error.message}`)
+    }
+    else if (easeRes.value !== null) {
+      const initialEase = easeRes.value
+      for (let i = 0; i < finalProposals.length; i++) {
+        const proposal = finalProposals[i]!
+        if (proposal.type !== 'propose_patch')
+          continue
+        const patchFiles = buildPatchPullRequestFiles(proposal.diff)
+        const patchFloor = evaluateMergeRiskFloor(patchFiles, repoConfig.policy.mergeRisk, {
+          ...(effectiveProtectedPaths ? { extraProtectedPaths: effectiveProtectedPaths } : {}),
+          ...(repoConfig.policy.mergeRisk.ignorePaths ? { ignorePaths: repoConfig.policy.mergeRisk.ignorePaths } : {}),
+        })
+        const drift = detectImplementationDrift({
+          linkedIssueEase: initialEase,
+          diffEaseFloor: patchFloor.easeFloor,
+        })
+        if (drift._tag === 'DemoteToSpec') {
+          const warning = `> **Implementation drift detected:** ${drift.reason} Opened as draft for maintainer review.`
+          finalProposals[i] = {
+            ...proposal,
+            draft: true,
+            body: proposal.body.trim().length > 0 ? `${warning}\n\n${proposal.body}` : warning,
+          }
+          log(`[pulld] system: Implementation drift detected on issue #${effectiveIssueNumber}: ${drift.reason} Forcing draft PR.`)
+        }
+      }
+    }
+  }
+
   const published: PublishedOutput[] = []
 
   if (finalStatus === 'succeeded' && !options.dryRun && finalProposals.length > 0) {
-    const publisher = options.publisher ?? createSafeOutputsPublisher({
-      repository: options.repository,
-      allowedOutputs,
-      ...(options.githubToken ? { token: options.githubToken } : {}),
-      ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
-      ...(options.identity ? { identity: options.identity } : {}),
-      ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
-      ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
-      ...(stateKey ? { allowedStateKey: stateKey } : {}),
-      ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
-      ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
-      ...(options.baseRef ? { baseRef: options.baseRef } : {}),
-      headSha: options.headSha,
-      ...(backend ? { backend } : {}),
-      ...(model ? { model } : {}),
-      ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
-      inlineFollowUps: effectiveInlineFollowUps,
-      allowPushToPrBranch: effectiveAllowPushToPrBranch,
-      ...(diffText ? { diffText } : {}),
-      ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
-      ...(trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
-      jobId: effectiveJobId,
-      fetch: fetchFn,
-      ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+    const postReviewProposal = finalProposals.find(
+      (proposal): proposal is Extract<SafeOutputProposal, { type: 'post_review' }> => proposal.type === 'post_review',
+    )
+    const governance = evaluatePostReviewGovernance({
+      postReview: postReviewProposal,
+      floor: mergeRiskFloor,
+      trustTier,
+      dismissedFingerprints,
+      repoConfig,
     })
 
-    const publishRes = await publisher.publishAll(finalProposals, options.signal)
-    if (publishRes._tag === 'Err') {
-      await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
-      return publishRes
+    const mainProposals = finalProposals.filter(proposal => proposal.type !== 'enable_auto_merge')
+    const autoMergeProposals = finalProposals.filter(
+      (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
+    )
+
+    const buildPublisher = (extra: { riskFlag?: ReviewRiskFlag, autoMergeEnabled?: boolean } = {}): SafeOutputsPublisher =>
+      options.publisher ?? createSafeOutputsPublisher({
+        repository: options.repository,
+        allowedOutputs,
+        ...(options.githubToken ? { token: options.githubToken } : {}),
+        ...(derivedAppAuth ? { appAuth: derivedAppAuth } : {}),
+        ...(resolvedIdentity ? { identity: resolvedIdentity } : {}),
+        ...(effectiveProtectedPaths ? { protectedPaths: effectiveProtectedPaths } : {}),
+        ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
+        ...(stateKey ? { allowedStateKey: stateKey } : {}),
+        ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
+        ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
+        ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+        headSha: options.headSha,
+        ...(backend ? { backend } : {}),
+        ...(model ? { model } : {}),
+        ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+        inlineFollowUps: effectiveInlineFollowUps,
+        allowPushToPrBranch: effectiveAllowPushToPrBranch,
+        ...(diffText ? { diffText } : {}),
+        ...(dismissedFingerprints.size > 0 ? { dismissedFingerprints } : {}),
+        ...(trigger === 'pr_review' ? { showControls: true, commands: ['@pulld review', '@pulld repair'] } : {}),
+        ...(extra.riskFlag ? { riskFlag: extra.riskFlag } : {}),
+        ...(extra.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
+        mergeRiskPolicy: repoConfig.policy.mergeRisk,
+        reviewPolicy: repoConfig.policy,
+        jobId: effectiveJobId,
+        fetch: fetchFn,
+        ...(options.githubApiUrl ? { apiUrl: options.githubApiUrl } : {}),
+      })
+
+    // Run gated enable_auto_merge separately so GraphQL rejections never abort review publishing.
+    let autoMergeEnabled = false
+    const autoMergePublished: PublishedOutput[] = []
+    if (autoMergeProposals.length > 0) {
+      if (!governance.autoMergeAllowed) {
+        log(`[pulld] system: Dropping enable_auto_merge proposal(s): ${governance.autoMergeDenyReason ?? 'safety gate not satisfied'}.`)
+      }
+      else {
+        const autoMergePublisher = buildPublisher()
+        for (const autoMergeProposal of autoMergeProposals) {
+          const autoMergeRes = await autoMergePublisher.publish(autoMergeProposal, options.signal)
+          if (autoMergeRes._tag === 'Err') {
+            log(`[pulld] system: Warning: enable_auto_merge failed (non-fatal): ${autoMergeRes.error.message}`)
+          }
+          else {
+            autoMergePublished.push(autoMergeRes.value)
+            if (autoMergeRes.value.type === 'enable_auto_merge' && autoMergeRes.value.enabled)
+              autoMergeEnabled = true
+          }
+        }
+      }
     }
-    published.push(...publishRes.value)
+
+    if (mainProposals.length > 0) {
+      const mainPublisher = buildPublisher({
+        ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
+        ...(autoMergeEnabled ? { autoMergeEnabled: true } : {}),
+      })
+      const publishRes = await mainPublisher.publishAll(mainProposals, options.signal)
+      if (publishRes._tag === 'Err') {
+        await cleanupPreFlightFailure('⚪ **Error** · failed to publish review output', 'Publish failed', publishRes.error.message)
+        return publishRes
+      }
+      published.push(...publishRes.value)
+    }
+    published.push(...autoMergePublished)
   }
 
   if (finalStatus === 'succeeded') {

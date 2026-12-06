@@ -291,15 +291,21 @@ export async function loadRepoPulldConfig(
 }
 
 function defaultPullRequestReviewPrompt(config: RepoPulldConfig, fullReview = false): string {
+  const reviewers = config.policy.reviewers.length > 0
+    ? config.policy.reviewers.join(', ')
+    : 'correctness'
   const scopeNote = fullReview
-    ? 'Inspect the full pull request diff carefully, including edge cases, regressions, and security boundaries.'
-    : 'Review the pull request diff for correctness, security, and regression risks.'
-  return [
+    ? `Inspect the full pull request diff carefully across ${reviewers} lenses, including edge cases and security boundaries.`
+    : `Review the pull request diff across ${reviewers} lenses.`
+  const parts = [
     scopeNote,
     `Active repository policy preset: ${config.policy.name}.`,
     'Emit a structured post_review proposal with evidence-backed findings (summary, proof, fix, severity, confidence, path, line, scope), plus worth, visionFit, and scopeFit.',
     'Report only concrete, verifiable findings backed by the code.',
-  ].join(' ')
+  ]
+  if (config.autoMerge === true)
+    parts.push('Emit enable_auto_merge only when zero findings exist and mergeRiskFloor is Contained.')
+  return parts.join(' ')
 }
 
 function defaultReviewCommentPrompt(): string {
@@ -479,6 +485,28 @@ function cleanCodeSpanText(value: string): string {
   return cleanTableCell(value).replaceAll('`', '')
 }
 
+function sanitizeHttpsUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl)
+    return null
+  const trimmed = rawUrl.trim()
+  // eslint-disable-next-line no-control-regex
+  if (trimmed.length === 0 || /[\u0000-\u001F\u007F\s]/.test(trimmed))
+    return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  }
+  catch {
+    return null
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.length === 0 || parsed.username.length > 0 || parsed.password.length > 0)
+    return null
+  return parsed.toString()
+    .replaceAll('(', '%28')
+    .replaceAll(')', '%29')
+    .replaceAll('|', '%7C')
+}
+
 /**
  * Renders a scannable Markdown body for a pinned GitHub state Issue listing pull requests
  * that need human attention, ranked deterministically by `rankNeedsYouPullRequests`.
@@ -520,10 +548,12 @@ export function renderFleetNeedsYouDigest(
   const rows = ranked.map(({ item, assessment }) => {
     const repoText = cleanCodeSpanText(item.repo)
     const prRef = `${repoText}#${item.prNumber}`
+    const safeUrl = sanitizeHttpsUrl(item.url)
+    const prCell = safeUrl ? `[${prRef}](${safeUrl})` : `\`${prRef}\``
     const verdict = cleanTableCell(assessment.serviceLabel)
     const value = `V${assessment.value}`
     const reason = cleanTableCell(assessment.reason)
-    return `| \`${repoText}\` | \`${prRef}\` | ${verdict} | \`${value}\` | ${reason} |`
+    return `| \`${repoText}\` | ${prCell} | ${verdict} | \`${value}\` | ${reason} |`
   })
 
   return [

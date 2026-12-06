@@ -503,4 +503,133 @@ describe('startPulldDaemon', () => {
       await handle.stop()
     }
   })
+
+  it('resolves driver models with precedence: job.model > PULLD_<DRIVER>_MODEL > job.modelTier > profile.models > provider default', async () => {
+    const sockets: MockWebSocket[] = []
+    const observedRuns: Array<{ jobId: string, driverId: string, model: string | undefined }> = []
+    const logs: string[] = []
+
+    const makeDriver = (id: 'claude' | 'codex'): AgentDriver => ({
+      id,
+      probe: async () => ({ kind: id, id, ready: true }),
+      run: async (ctx: DriverRunContext) => {
+        observedRuns.push({ jobId: ctx.job.id, driverId: id, model: ctx.model })
+        return ok({ finalText: '', proposals: [] })
+      },
+      resume: async () => err({ _tag: 'Permanent', message: 'unused' }),
+    })
+
+    const runScenario = async (
+      scenario: {
+        job: JobSpec
+        profileModels?: DaemonProfile['models']
+        env?: NodeJS.ProcessEnv
+        drivers?: AgentDriver[]
+      },
+    ): Promise<{ claimedModel: string | undefined, driverModel: string | undefined }> => {
+      const startIndex = sockets.length
+      const startRunIndex = observedRuns.length
+      const handle = startPulldDaemon({
+        relayUrl: 'http://localhost:8787',
+        token: 'tok',
+        daemonId: `daemon-tier-${scenario.job.id}`,
+        profile: {
+          ...DEFAULT_DAEMON_PROFILE,
+          driverOrder: ['claude', 'codex'],
+          models: scenario.profileModels ?? {},
+        },
+        drivers: scenario.drivers ?? [makeDriver('claude'), makeDriver('codex')],
+        env: scenario.env ?? {},
+        onLog: line => logs.push(line),
+        createWebSocket: (url) => {
+          const ws = new MockWebSocket(url)
+          sockets.push(ws)
+          return ws as unknown as WebSocket
+        },
+      })
+      try {
+        const ws = sockets[startIndex]!
+        ws.open()
+        await waitFor(() => ws.sentFrames.some(f => f._tag === 'DaemonHello'))
+        ws.receiveFromRelay({ _tag: 'JobAssign', job: scenario.job })
+        await waitFor(() =>
+          ws.sentFrames.some(
+            f => f._tag === 'DaemonEvent' && f.jobId === scenario.job.id && f.event.type === 'job.completed',
+          ),
+        )
+        const claimed = ws.sentFrames.find(
+          (f): f is Extract<DaemonToRelayFrame, { _tag: 'DaemonEvent' }> =>
+            f._tag === 'DaemonEvent' && f.jobId === scenario.job.id && f.event.type === 'job.claimed',
+        )
+        const claimedModel = claimed?.event.type === 'job.claimed' ? claimed.event.model : undefined
+        const driverModel = observedRuns[startRunIndex]?.model
+        return { claimedModel, driverModel }
+      }
+      finally {
+        await handle.stop()
+      }
+    }
+
+    // 1. Explicit job.model beats PULLD_CLAUDE_MODEL, job.modelTier, and profile.models.
+    const explicit = await runScenario({
+      job: makeJob({ id: 'job-model-01', backend: 'claude', model: 'claude-explicit-1', modelTier: 'fast', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      profileModels: { claude: 'claude-profile-1' },
+      env: { PULLD_CLAUDE_MODEL: 'claude-env-1', PULLD_MODEL: 'claude-global-1' },
+    })
+    expect(explicit).toEqual({ claimedModel: 'claude-explicit-1', driverModel: 'claude-explicit-1' })
+
+    // 2. PULLD_<DRIVER>_MODEL beats job.modelTier and profile.models.
+    const providerEnv = await runScenario({
+      job: makeJob({ id: 'job-model-02', backend: 'claude', modelTier: 'fast', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      profileModels: { claude: 'claude-profile-1' },
+      env: { PULLD_CLAUDE_MODEL: 'claude-env-override' },
+    })
+    expect(providerEnv).toEqual({ claimedModel: 'claude-env-override', driverModel: 'claude-env-override' })
+
+    // 3. job.modelTier beats profile.models and maps per driver via resolveProviderModel.
+    const claudeFast = await runScenario({
+      job: makeJob({ id: 'job-model-03', backend: 'claude', modelTier: 'fast', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      profileModels: { claude: 'claude-profile-1' },
+      env: {},
+    })
+    expect(claudeFast).toEqual({ claimedModel: 'claude-haiku-4-5', driverModel: 'claude-haiku-4-5' })
+
+    // 4. Multi-provider failover (backend: 'auto') does NOT leak global PULLD_MODEL into fallback codex driver.
+    const failoverCodex = await runScenario({
+      job: makeJob({ id: 'job-model-04', backend: 'auto', modelTier: 'fast', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      drivers: [
+        {
+          id: 'claude',
+          probe: async () => ({ kind: 'claude', id: 'claude', ready: false }),
+          run: async () => err({ _tag: 'Permanent', message: 'not ready' }),
+          resume: async () => err({ _tag: 'Permanent', message: 'not ready' }),
+        },
+        makeDriver('codex'),
+      ],
+      env: { PULLD_MODEL: 'claude-should-not-leak' },
+    })
+    expect(failoverCodex).toEqual({ claimedModel: 'gpt-5-nano', driverModel: 'gpt-5-nano' })
+
+    // 5. When job.modelTier is unset, profile.models[driver.id] wins over tier default.
+    const profileFallback = await runScenario({
+      job: makeJob({ id: 'job-model-05', backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      profileModels: { claude: 'claude-profile-pinned' },
+      env: {},
+    })
+    expect(profileFallback).toEqual({ claimedModel: 'claude-profile-pinned', driverModel: 'claude-profile-pinned' })
+
+    // 6. When both job.modelTier and profile.models are unset, resolves provider default (and handles invalid PULLD_MODEL_TIER gracefully).
+    const defaultFlagship = await runScenario({
+      job: makeJob({ id: 'job-model-06', backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      env: {},
+    })
+    expect(defaultFlagship).toEqual({ claimedModel: 'claude-opus-5-5', driverModel: 'claude-opus-5-5' })
+
+    const invalidEnvTier = await runScenario({
+      job: makeJob({ id: 'job-model-07', backend: 'claude', limits: { timeoutSec: 30, maxVerifyRounds: 0 } }),
+      env: { PULLD_MODEL_TIER: 'not-a-tier' },
+    })
+    expect(invalidEnvTier).toEqual({ claimedModel: undefined, driverModel: undefined })
+    expect(logs.some(line => line.includes('Invalid model tier'))).toBe(true)
+  })
 })

@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 import type { ActionWebSocket } from './action.ts'
+import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
+import type { EaseTier, PullRequestFile } from './presets/merge-risk.ts'
+import type { WorthTier } from './presets/scoring.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, RelayToClientFrame } from './protocol.ts'
+import type { TrustedStateAuthorOptions } from './publisher.ts'
+import type { NeedsYouPullRequestInput } from './repo-policy.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
@@ -14,9 +19,33 @@ import { runActionFromEnv } from './action.ts'
 import { CLI_HELP_TEXT, parseCliArguments } from './cli-arguments.ts'
 import { startPulldDaemon } from './daemon.ts'
 import { createDefaultDrivers, probeAllDrivers } from './drivers/index.ts'
-import { parseRepositoryName } from './github-auth.ts'
+import {
+  createGitHubAppAuth,
+  githubHttpFailure,
+  githubId,
+  githubObject,
+  githubTransportFailure,
+  parseRepositoryName,
+  readGitHubJson,
+} from './github-auth.ts'
+import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
+import { assessPullRequest } from './presets/scoring.ts'
 import { loadDaemonProfile } from './profile.ts'
 import { clampAllowedOutputsForTrustTier } from './protocol.ts'
+import {
+  isTrustedBotAuthor,
+  isTrustedStateAuthor,
+  MAX_STATE_ISSUE_PAGES,
+  parseGitHubLinkHeader,
+  toSameOriginApiPath,
+} from './publisher.ts'
+import {
+  defaultRepoPulldConfig,
+  FLEET_NEEDS_YOU_MARKER,
+  parseRepoPulldConfigYaml,
+  renderFleetNeedsYouDigest,
+} from './repo-policy.ts'
+import { extractStatusHeadline, formatOverviewMarker } from './review-format.ts'
 import { err, isPlainObject, ok } from './types.ts'
 
 export interface CliDeps {
@@ -147,6 +176,7 @@ jobs:
   pulld:
     if: \${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
     uses: harlan-zw/pulld/.github/workflows/pulld.yml@v0
+    secrets: inherit
 `
 }
 
@@ -276,6 +306,662 @@ export async function watchJobStream(options: {
   })
 }
 
+const LEGACY_FLEET_DIGEST_MARKER = '<!-- pulld:state:fleet-digest -->'
+const FLEET_DIGEST_ISSUE_TITLE = 'Pulld Fleet Digest: Needs you'
+const STATE_MARKER_PREFIX = '<!-- pulld:state:'
+const DIGEST_CELL_MARKER_PATTERN = /<!--|-->/g
+const MAX_DIGEST_CELL_CHARS = 240
+const VALID_PR_FILE_STATUSES = new Set<PullRequestFile['status']>([
+  'added',
+  'removed',
+  'modified',
+  'renamed',
+  'copied',
+  'changed',
+  'unchanged',
+])
+
+const DIGEST_HELP_TEXT = `pulld digest — Update the pinned cross-repo Needs You fleet digest issue
+
+Usage:
+  pulld digest [--repos owner/repo,...] [--digest-repo owner/repo] [--dry-run] [--json]
+`
+
+export interface FleetDigestOptions {
+  repos: readonly string[]
+  digestRepo?: string
+  dryRun?: boolean
+  token?: string
+  appAuth?: GitHubAppAuth
+  appId?: number
+  appPrivateKey?: string
+  actorLogin?: string
+  githubApiUrl?: string
+  updatedAt?: string
+  fetch?: typeof globalThis.fetch
+  signal?: AbortSignal
+}
+
+export interface FleetTrackingIssue {
+  repo: string
+  number: number
+  title: string
+  url: string
+  updatedAt: string
+}
+
+export interface FleetDigestResult {
+  body: string
+  needsYouPrs: NeedsYouPullRequestInput[]
+  trackingIssues: FleetTrackingIssue[]
+  warnings: string[]
+  issueNumber?: number
+  issueUrl?: string
+  action: 'created' | 'updated' | 'dry_run'
+}
+
+interface ParsedDigestArgs {
+  repos?: string
+  digestRepo?: string
+  dryRun: boolean
+  json: boolean
+  help: boolean
+}
+
+function parseDigestCliArgs(args: readonly string[]): Result<ParsedDigestArgs, TaskFailure> {
+  const valueFlags = new Set(['--repos', '--digest-repo'])
+  const booleanFlags = new Set(['--dry-run', '--json'])
+  let repos: string | undefined
+  let digestRepo: string | undefined
+  let dryRun = false
+  let json = false
+  let help = false
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '-h' || arg === '--help') {
+      help = true
+      continue
+    }
+    if (!arg.startsWith('-'))
+      return err({ _tag: 'Configuration', message: `Unexpected argument for digest: ${arg}.` })
+
+    const eqIndex = arg.indexOf('=')
+    if (eqIndex !== -1) {
+      const flag = arg.slice(0, eqIndex)
+      const val = arg.slice(eqIndex + 1)
+      if (!valueFlags.has(flag))
+        return err({ _tag: 'Configuration', message: `Unknown option: ${flag}.` })
+      if (flag === '--repos')
+        repos = val
+      else if (flag === '--digest-repo')
+        digestRepo = val
+      continue
+    }
+    if (booleanFlags.has(arg)) {
+      if (arg === '--dry-run')
+        dryRun = true
+      else if (arg === '--json')
+        json = true
+      continue
+    }
+    if (valueFlags.has(arg)) {
+      const next = args[i + 1]
+      if (next === undefined)
+        return err({ _tag: 'Configuration', message: `Option ${arg} requires a value.` })
+      if (arg === '--repos')
+        repos = next
+      else if (arg === '--digest-repo')
+        digestRepo = next
+      i++
+      continue
+    }
+    return err({ _tag: 'Configuration', message: `Unknown option: ${arg}.` })
+  }
+
+  return ok({
+    ...(repos !== undefined ? { repos } : {}),
+    ...(digestRepo !== undefined ? { digestRepo } : {}),
+    dryRun,
+    json,
+    help,
+  })
+}
+
+function parseFleetReposList(raw: string | readonly string[] | undefined): string[] {
+  if (!raw)
+    return []
+  const entries = Array.isArray(raw) ? raw : [raw]
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const entry of entries) {
+    for (const part of entry.split(/[\r\n,]/)) {
+      const trimmed = part.trim()
+      if (!trimmed || trimmed.startsWith('#'))
+        continue
+      const key = trimmed.toLowerCase()
+      if (!seen.has(key)) {
+        seen.add(key)
+        out.push(trimmed)
+      }
+    }
+  }
+  return out
+}
+
+function cleanDigestCell(value: string): string {
+  return value
+    .replaceAll(DIGEST_CELL_MARKER_PATTERN, ' ')
+    // eslint-disable-next-line no-control-regex
+    .replaceAll(/[\u0000-\u001F\u007F]/g, ' ')
+    .replaceAll('|', '\\|')
+    .replaceAll(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_DIGEST_CELL_CHARS)
+}
+
+function cleanDigestCodeSpan(value: string): string {
+  return cleanDigestCell(value).replaceAll('`', '')
+}
+
+function isSafeHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  }
+  catch {
+    return false
+  }
+}
+
+function parseOverviewReviewComment(body: string): {
+  worth: WorthTier
+  isBlocked: boolean
+  isDelicate: boolean
+  isReady: boolean
+  isReject: boolean
+} {
+  const headline = extractStatusHeadline(body) ?? ''
+  const valueMatch = /\bV(\d{1,3})\b/.exec(headline) ?? /\bV(\d{1,3})\b/.exec(body)
+  const worth: WorthTier = valueMatch?.[1] !== undefined
+    ? Math.max(1, Math.min(5, Math.round(Number(valueMatch[1]) / 20))) as WorthTier
+    : 3
+
+  return {
+    worth,
+    isBlocked: /^(?:blocked|changes needed)\b/i.test(headline),
+    isDelicate: /^delicate\b/i.test(headline),
+    isReady: /^(?:ready|fast)\b/i.test(headline),
+    isReject: /^(?:dismissal recommended|reject)\b/i.test(headline),
+  }
+}
+
+function mapPullRequestFiles(rawFiles: unknown): PullRequestFile[] {
+  if (!Array.isArray(rawFiles))
+    return []
+  const files: PullRequestFile[] = []
+  for (const entry of rawFiles) {
+    const obj = githubObject(entry)
+    if (!obj || typeof obj.filename !== 'string' || obj.filename.trim().length === 0)
+      continue
+    const rawStatus = typeof obj.status === 'string' ? obj.status : 'modified'
+    const status: PullRequestFile['status'] = VALID_PR_FILE_STATUSES.has(rawStatus as PullRequestFile['status'])
+      ? rawStatus as PullRequestFile['status']
+      : 'modified'
+    const additions = typeof obj.additions === 'number' && Number.isFinite(obj.additions) && obj.additions >= 0 ? obj.additions : 0
+    const deletions = typeof obj.deletions === 'number' && Number.isFinite(obj.deletions) && obj.deletions >= 0 ? obj.deletions : 0
+    const previousFilename = typeof obj.previous_filename === 'string' && obj.previous_filename.trim().length > 0
+      ? obj.previous_filename.trim()
+      : null
+    files.push({
+      path: obj.filename.trim(),
+      status,
+      additions,
+      deletions,
+      previousFilename,
+    })
+  }
+  return files
+}
+
+function renderFleetDigestWithExtras(
+  needsYouPrs: readonly NeedsYouPullRequestInput[],
+  trackingIssues: readonly FleetTrackingIssue[],
+  warnings: readonly string[],
+  updatedAt: string,
+): string {
+  const baseBody = renderFleetNeedsYouDigest(needsYouPrs, { updatedAt })
+  const extraSections: string[] = []
+
+  if (trackingIssues.length > 0) {
+    const sorted = [...trackingIssues].sort((left, right) => {
+      const repoCmp = left.repo.localeCompare(right.repo)
+      return repoCmp !== 0 ? repoCmp : left.number - right.number
+    })
+    const rows = sorted.map((issue) => {
+      const repoCell = `\`${cleanDigestCodeSpan(issue.repo)}\``
+      const refCell = isSafeHttpUrl(issue.url)
+        ? `[#${issue.number}](${issue.url})`
+        : `#${issue.number}`
+      const titleCell = cleanDigestCell(issue.title) || '(untitled)'
+      const updatedCell = cleanDigestCell(issue.updatedAt.slice(0, 10))
+      return `| ${repoCell} | ${refCell} | ${titleCell} | ${updatedCell} |`
+    })
+    extraSections.push([
+      '### Open tracking issues',
+      '',
+      '| Repo | Issue | Title | Updated |',
+      '| --- | --- | --- | --- |',
+      ...rows,
+    ].join('\n'))
+  }
+
+  if (warnings.length > 0) {
+    extraSections.push([
+      '### Warnings',
+      '',
+      ...warnings.map(warning => `- ${cleanDigestCell(warning)}`),
+    ].join('\n'))
+  }
+
+  if (extraSections.length === 0)
+    return baseBody
+
+  const lines = baseBody.split('\n')
+  const lastLine = lines.at(-1)
+  if (lastLine && lastLine.startsWith('<sub>')) {
+    const prefix = lines.slice(0, -1).join('\n').trimEnd()
+    return `${prefix}\n\n${extraSections.join('\n\n')}\n\n${lastLine}`
+  }
+  return `${baseBody.trimEnd()}\n\n${extraSections.join('\n\n')}`
+}
+
+/**
+ * Runs the zero-LLM cross-repo fleet digest, scoring open pull requests against each
+ * repository's `.pulld.yaml` merge-risk policy and upserting a single pinned state issue.
+ */
+export async function runFleetDigest(options: FleetDigestOptions): Promise<Result<FleetDigestResult, TaskFailure>> {
+  const repos = parseFleetReposList(options.repos)
+  if (repos.length === 0)
+    return err({ _tag: 'Configuration', message: 'At least one repository is required (--repos or PULLD_FLEET_REPOS).' })
+
+  for (const repo of repos) {
+    const parsedRepo = parseRepositoryName(repo)
+    if (parsedRepo._tag === 'Err')
+      return err({ _tag: 'Configuration', message: `Invalid repository "${repo}": ${parsedRepo.error.message}` })
+  }
+
+  const dryRun = options.dryRun === true
+  const digestRepo = options.digestRepo?.trim() || undefined
+  if (!dryRun && !digestRepo)
+    return err({ _tag: 'Configuration', message: 'Digest repository is required (--digest-repo or GITHUB_REPOSITORY).' })
+
+  let parsedDigestRepo: { owner: string, name: string } | undefined
+  if (digestRepo) {
+    const parsed = parseRepositoryName(digestRepo)
+    if (parsed._tag === 'Err')
+      return err({ _tag: 'Configuration', message: `Invalid digest repository "${digestRepo}": ${parsed.error.message}` })
+    parsedDigestRepo = parsed.value
+  }
+
+  const fetchFn = options.fetch ?? globalThis.fetch
+  const apiBase = (options.githubApiUrl ?? 'https://api.github.com').replace(/\/+$/, '')
+  const fallbackToken = options.token?.trim() || undefined
+
+  let appAuth = options.appAuth
+  const normalizedPrivateKey = options.appPrivateKey?.trim()
+    ? (!options.appPrivateKey.includes('\n') && options.appPrivateKey.includes('\\n')
+        ? options.appPrivateKey.trim().replaceAll('\\n', '\n')
+        : options.appPrivateKey.trim())
+    : undefined
+
+  if (!appAuth && options.appId !== undefined && normalizedPrivateKey) {
+    if (!githubId(options.appId))
+      return err({ _tag: 'Configuration', message: 'PULLD_APP_ID must be a positive integer.' })
+    appAuth = createGitHubAppAuth({
+      appId: options.appId,
+      privateKey: normalizedPrivateKey,
+      fetch: fetchFn,
+      apiUrl: apiBase,
+    })
+  }
+
+  if (!dryRun && !appAuth && !fallbackToken) {
+    return err({
+      _tag: 'Authorization',
+      message: 'GitHub credentials are required (PULLD_APP_ID + PULLD_APP_PRIVATE_KEY, PULLD_GITHUB_TOKEN, or GITHUB_TOKEN).',
+    })
+  }
+
+  const resolveRepoToken = async (repository: string, access: GitHubAccess): Promise<Result<string | undefined, TaskFailure>> => {
+    if (appAuth) {
+      const cred = await appAuth.token(repository, access, options.signal).catch((error: unknown) =>
+        err<TaskFailure>({
+          _tag: 'Authorization',
+          message: `GitHub App token minting failed: ${error instanceof Error ? error.message : String(error)}`,
+        }),
+      )
+      if (cred._tag === 'Err')
+        return cred
+      return ok(cred.value.token)
+    }
+    if (fallbackToken)
+      return ok(fallbackToken)
+    if (dryRun && access === 'read')
+      return ok(undefined)
+    return err({
+      _tag: 'Authorization',
+      message: 'GitHub credentials are required to access GitHub API.',
+    })
+  }
+
+  const githubRequest = async (
+    repository: string | null,
+    access: GitHubAccess,
+    path: string,
+    init: { method?: 'GET' | 'POST' | 'PATCH', body?: unknown } = {},
+  ): Promise<Result<{ status: number, data: unknown, linkHeader: string | null }, TaskFailure & { status?: number }>> => {
+    let authToken: string | undefined
+    if (repository !== null) {
+      const tokenRes = await resolveRepoToken(repository, access)
+      if (tokenRes._tag === 'Err')
+        return tokenRes
+      authToken = tokenRes.value
+    }
+    else {
+      authToken = fallbackToken
+    }
+
+    const timeoutSignal = AbortSignal.timeout(15_000)
+    const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
+    const response = await Promise.resolve().then(() => fetchFn(`${apiBase}${path}`, {
+      method: init.method ?? 'GET',
+      headers: {
+        'accept': 'application/vnd.github+json',
+        'content-type': 'application/json',
+        'user-agent': 'pulld',
+        'x-github-api-version': '2022-11-28',
+        ...(authToken ? { authorization: `Bearer ${authToken}` } : {}),
+      },
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+      signal,
+      redirect: 'error',
+    })).then(ok, () => err<TaskFailure & { status?: number }>(githubTransportFailure(options.signal)))
+    if (response._tag === 'Err')
+      return response
+
+    if (!response.value.ok) {
+      await response.value.body?.cancel().catch(() => {
+        // Discarding failed response body cannot override the HTTP status outcome.
+      })
+      return err({ ...githubHttpFailure(response.value, Date.now()), status: response.value.status })
+    }
+
+    const linkHeader = response.value.headers.get('link')
+    const data = await readGitHubJson(response.value, undefined, options.signal)
+    if (data._tag === 'Err')
+      return data
+    return ok({ status: response.value.status, data: data.value, linkHeader })
+  }
+
+  let actorLogin = options.actorLogin?.trim() || undefined
+  const trustAppId = appAuth?.appId ?? (options.appId !== undefined && githubId(options.appId) ? options.appId : undefined)
+
+  if (!actorLogin && appAuth) {
+    const appIdentity = await appAuth.identity(options.signal).catch(() =>
+      err<TaskFailure>({ _tag: 'Transient', message: 'GitHub App identity lookup failed.' }),
+    )
+    if (appIdentity._tag === 'Ok') {
+      const slug = appIdentity.value.slug.trim()
+      if (slug.length > 0)
+        actorLogin = slug.toLowerCase().endsWith('[bot]') ? slug : `${slug}[bot]`
+    }
+  }
+  else if (!actorLogin && !appAuth && fallbackToken) {
+    // Best-effort PAT actor lookup; GITHUB_TOKEN in Actions returns 403 on /user and falls back to github-actions[bot].
+    const userRes = await githubRequest(null, 'read', '/user')
+    if (userRes._tag === 'Ok') {
+      const userObj = githubObject(userRes.value.data)
+      if (typeof userObj?.login === 'string' && userObj.login.trim().length > 0)
+        actorLogin = userObj.login.trim()
+    }
+  }
+
+  const trustOptions: TrustedStateAuthorOptions = {
+    ...(actorLogin ? { actorLogin } : {}),
+    ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
+  }
+
+  const needsYouPrs: NeedsYouPullRequestInput[] = []
+  const trackingIssues: FleetTrackingIssue[] = []
+  const warnings: string[] = []
+
+  for (const repo of repos) {
+    const parsedRepo = parseRepositoryName(repo)
+    if (parsedRepo._tag === 'Err')
+      continue
+    const repoPath = `/repos/${encodeURIComponent(parsedRepo.value.owner)}/${encodeURIComponent(parsedRepo.value.name)}`
+
+    let repoConfig = defaultRepoPulldConfig()
+    const configRes = await githubRequest(repo, 'read', `${repoPath}/contents/.pulld.yaml`)
+    if (configRes._tag === 'Ok') {
+      const fileObj = githubObject(configRes.value.data)
+      if (typeof fileObj?.content === 'string') {
+        const decoded = Buffer.from(fileObj.content.replaceAll(/\s+/g, ''), 'base64').toString('utf8')
+        const parsedConfig = parseRepoPulldConfigYaml(decoded)
+        if (parsedConfig._tag === 'Ok')
+          repoConfig = parsedConfig.value
+        else
+          warnings.push(`\`${repo}\`: invalid .pulld.yaml (${parsedConfig.error.message}); using balanced defaults`)
+      }
+    }
+    else if (configRes.error.status !== 404) {
+      warnings.push(`\`${repo}\`: failed to load .pulld.yaml (${configRes.error.message}); using balanced defaults`)
+    }
+
+    const pullsRes = await githubRequest(repo, 'read', `${repoPath}/pulls?state=open&per_page=30`)
+    if (pullsRes._tag === 'Err') {
+      warnings.push(`\`${repo}\`: ${pullsRes.error.message}`)
+      continue
+    }
+
+    const rawPulls = Array.isArray(pullsRes.value.data) ? pullsRes.value.data : []
+    for (const rawPr of rawPulls) {
+      const pr = githubObject(rawPr)
+      if (!pr || pr.draft === true || !githubId(pr.number))
+        continue
+
+      const prNumber = pr.number
+      const filesRes = await githubRequest(repo, 'read', `${repoPath}/pulls/${prNumber}/files?per_page=100`)
+      if (filesRes._tag === 'Err') {
+        warnings.push(`\`${repo}#${prNumber}\`: failed to load changed files (${filesRes.error.message})`)
+        continue
+      }
+
+      const files = mapPullRequestFiles(filesRes.value.data)
+      const floor = evaluateMergeRiskFloor(files, repoConfig.policy.mergeRisk, {
+        ...(repoConfig.protectedPaths ? { extraProtectedPaths: repoConfig.protectedPaths } : {}),
+      })
+
+      const commentsRes = await githubRequest(repo, 'read', `${repoPath}/issues/${prNumber}/comments?per_page=50`)
+      if (commentsRes._tag === 'Err') {
+        warnings.push(`\`${repo}#${prNumber}\`: failed to load review comments (${commentsRes.error.message})`)
+        continue
+      }
+
+      const overviewMarker = formatOverviewMarker(prNumber)
+      const rawComments = Array.isArray(commentsRes.value.data) ? commentsRes.value.data : []
+      let latestOverviewBody: string | undefined
+      for (let i = rawComments.length - 1; i >= 0; i--) {
+        const comment = githubObject(rawComments[i])
+        if (!comment || typeof comment.body !== 'string')
+          continue
+        if (!comment.body.includes(overviewMarker))
+          continue
+        if (!isTrustedBotAuthor(comment, trustOptions) && !isTrustedStateAuthor(comment, trustOptions))
+          continue
+        latestOverviewBody = comment.body
+        break
+      }
+
+      const overview = latestOverviewBody !== undefined ? parseOverviewReviewComment(latestOverviewBody) : null
+      const headObj = githubObject(pr.head)
+      const headRepoObj = githubObject(headObj?.repo)
+      const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+      const isExternalFork = headRepoFullName.length === 0 || headRepoFullName.toLowerCase() !== repo.toLowerCase()
+
+      const assessment = assessPullRequest({
+        worth: overview ? (overview.isReject ? 0 : overview.worth) : 3,
+        floor,
+        ...(overview?.isDelicate ? { agentEase: Math.min(floor.easeFloor, repoConfig.policy.delicateMaxEase) as EaseTier } : {}),
+        ciStatus: overview ? 'passing' : 'pending',
+        hasTargetedTest: floor.testFiles > 0 || floor.prodFiles === 0 || !repoConfig.policy.fastMerge.requireTestChange,
+        isProseOnly: floor.isProseOnly,
+        ...(overview?.isBlocked ? { findings: [{ severity: 'high', confidence: 90 }] } : {}),
+        mergeProofEligible: overview?.isReady === true,
+        isFork: isExternalFork,
+        policy: repoConfig.policy,
+      })
+
+      if (assessment.needsYou) {
+        const title = typeof pr.title === 'string' && pr.title.trim().length > 0 ? pr.title.trim() : undefined
+        const url = typeof pr.html_url === 'string' && pr.html_url.trim().length > 0 ? pr.html_url.trim() : undefined
+        needsYouPrs.push({
+          repo,
+          prNumber,
+          ...(title ? { title } : {}),
+          ...(url ? { url } : {}),
+          assessment,
+          fleetPriority: repoConfig.policy.fleetPriority,
+        })
+      }
+    }
+
+    const issuesRes = await githubRequest(repo, 'read', `${repoPath}/issues?state=open&per_page=50`)
+    if (issuesRes._tag === 'Err') {
+      warnings.push(`\`${repo}\`: failed to load tracking issues (${issuesRes.error.message})`)
+      continue
+    }
+
+    const rawIssues = Array.isArray(issuesRes.value.data) ? issuesRes.value.data : []
+    for (const rawIssue of rawIssues) {
+      const issue = githubObject(rawIssue)
+      if (!issue || 'pull_request' in issue || !githubId(issue.number) || typeof issue.body !== 'string')
+        continue
+      if (!issue.body.includes(STATE_MARKER_PREFIX))
+        continue
+      if (issue.body.includes(FLEET_NEEDS_YOU_MARKER) || issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
+        continue
+      if (!isTrustedStateAuthor(issue, trustOptions))
+        continue
+      trackingIssues.push({
+        repo,
+        number: issue.number,
+        title: typeof issue.title === 'string' ? issue.title : '',
+        url: typeof issue.html_url === 'string' ? issue.html_url : '',
+        updatedAt: typeof issue.updated_at === 'string' ? issue.updated_at : '',
+      })
+    }
+  }
+
+  const updatedAt = options.updatedAt ?? new Date().toISOString()
+  const body = renderFleetDigestWithExtras(needsYouPrs, trackingIssues, warnings, updatedAt)
+
+  if (dryRun) {
+    return ok({
+      body,
+      needsYouPrs,
+      trackingIssues,
+      warnings,
+      action: 'dry_run',
+    })
+  }
+
+  const digestOwner = parsedDigestRepo!.owner
+  const digestName = parsedDigestRepo!.name
+  const digestRepoPath = `/repos/${encodeURIComponent(digestOwner)}/${encodeURIComponent(digestName)}`
+
+  let existingPrimary: Record<string, unknown> | undefined
+  let existingLegacy: Record<string, unknown> | undefined
+  let nextPath: string | null = `${digestRepoPath}/issues?state=open&per_page=100`
+  for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextPath; page++) {
+    const listed = await githubRequest(digestRepo!, 'comment', nextPath)
+    if (listed._tag === 'Err')
+      return listed
+
+    if (Array.isArray(listed.value.data)) {
+      for (const rawIssue of listed.value.data) {
+        const issue = githubObject(rawIssue)
+        if (!issue || 'pull_request' in issue || !githubId(issue.number) || typeof issue.body !== 'string')
+          continue
+        if (!isTrustedStateAuthor(issue, trustOptions))
+          continue
+        if (!existingPrimary && issue.body.includes(FLEET_NEEDS_YOU_MARKER)) {
+          existingPrimary = issue
+          break
+        }
+        if (!existingLegacy && issue.body.includes(LEGACY_FLEET_DIGEST_MARKER))
+          existingLegacy = issue
+      }
+    }
+    if (existingPrimary)
+      break
+
+    const links = parseGitHubLinkHeader(listed.value.linkHeader)
+    nextPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+  }
+
+  const existing = existingPrimary ?? existingLegacy
+  if (existing && githubId(existing.number)) {
+    const patched = await githubRequest(digestRepo!, 'comment', `${digestRepoPath}/issues/${existing.number}`, {
+      method: 'PATCH',
+      body: {
+        title: FLEET_DIGEST_ISSUE_TITLE,
+        body,
+      },
+    })
+    if (patched._tag === 'Err')
+      return patched
+    const patchedObj = githubObject(patched.value.data)
+    const issueUrl = typeof patchedObj?.html_url === 'string'
+      ? patchedObj.html_url
+      : typeof existing.html_url === 'string'
+        ? existing.html_url
+        : undefined
+    return ok({
+      body,
+      needsYouPrs,
+      trackingIssues,
+      warnings,
+      issueNumber: existing.number,
+      ...(issueUrl ? { issueUrl } : {}),
+      action: 'updated',
+    })
+  }
+
+  const created = await githubRequest(digestRepo!, 'comment', `${digestRepoPath}/issues`, {
+    method: 'POST',
+    body: {
+      title: FLEET_DIGEST_ISSUE_TITLE,
+      body,
+    },
+  })
+  if (created._tag === 'Err')
+    return created
+  const createdObj = githubObject(created.value.data)
+  const issueNumber = githubId(createdObj?.number) ? createdObj.number : undefined
+  const issueUrl = typeof createdObj?.html_url === 'string' ? createdObj.html_url : undefined
+  return ok({
+    body,
+    needsYouPrs,
+    trackingIssues,
+    warnings,
+    ...(issueNumber !== undefined ? { issueNumber } : {}),
+    ...(issueUrl ? { issueUrl } : {}),
+    action: 'created',
+  })
+}
+
 export async function runCli(args: readonly string[], deps: CliDeps = {}): Promise<number> {
   const env = deps.env ?? process.env
   const cwd = deps.cwd ?? process.cwd()
@@ -290,6 +976,58 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
   const emitError = (failure: TaskFailure, json: boolean): number => {
     stderr(`${json ? JSON.stringify({ _tag: 'Err', error: failure }) : failure.message}\n`)
     return 1
+  }
+
+  if (args[0] === 'digest') {
+    const parsedDigest = parseDigestCliArgs(args.slice(1))
+    if (parsedDigest._tag === 'Err')
+      return emitError(parsedDigest.error, args.includes('--json'))
+    if (parsedDigest.value.help) {
+      stdout(DIGEST_HELP_TEXT)
+      return 0
+    }
+
+    const digestRepo = parsedDigest.value.digestRepo?.trim() || env.GITHUB_REPOSITORY?.trim() || undefined
+    const rawRepos = parsedDigest.value.repos ?? env.PULLD_FLEET_REPOS
+    const repos = parseFleetReposList(rawRepos)
+    const effectiveRepos = repos.length > 0 ? repos : (digestRepo ? [digestRepo] : [])
+
+    const rawAppId = env.PULLD_APP_ID?.trim()
+    let appId: number | undefined
+    if (rawAppId) {
+      const numericAppId = Number(rawAppId)
+      if (!githubId(numericAppId))
+        return emitError({ _tag: 'Configuration', message: 'PULLD_APP_ID must be a positive integer.' }, parsedDigest.value.json)
+      appId = numericAppId
+    }
+    const appPrivateKey = env.PULLD_APP_PRIVATE_KEY?.trim() || undefined
+    const token = env.PULLD_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || undefined
+    const githubApiUrl = env.GITHUB_API_URL?.trim() || undefined
+
+    const outcome = await runFleetDigest({
+      repos: effectiveRepos,
+      ...(digestRepo ? { digestRepo } : {}),
+      dryRun: parsedDigest.value.dryRun,
+      ...(token ? { token } : {}),
+      ...(appId !== undefined ? { appId } : {}),
+      ...(appPrivateKey ? { appPrivateKey } : {}),
+      ...(githubApiUrl ? { githubApiUrl } : {}),
+      fetch: fetchFn,
+    })
+    if (outcome._tag === 'Err')
+      return emitError(outcome.error, parsedDigest.value.json)
+
+    if (parsedDigest.value.json) {
+      stdout(`${JSON.stringify(outcome.value)}\n`)
+    }
+    else if (outcome.value.action === 'dry_run') {
+      stdout(`${outcome.value.body}\n`)
+    }
+    else {
+      const ref = outcome.value.issueNumber !== undefined ? `#${outcome.value.issueNumber}` : 'issue'
+      stdout(`Fleet digest ${outcome.value.action} (${ref}): ${outcome.value.needsYouPrs.length} PR(s) need attention, ${outcome.value.trackingIssues.length} tracking issue(s).\n`)
+    }
+    return 0
   }
 
   const parsed = parseCliArguments(args)

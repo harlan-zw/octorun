@@ -1,6 +1,9 @@
 import type { GitHubAccess, GitHubAppAuth } from './github-auth.ts'
+import type { MergeRiskPolicy, PullRequestFile } from './presets/merge-risk.ts'
+import type { ReviewPolicy } from './presets/policy.ts'
 import type { PublisherIdentity } from './profile.ts'
 import type { SafeOutputProposal, SafeOutputType } from './protocol.ts'
+import type { ReviewRiskFlag } from './review-format.ts'
 import type { Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
@@ -18,7 +21,8 @@ import {
   parseRepositoryName,
   readGitHubJson,
 } from './github-auth.ts'
-import { isBlockingFinding } from './presets/scoring.ts'
+import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
+import { evaluateIssueScore, isBlockingFinding } from './presets/scoring.ts'
 import { isProtectedPath } from './profile.ts'
 import { isValidStateKey, normalizeStateKey } from './protocol.ts'
 import {
@@ -77,6 +81,14 @@ export interface SafePublisherOptions {
   showControls?: boolean
   /** Optional accepted `@pulld` commands rendered in the review comment footer. */
   commands?: readonly string[]
+  /** Optional risk flag displayed in canonical PR overview headlines when zero blocking findings exist. */
+  riskFlag?: ReviewRiskFlag
+  /** True when auto-merge is enabled for this pull request review. */
+  autoMergeEnabled?: boolean
+  /** Optional merge risk policy enforced on direct `enable_auto_merge` publication. */
+  mergeRiskPolicy?: MergeRiskPolicy
+  /** Optional review policy used for deterministic `triage_issue` outcome clamping and label syncing. */
+  reviewPolicy?: ReviewPolicy
   fetch?: typeof globalThis.fetch
   graphql?: (query: string, variables?: Record<string, unknown>, signal?: AbortSignal) => Promise<Result<unknown, TaskFailure>>
   apiUrl?: string
@@ -986,6 +998,8 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               ...(scrubbed.worth !== undefined ? { worth: scrubbed.worth } : {}),
               ...(scrubbed.visionFit !== undefined ? { visionFit: scrubbed.visionFit } : {}),
               ...(scrubbed.scopeFit !== undefined ? { scopeFit: scrubbed.scopeFit } : {}),
+              ...(options.riskFlag ? { riskFlag: options.riskFlag } : {}),
+              ...(options.autoMergeEnabled === true ? { autoMergeEnabled: true } : {}),
               ...(scrubbed.body.trim() ? { summaryNote: scrubbed.body.trim() } : {}),
               ...(options.backend ? { backend: options.backend } : {}),
               ...(options.model ? { model: options.model } : {}),
@@ -1379,6 +1393,16 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
 
         const blockedPaths: string[] = []
+        const prFiles: PullRequestFile[] = []
+        const validFileStatuses = new Set<PullRequestFile['status']>([
+          'added',
+          'removed',
+          'modified',
+          'renamed',
+          'copied',
+          'changed',
+          'unchanged',
+        ])
         let nextFilesPath: string | null = `${repoPath}/pulls/${scrubbed.prNumber}/files?per_page=100`
         let filesPages = 0
         while (nextFilesPath && filesPages < MAX_STATE_ISSUE_PAGES) {
@@ -1394,13 +1418,34 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           }
           for (const rawFile of filesRes.value.data) {
             const fileObj = githubObject(rawFile)
-            const filePaths = [
-              typeof fileObj?.filename === 'string' ? fileObj.filename : undefined,
-              typeof fileObj?.previous_filename === 'string' ? fileObj.previous_filename : undefined,
-            ]
-            for (const filePath of filePaths) {
+            const filename = typeof fileObj?.filename === 'string' && fileObj.filename.trim().length > 0
+              ? fileObj.filename.trim()
+              : undefined
+            const previousFilename = typeof fileObj?.previous_filename === 'string' && fileObj.previous_filename.trim().length > 0
+              ? fileObj.previous_filename.trim()
+              : null
+            for (const filePath of [filename, previousFilename ?? undefined]) {
               if (filePath && isProtectedPath(filePath, options.protectedPaths) && !blockedPaths.includes(filePath))
                 blockedPaths.push(filePath)
+            }
+            if (filename) {
+              const rawStatus = typeof fileObj?.status === 'string' ? fileObj.status.trim().toLowerCase() : 'modified'
+              const status: PullRequestFile['status'] = validFileStatuses.has(rawStatus as PullRequestFile['status'])
+                ? (rawStatus as PullRequestFile['status'])
+                : 'modified'
+              const additions = typeof fileObj?.additions === 'number' && Number.isFinite(fileObj.additions) && fileObj.additions >= 0
+                ? Math.trunc(fileObj.additions)
+                : 0
+              const deletions = typeof fileObj?.deletions === 'number' && Number.isFinite(fileObj.deletions) && fileObj.deletions >= 0
+                ? Math.trunc(fileObj.deletions)
+                : 0
+              prFiles.push({
+                path: filename,
+                status,
+                additions,
+                deletions,
+                previousFilename,
+              })
             }
           }
           const links = parseGitHubLinkHeader(filesRes.value.linkHeader)
@@ -1417,6 +1462,21 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
             _tag: 'Authorization',
             message: `Cannot enable auto-merge on PR #${scrubbed.prNumber}: touches protected path(s): ${blockedPaths.join(', ')}.`,
           })
+        }
+        if (options.mergeRiskPolicy) {
+          const hasMergeConflicts = prObj.mergeable_state === 'dirty'
+          const floor = evaluateMergeRiskFloor(prFiles, options.mergeRiskPolicy, {
+            ...(options.protectedPaths ? { extraProtectedPaths: options.protectedPaths } : {}),
+            ...(options.mergeRiskPolicy.ignorePaths ? { ignorePaths: options.mergeRiskPolicy.ignorePaths } : {}),
+            ...(hasMergeConflicts ? { hasMergeConflicts: true } : {}),
+          })
+          if (floor.risk._tag !== 'Contained' || floor.hasProtectedPaths || floor.hasSensitivePaths || hasMergeConflicts) {
+            const detail = floor.reasons[0] ?? (floor.risk._tag !== 'Contained' ? floor.risk.reason : 'Pull request is not contained.')
+            return err({
+              _tag: 'Authorization',
+              message: `Cannot enable auto-merge on PR #${scrubbed.prNumber}: ${detail}`,
+            })
+          }
         }
 
         const mergeMethod = scrubbed.mergeMethod ?? 'SQUASH'
@@ -1440,15 +1500,35 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       case 'triage_issue': {
         const trustOptions = await resolveTrustOptions(signal)
         const triageMarker = formatTriageMarker(scrubbed.issueNumber)
+        let effectiveOutcome = scrubbed.outcome
+        if (options.reviewPolicy && effectiveOutcome === 'ready') {
+          const hasQuestions = (scrubbed.questions?.length ?? 0) > 0
+          const scored = evaluateIssueScore({
+            kind: 'feature',
+            worth: scrubbed.worth ?? 3,
+            hasSufficientContext: true,
+            confidence: 90,
+            ease: scrubbed.ease ?? 4,
+            needsDesignSpec: hasQuestions,
+            policy: options.reviewPolicy,
+          })
+          if (
+            scored.route === 'READY_TO_SPEC'
+            || hasQuestions
+            || (scrubbed.ease !== undefined && scrubbed.ease <= options.reviewPolicy.issueSpecMaxEase)
+          ) {
+            effectiveOutcome = 'needs_spec'
+          }
+        }
         const rendered = renderIssueTriageComment({
-          outcome: scrubbed.outcome,
+          outcome: effectiveOutcome,
           ...(scrubbed.duplicateOf !== undefined ? { duplicateOf: scrubbed.duplicateOf } : {}),
           ...(scrubbed.worth !== undefined ? { worth: scrubbed.worth } : {}),
           ...(scrubbed.ease !== undefined ? { ease: scrubbed.ease } : {}),
           ...(scrubbed.summary !== undefined ? { summary: scrubbed.summary } : {}),
           ...(scrubbed.questions !== undefined ? { questions: scrubbed.questions } : {}),
           ...(scrubbed.plan !== undefined ? { plan: scrubbed.plan } : {}),
-          ...(scrubbed.showImplementCheckbox !== undefined ? { showImplementCheckbox: scrubbed.showImplementCheckbox } : {}),
+          ...(effectiveOutcome === 'ready' && scrubbed.showImplementCheckbox !== undefined ? { showImplementCheckbox: scrubbed.showImplementCheckbox } : {}),
           ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
         })
         const body = `${triageMarker}\n${rendered}`
@@ -1509,7 +1589,38 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
         }
 
-        const labels = scrubbed.labels && scrubbed.labels.length > 0 ? [...scrubbed.labels] : []
+        const policyLabels = options.reviewPolicy?.labels
+        let labels: string[]
+        let staleTriageLabels: string[] = []
+        if (policyLabels) {
+          const managedLabels = [policyLabels.ready, policyLabels.spec, policyLabels.needsInfo]
+          const managedLower = new Set(managedLabels.map(label => label.toLowerCase()))
+          const targetLabel = effectiveOutcome === 'ready'
+            ? policyLabels.ready
+            : effectiveOutcome === 'needs_spec'
+              ? policyLabels.spec
+              : effectiveOutcome === 'needs_info'
+                ? policyLabels.needsInfo
+                : undefined
+          const preserved = (scrubbed.labels ?? []).filter(label => !managedLower.has(label.toLowerCase()))
+          const combined = targetLabel !== undefined ? [...preserved, targetLabel] : preserved
+          const seenLabels = new Set<string>()
+          labels = combined.filter((label) => {
+            const lower = label.toLowerCase()
+            if (seenLabels.has(lower))
+              return false
+            seenLabels.add(lower)
+            return true
+          })
+          staleTriageLabels = managedLabels.filter((label, idx, arr) =>
+            label.toLowerCase() !== targetLabel?.toLowerCase()
+            && arr.findIndex(other => other.toLowerCase() === label.toLowerCase()) === idx,
+          )
+        }
+        else {
+          labels = scrubbed.labels && scrubbed.labels.length > 0 ? [...scrubbed.labels] : []
+        }
+
         if (labels.length > 0) {
           const labelsRes = await githubRequest('comment', `${repoPath}/issues/${scrubbed.issueNumber}/labels`, {
             method: 'POST',
@@ -1518,6 +1629,16 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           })
           if (labelsRes._tag === 'Err')
             return labelsRes
+        }
+        for (const staleLabel of staleTriageLabels) {
+          const delRes = await githubRequest(
+            'comment',
+            `${repoPath}/issues/${scrubbed.issueNumber}/labels/${encodeURIComponent(staleLabel)}`,
+            { method: 'DELETE', signal },
+          )
+          if (delRes._tag === 'Err' && !delRes.error.message.includes('HTTP 404')) {
+            // Best-effort stale triage label cleanup must not fail triage comment publication.
+          }
         }
 
         return ok({

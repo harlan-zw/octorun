@@ -54,7 +54,7 @@ on:
         default: 30
         type: number
       app-id:
-        description: Optional GitHub App ID for bot-attributed publishing.
+        description: Optional GitHub App ID for bot-attributed publishing (defaults to repository or organization variable PULLD_APP_ID).
         required: false
         default: ''
         type: string
@@ -77,8 +77,14 @@ on:
       app-private-key:
         description: Optional GitHub App PEM private key for bot-attributed publishing.
         required: false
+      PULLD_APP_PRIVATE_KEY:
+        description: Optional repository or organization GitHub App PEM private key fallback (used with secrets inherit).
+        required: false
       github-token:
-        description: Optional GitHub token override (defaults to GITHUB_TOKEN).
+        description: Optional GitHub token override (defaults to PULLD_GITHUB_TOKEN or GITHUB_TOKEN).
+        required: false
+      PULLD_GITHUB_TOKEN:
+        description: Optional repository or organization GitHub token fallback for user-bot attribution (used with secrets inherit).
         required: false
 
 jobs:
@@ -97,7 +103,7 @@ jobs:
         if: ${{ (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) || github.event_name == 'pull_request_review_comment' }}
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.github-token || github.token }}
+          GH_TOKEN: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}
           REPO: ${{ github.repository }}
           PR_NUM: ${{ github.event.pull_request.number || github.event.issue.number }}
         run: |
@@ -165,9 +171,9 @@ jobs:
           allow-push-to-pr-branch: ${{ inputs.allow-push-to-pr-branch }}
           post-working-comment: ${{ inputs.post-working-comment }}
           wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
-          app-id: ${{ inputs.app-id }}
-          app-private-key: ${{ secrets.app-private-key }}
+          app-id: ${{ inputs.app-id || vars.PULLD_APP_ID }}
+          app-private-key: ${{ secrets.app-private-key || secrets.PULLD_APP_PRIVATE_KEY }}
           bot-name: ${{ inputs.bot-name }}
           bot-email: ${{ inputs.bot-email }}
           oidc-audience: ${{ inputs.oidc-audience }}
-          github-token: ${{ secrets.github-token || github.token }}
+          github-token: ${{ secrets.github-token || secrets.PULLD_GITHUB_TOKEN || github.token }}

@@ -1,13 +1,8 @@
-# Balanced preset: single-agent flagship review with contained auto-merge and post-deploy smoke.
+# Balanced preset: flagship review with standard stage-1 checks.
 # Best for production web applications and SaaS products.
 preset: balanced
+verify: pnpm test
 labels:
   ready: ready
   spec: needs-spec
   needsInfo: needs-info
-  autoMerge: auto-merge
-  delicate: delicate
-verifyAfterMerge:
-  mode: deploy-and-smoke
-  skipRevisionOnSkippedDeploy: true
-  acceptSupersededDeploy: true

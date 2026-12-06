@@ -16,6 +16,7 @@ import type { Result, TaskFailure, Usage } from './types.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname as osHostname } from 'node:os'
 import { buildDriverSystemPrompt } from './drivers/proposals.ts'
+import { PROVIDER_MODEL_ENV_KEYS, resolveProviderModel } from './model-tier.ts'
 import { mergeDaemonProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -43,6 +44,7 @@ export interface PulldDaemonOptions {
   drivers: AgentDriver[]
   plugin?: PulldPlugin
   bwrapAvailable?: boolean
+  env?: NodeJS.ProcessEnv
   fetch?: typeof globalThis.fetch
   createWebSocket?: (url: string) => WebSocket
   onLog?: (line: string) => void
@@ -305,6 +307,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
   const daemonId = options.daemonId ?? `pulld-${osHostname()}-${randomUUID().slice(0, 8)}`
   const host = options.hostname ?? osHostname()
   const fetchImpl = options.fetch ?? globalThis.fetch
+  const env = options.env ?? process.env
   const wsFactory = options.createWebSocket ?? ((url: string) => new WebSocket(url))
   const wsUrl = buildDaemonWsUrl(options.relayUrl, options.pool)
   const scrubberOpts: ScrubberOptions = { privateDetails: effectiveProfile.privateDetails }
@@ -578,7 +581,44 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       }
       sandbox = sandboxResult.value
 
-      const model = job.model ?? effectiveProfile.models[driver.id]
+      const resolveDriverModel = (): string | undefined => {
+        const explicitModel = job.model?.trim()
+        if (explicitModel)
+          return explicitModel
+
+        const providerEnvModel = env[PROVIDER_MODEL_ENV_KEYS[driver.id]]?.trim()
+        if (providerEnvModel)
+          return providerEnvModel
+
+        const allowGlobalModelEnv = job.backend !== 'auto'
+        const profileModel = effectiveProfile.models[driver.id]?.trim()
+
+        if (job.modelTier !== undefined) {
+          const resolved = resolveProviderModel(driver.id, {
+            tier: job.modelTier,
+            env,
+            allowGlobalModelEnv,
+          })
+          if (resolved._tag === 'Ok')
+            return resolved.value
+          log(`Failed to resolve model for driver "${driver.id}" with tier "${job.modelTier}": ${resolved.error.message}`)
+          return profileModel || undefined
+        }
+
+        if (profileModel)
+          return profileModel
+
+        const resolved = resolveProviderModel(driver.id, {
+          env,
+          allowGlobalModelEnv,
+        })
+        if (resolved._tag === 'Ok')
+          return resolved.value
+        log(`Failed to resolve default model for driver "${driver.id}": ${resolved.error.message}`)
+        return undefined
+      }
+
+      const model = resolveDriverModel()
       emitJobEvent(job.id, {
         type: 'job.claimed',
         daemonId,

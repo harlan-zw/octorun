@@ -1,8 +1,10 @@
+import type { ModelTier } from './model-tier.ts'
 import type { ReviewFindingSeverity, ScopeFit, VisionFit, WorthTier } from './presets/scoring.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure, Usage } from './types.ts'
+import { MODEL_TIERS } from './model-tier.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
-export type { ReviewFindingSeverity }
+export type { ModelTier, ReviewFindingSeverity }
 export type ReviewWorthTier = WorthTier
 export type ReviewVisionFit = VisionFit
 export type ReviewScopeFit = ScopeFit
@@ -26,6 +28,7 @@ export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_revi
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'review_comment', 'issue_opened', 'ci_failure', 'repair', 'schedule', 'post_release', 'manual'])
 export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
 export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
+export const VALID_MODEL_TIERS = new Set<ModelTier>(MODEL_TIERS)
 export const VALID_FINDING_SEVERITIES = new Set<ReviewFindingSeverity>(['critical', 'high', 'medium', 'low'])
 export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconsider', 'Misaligned'])
 export const VALID_SCOPE_FITS = new Set<ReviewScopeFit>(['Focused', 'BatchedFollowUp', 'ScopeCreep', 'WrongPremise'])
@@ -65,6 +68,7 @@ export interface JobSpec {
   snapshotUrl?: string
   backend: AgentBackend
   model?: string
+  modelTier?: ModelTier
   allowedOutputs: SafeOutputType[]
   limits: JobLimits
   /** Optional scheduling priority (higher claimed first; default 0). */
@@ -720,6 +724,12 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     return err({ _tag: 'Configuration', message: 'Invalid agent backend.' })
   if (raw.model !== undefined && !isNonEmptyString(raw.model, 128))
     return err({ _tag: 'Configuration', message: 'Invalid model.' })
+  let modelTier: ModelTier | undefined
+  if (raw.modelTier !== undefined) {
+    if (typeof raw.modelTier !== 'string' || !VALID_MODEL_TIERS.has(raw.modelTier as ModelTier))
+      return err({ _tag: 'Configuration', message: `Invalid modelTier. Expected one of: ${MODEL_TIERS.join(', ')}.` })
+    modelTier = raw.modelTier as ModelTier
+  }
 
   if (!Array.isArray(raw.allowedOutputs) || raw.allowedOutputs.length === 0 || raw.allowedOutputs.length > 10)
     return err({ _tag: 'Configuration', message: 'allowedOutputs must be a non-empty array of SafeOutputType.' })
@@ -761,6 +771,7 @@ export function parseJobSpec(raw: unknown): Result<JobSpec, TaskFailure> {
     ...(raw.snapshotUrl !== undefined ? { snapshotUrl: raw.snapshotUrl } : {}),
     backend: backend as AgentBackend,
     ...(raw.model !== undefined ? { model: raw.model.trim() } : {}),
+    ...(modelTier !== undefined ? { modelTier } : {}),
     allowedOutputs,
     limits: {
       timeoutSec: raw.limits.timeoutSec,

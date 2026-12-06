@@ -30,6 +30,7 @@ jobs:
   automation:
     if: ${{ vars.PULLD_RELAY_URL != '' }}
     uses: ./.github/workflows/automations.yml
+    secrets: inherit
     with:
       relay-url: ${{ vars.PULLD_RELAY_URL }}
       routine: ${{ inputs.routine || 'ci-review' }}

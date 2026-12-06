@@ -1,6 +1,6 @@
-# Daily zero-LLM cross-repo digest for items that need human review.
-# Writes a single pinned GitHub state issue marked with <!-- pulld:state:fleet-digest -->.
-# Uses GITHUB_TOKEN (works out of the box for public repositories).
+# Daily zero-LLM cross-repo digest for pull requests and tracking issues that need human review.
+# Writes a single pinned GitHub state issue marked with <!-- pulld:state:fleet-needs-you -->.
+# Uses PULLD_APP_ID + PULLD_APP_PRIVATE_KEY when configured, else PULLD_GITHUB_TOKEN or GITHUB_TOKEN.
 
 name: Pulld Fleet Digest
 
@@ -22,130 +22,23 @@ jobs:
   digest:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      DIGEST_REPO: ${{ github.repository }}
-      REPOS: 'harlan-zw/pulld,harlan-zw/brundlefly,harlan-zw/mdream'
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install runtime dependencies
+        run: pnpm install --frozen-lockfile --prod
       - name: Update pinned fleet digest issue
-        shell: bash
-        run: |
-          node <<'EOF'
-          const { execFileSync } = require('node:child_process')
-
-          const MARKER = '<!-- pulld:state:fleet-digest -->'
-          const TITLE = 'Pulld Fleet Digest: Needs you'
-          const digestRepo = process.env.DIGEST_REPO
-          const repos = (process.env.REPOS || '')
-            .split(/[\n,]/)
-            .map(entry => entry.trim())
-            .filter(entry => entry.length > 0 && !entry.startsWith('#'))
-
-          const ghJson = (args) => {
-            const raw = execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
-            return JSON.parse(raw)
-          }
-
-          const rows = []
-          const errors = []
-
-          for (const repo of repos) {
-            try {
-              const prs = ghJson([
-                'pr', 'list',
-                '--repo', repo,
-                '--state', 'open',
-                '--limit', '30',
-                '--json', 'number,title,url,isDraft,reviewDecision,mergeable,updatedAt,labels',
-              ])
-              for (const pr of prs) {
-                if (pr.isDraft)
-                  continue
-                const reasons = []
-                if (pr.mergeable === 'CONFLICTING')
-                  reasons.push('merge conflict')
-                if (pr.reviewDecision === 'CHANGES_REQUESTED')
-                  reasons.push('changes requested')
-                if (pr.reviewDecision === 'REVIEW_REQUIRED' || !pr.reviewDecision)
-                  reasons.push('needs review')
-                const labelNames = Array.isArray(pr.labels) ? pr.labels.map(l => l.name) : []
-                if (labelNames.includes('pulld:needs-human'))
-                  reasons.push('flagged for human')
-                if (reasons.length > 0) {
-                  rows.push({
-                    repo,
-                    kind: 'PR',
-                    ref: `[#${pr.number}](${pr.url})`,
-                    title: String(pr.title || '').replace(/\|/g, '\\|'),
-                    reason: reasons.join(', '),
-                    updated: String(pr.updatedAt || '').slice(0, 10),
-                  })
-                }
-              }
-
-              const issues = ghJson([
-                'issue', 'list',
-                '--repo', repo,
-                '--state', 'open',
-                '--limit', '30',
-                '--json', 'number,title,url,body,updatedAt',
-              ])
-              for (const issue of issues) {
-                if (typeof issue.body === 'string' && issue.body.includes('<!-- pulld:state:') && !issue.body.includes(MARKER)) {
-                  rows.push({
-                    repo,
-                    kind: 'State issue',
-                    ref: `[#${issue.number}](${issue.url})`,
-                    title: String(issue.title || '').replace(/\|/g, '\\|'),
-                    reason: 'open tracking issue',
-                    updated: String(issue.updatedAt || '').slice(0, 10),
-                  })
-                }
-              }
-            }
-            catch (error) {
-              errors.push(`- \`${repo}\`: ${error instanceof Error ? error.message.split('\n')[0] : 'query failed'}`)
-            }
-          }
-
-          const lines = [
-            MARKER,
-            `Updated: ${new Date().toISOString()}`,
-            '',
-            '## Needs you',
-            '',
-          ]
-
-          if (rows.length === 0) {
-            lines.push('No pull requests or tracking issues need attention across the configured repositories.')
-          }
-          else {
-            lines.push('| Repository | Type | Item | Title | Reason | Updated |')
-            lines.push('| --- | --- | --- | --- | --- | --- |')
-            for (const row of rows) {
-              lines.push(`| \`${row.repo}\` | ${row.kind} | ${row.ref} | ${row.title} | ${row.reason} | ${row.updated} |`)
-            }
-          }
-
-          if (errors.length > 0) {
-            lines.push('', '## Query warnings', '', ...errors)
-          }
-
-          const body = `${lines.join('\n')}\n`
-
-          const openDigestIssues = ghJson([
-            'issue', 'list',
-            '--repo', digestRepo,
-            '--state', 'open',
-            '--limit', '100',
-            '--json', 'number,body',
-          ])
-          const existing = openDigestIssues.find(item => typeof item.body === 'string' && item.body.includes(MARKER))
-
-          if (existing) {
-            execFileSync('gh', ['issue', 'edit', String(existing.number), '--repo', digestRepo, '--title', TITLE, '--body', body], { stdio: 'inherit' })
-          }
-          else {
-            execFileSync('gh', ['issue', 'create', '--repo', digestRepo, '--title', TITLE, '--body', body], { stdio: 'inherit' })
-          }
-          EOF
+        env:
+          PULLD_FLEET_REPOS: ${{ vars.PULLD_FLEET_REPOS || 'harlan-zw/pulld,harlan-zw/brundlefly,harlan-zw/mdream' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PULLD_APP_ID: ${{ vars.PULLD_APP_ID }}
+          PULLD_APP_PRIVATE_KEY: ${{ secrets.PULLD_APP_PRIVATE_KEY }}
+          PULLD_GITHUB_TOKEN: ${{ secrets.PULLD_GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node --experimental-strip-types src/cli.ts digest

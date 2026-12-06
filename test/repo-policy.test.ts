@@ -246,6 +246,16 @@ describe('resolveZeroTouchDefaults', () => {
       config: { ...baseConfig, autoMerge: true },
     })
     expect(autoMerge?.allowedOutputs).toEqual(['post_review', 'comment', 'enable_auto_merge'])
+    expect(autoMerge?.prompt).toContain('correctness')
+    expect(autoMerge?.prompt).toContain('enable_auto_merge')
+    expect(autoMerge?.prompt).toContain('Contained')
+    expect(pr?.prompt).not.toContain('enable_auto_merge')
+
+    const strictPr = resolveZeroTouchDefaults({
+      eventName: 'pull_request',
+      config: { policy: BUILTIN_REVIEW_POLICIES.strict },
+    })
+    expect(strictPr?.prompt).toContain('correctness, security, regression')
   })
 
   it('routes pull_request labeled pulld:repair to repair, pulld:review to pr_review, and skips unrelated labels', () => {
@@ -504,5 +514,30 @@ describe('renderFleetNeedsYouDigest', () => {
     ])
     expect(singleDigest).toContain('🟠 **1 pull request needs you**')
     expect(singleDigest).toContain('<sub>pulld fleet digest</sub>')
+
+    const linkedDigest = renderFleetNeedsYouDigest([
+      {
+        repo: 'harlan-zw/core',
+        prNumber: 12,
+        url: 'https://github.com/harlan-zw/core/pull/12',
+        assessment: criticalPr,
+      },
+      {
+        repo: 'harlan-zw/unsafe',
+        prNumber: 13,
+        url: 'javascript:alert(1)',
+        assessment: mediumReviewPr,
+      },
+      {
+        repo: 'harlan-zw/http-only',
+        prNumber: 14,
+        url: 'http://github.com/harlan-zw/http-only/pull/14',
+        assessment: mediumReviewPr,
+      },
+    ])
+    expect(linkedDigest).toContain('| `harlan-zw/core` | [harlan-zw/core#12](https://github.com/harlan-zw/core/pull/12) |')
+    expect(linkedDigest).toContain('| `harlan-zw/unsafe` | `harlan-zw/unsafe#13` |')
+    expect(linkedDigest).toContain('| `harlan-zw/http-only` | `harlan-zw/http-only#14` |')
+    expect(linkedDigest).not.toContain('javascript:')
   })
 })

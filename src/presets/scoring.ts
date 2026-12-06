@@ -441,25 +441,12 @@ export interface RankedIssueEntry {
   fleetPriority: number
 }
 
-export type ServiceQueueEntry
-  = | { kind: 'pr_review_repair', id: string, value: number, fleetPriority: number, ease: EaseTier }
-    | { kind: 'pr_fast_merge', id: string, value: number, fleetPriority: number, ease: EaseTier }
-    | { kind: 'issue_ready', id: string, value: number, fleetPriority: number, ease: EaseTier }
-    | { kind: 'routine', id: string, value: number, fleetPriority: number }
-
 const ISSUE_ROUTE_ORDER: Record<IssueScoringRoute, number> = {
   READY_TO_IMPLEMENT: 1,
   READY_TO_SPEC: 2,
   NEEDS_INFO: 3,
   DISCUSSION: 4,
   WAIT_TO_IMPLEMENT: 5,
-}
-
-const SERVICE_QUEUE_ORDER: Record<ServiceQueueEntry['kind'], number> = {
-  pr_review_repair: 1,
-  pr_fast_merge: 2,
-  issue_ready: 3,
-  routine: 4,
 }
 
 export function rankNeedsYouPullRequests<T extends RankedPullRequestEntry>(entries: readonly T[]): T[] {
@@ -493,25 +480,6 @@ export function rankIssues<T extends RankedIssueEntry>(entries: readonly T[]): T
     const easeDelta = right.score.ease - left.score.ease
     if (easeDelta !== 0)
       return easeDelta
-    return left.id.localeCompare(right.id)
-  })
-}
-
-export function rankServiceQueue<T extends ServiceQueueEntry>(entries: readonly T[]): T[] {
-  return [...entries].sort((left, right) => {
-    const kindDelta = SERVICE_QUEUE_ORDER[left.kind] - SERVICE_QUEUE_ORDER[right.kind]
-    if (kindDelta !== 0)
-      return kindDelta
-    const valueDelta = right.value - left.value
-    if (valueDelta !== 0)
-      return valueDelta
-    const priorityDelta = right.fleetPriority - left.fleetPriority
-    if (priorityDelta !== 0)
-      return priorityDelta
-    const leftEase = 'ease' in left ? left.ease : 0
-    const rightEase = 'ease' in right ? right.ease : 0
-    if (rightEase !== leftEase)
-      return rightEase - leftEase
     return left.id.localeCompare(right.id)
   })
 }
