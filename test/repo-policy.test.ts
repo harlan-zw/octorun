@@ -248,6 +248,38 @@ describe('resolveZeroTouchDefaults', () => {
     expect(autoMerge?.allowedOutputs).toEqual(['post_review', 'comment', 'enable_auto_merge'])
   })
 
+  it('routes pull_request labeled pulld:repair to repair, pulld:review to pr_review, and skips unrelated labels', () => {
+    const repair = resolveZeroTouchDefaults({
+      eventName: 'pull_request',
+      eventAction: 'labeled',
+      labelName: 'pulld:repair',
+      config: { ...baseConfig, verify: 'pnpm test' },
+    })
+    expect(repair).not.toBeNull()
+    expect(repair?.trigger).toBe('repair')
+    expect(repair?.priority).toBe(15)
+    expect(repair?.allowedOutputs).toEqual(['propose_patch', 'comment'])
+    expect(repair?.prompt).toContain('propose_patch')
+    expect(repair?.prompt).toContain('pnpm test')
+
+    const review = resolveZeroTouchDefaults({
+      eventName: 'pull_request_target',
+      eventAction: 'labeled',
+      labelName: 'pulld:review',
+      config: baseConfig,
+    })
+    expect(review?.trigger).toBe('pr_review')
+    expect(review?.allowedOutputs).toEqual(['post_review', 'comment'])
+
+    const unrelated = resolveZeroTouchDefaults({
+      eventName: 'pull_request',
+      eventAction: 'labeled',
+      labelName: 'documentation',
+      config: baseConfig,
+    })
+    expect(unrelated).toBeNull()
+  })
+
   it('routes pull_request_review_comment to review_comment with reply_review_comment output', () => {
     const res = resolveZeroTouchDefaults({ eventName: 'pull_request_review_comment', config: baseConfig })
     expect(res).not.toBeNull()
