@@ -35,6 +35,8 @@ export interface SafePublisherOptions {
   baseRef?: string
   idempotencyKey?: string
   jobId?: string
+  /** Whether post_review is allowed to emit event: 'APPROVE' (default false; clamped to COMMENT). */
+  allowApprove?: boolean
   fetch?: typeof globalThis.fetch
   apiUrl?: string
   runGit?: (args: string[], cwd: string) => Promise<Result<string, TaskFailure>>
@@ -65,15 +67,32 @@ function unquoteGitPath(raw: string): string {
   return trimmed
 }
 
-function stripDiffPrefix(rawPath: string, prefixes: readonly string[]): string | null {
+function extractDiffCandidatePaths(rawPath: string, prefixes: readonly string[], allowP1Strip = true): string[] {
   const unquoted = unquoteGitPath(rawPath)
   if (unquoted.length === 0 || unquoted === '/dev/null')
-    return null
+    return []
+  const candidates: string[] = []
+  let matchedExplicit = false
   for (const prefix of prefixes) {
-    if (unquoted.startsWith(prefix))
-      return unquoted.slice(prefix.length)
+    if (unquoted.startsWith(prefix)) {
+      candidates.push(unquoted.slice(prefix.length))
+      matchedExplicit = true
+      break
+    }
   }
-  return unquoted
+  if (!matchedExplicit) {
+    candidates.push(unquoted)
+    // `git apply` defaults to `-p1` on diff/---/+++ headers, stripping ANY first path component (e.g. `z/.pulld.yaml` -> `.pulld.yaml`).
+    if (allowP1Strip) {
+      const slashIdx = unquoted.indexOf('/')
+      if (slashIdx > 0 && slashIdx < unquoted.length - 1) {
+        const p1Stripped = unquoted.slice(slashIdx + 1)
+        if (!candidates.includes(p1Stripped))
+          candidates.push(p1Stripped)
+      }
+    }
+  }
+  return candidates
 }
 
 function splitDiffGitPaths(rest: string): [string, string] | null {
@@ -124,46 +143,48 @@ function splitDiffGitPaths(rest: string): [string, string] | null {
 export function extractPatchPaths(diff: string): string[] {
   const paths: string[] = []
   const seen = new Set<string>()
-  const add = (candidate: string | null) => {
-    if (!candidate || seen.has(candidate))
-      return
-    seen.add(candidate)
-    paths.push(candidate)
+  const addAll = (candidates: readonly string[]) => {
+    for (const candidate of candidates) {
+      if (!candidate || seen.has(candidate))
+        continue
+      seen.add(candidate)
+      paths.push(candidate)
+    }
   }
 
   for (const rawLine of diff.replace(/\r\n/g, '\n').split('\n')) {
     if (rawLine.startsWith('diff --git ')) {
       const pair = splitDiffGitPaths(rawLine.slice('diff --git '.length).trim())
       if (pair) {
-        add(stripDiffPrefix(pair[0], ['a/']))
-        add(stripDiffPrefix(pair[1], ['b/']))
+        addAll(extractDiffCandidatePaths(pair[0], ['a/']))
+        addAll(extractDiffCandidatePaths(pair[1], ['b/']))
       }
       continue
     }
     if (rawLine.startsWith('--- ')) {
       const value = rawLine.slice(4).split('\t')[0] ?? ''
-      add(stripDiffPrefix(value, ['a/']))
+      addAll(extractDiffCandidatePaths(value, ['a/']))
       continue
     }
     if (rawLine.startsWith('+++ ')) {
       const value = rawLine.slice(4).split('\t')[0] ?? ''
-      add(stripDiffPrefix(value, ['b/']))
+      addAll(extractDiffCandidatePaths(value, ['b/']))
       continue
     }
     if (rawLine.startsWith('rename from ')) {
-      add(stripDiffPrefix(rawLine.slice('rename from '.length), ['a/']))
+      addAll(extractDiffCandidatePaths(rawLine.slice('rename from '.length), ['a/'], false))
       continue
     }
     if (rawLine.startsWith('rename to ')) {
-      add(stripDiffPrefix(rawLine.slice('rename to '.length), ['b/']))
+      addAll(extractDiffCandidatePaths(rawLine.slice('rename to '.length), ['b/'], false))
       continue
     }
     if (rawLine.startsWith('copy from ')) {
-      add(stripDiffPrefix(rawLine.slice('copy from '.length), ['a/']))
+      addAll(extractDiffCandidatePaths(rawLine.slice('copy from '.length), ['a/'], false))
       continue
     }
     if (rawLine.startsWith('copy to ')) {
-      add(stripDiffPrefix(rawLine.slice('copy to '.length), ['b/']))
+      addAll(extractDiffCandidatePaths(rawLine.slice('copy to '.length), ['b/'], false))
     }
   }
 
@@ -422,6 +443,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
 
       case 'post_review': {
         const body = decorateBody(scrubbed.body, marker, options.identity?.disclosure)
+        const reviewEvent = scrubbed.event === 'APPROVE' && options.allowApprove !== true ? 'COMMENT' : scrubbed.event
         const comments = scrubbed.comments.map(c => ({
           path: c.path,
           line: c.line,
@@ -430,7 +452,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }))
         const created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
           method: 'POST',
-          body: { event: scrubbed.event, body, comments },
+          body: { event: reviewEvent, body, comments },
           signal,
         })
         if (created._tag === 'Err')

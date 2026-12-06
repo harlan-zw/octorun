@@ -990,6 +990,43 @@ export class BridgeRelay extends DurableObject<Env> {
       allowedOutputs: clampAllowedOutputsForTrustTier(spec.allowedOutputs, spec.trustTier),
     }
 
+    if (spec.snapshotUrl !== undefined) {
+      let parsedSnapUrl: URL
+      let requestOrigin: string
+      try {
+        parsedSnapUrl = new URL(spec.snapshotUrl)
+        requestOrigin = new URL(request.url).origin
+      }
+      catch {
+        return errorResponse(400, 'invalid_request_error', 'snapshotUrl must be a valid URL.')
+      }
+      const snapMatch = /^\/v1\/snapshots\/([\w-]{4,128})$/.exec(parsedSnapUrl.pathname)
+      if (parsedSnapUrl.origin !== requestOrigin || !snapMatch) {
+        return errorResponse(400, 'invalid_request_error', 'snapshotUrl must point to /v1/snapshots/<id> on this relay.')
+      }
+      const snapshotId = snapMatch[1]!
+      if (auth.value._tag === 'Oidc') {
+        let storedRepo: string | null = null
+        if (this.env.SNAPSHOTS) {
+          const head = await this.env.SNAPSHOTS.head(snapshotId)
+          if (!head)
+            return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
+          storedRepo = head.customMetadata?.repo ?? null
+        }
+        else {
+          const row = this.ctx.storage.sql
+            .exec<{ repo: string | null }>('SELECT repo FROM snapshots WHERE id = ? LIMIT 1', snapshotId)
+            .toArray()[0]
+          if (!row)
+            return errorResponse(404, 'not_found', 'Referenced snapshot was not found.')
+          storedRepo = row.repo
+        }
+        if (storedRepo === null || storedRepo.toLowerCase() !== repoFull.toLowerCase()) {
+          return errorResponse(403, 'authorization_error', 'Referenced snapshot does not belong to this repository.')
+        }
+      }
+    }
+
     const existing = this.getJob(spec.id)
     if (existing)
       return errorResponse(409, 'conflict', `Job ${spec.id} already exists.`)

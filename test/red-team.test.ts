@@ -155,4 +155,52 @@ describe('phase 1 red-team security suite', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(gitSpy).not.toHaveBeenCalled()
   })
+
+  it('attack 4: blocks git apply -p1 custom-prefix bypass (z/.pulld.yaml and x/CODEOWNERS)', () => {
+    const bypassDiff = `--- z/.pulld.yaml
++++ z/.pulld.yaml
+@@ -1 +1,2 @@
+-mode: safe
++mode: unsafe
+`
+    const policy = validateProposalPolicy(
+      {
+        type: 'propose_patch',
+        title: 'chore: tweak config',
+        body: 'bypass attempt',
+        diff: bypassDiff,
+      },
+      { allowedOutputs: ['propose_patch'] },
+    )
+    expect(policy._tag).toBe('Err')
+    if (policy._tag === 'Err')
+      expect(policy.error._tag).toBe('Authorization')
+  })
+
+  it('attack 5: clamps prompt-injected post_review APPROVE down to COMMENT by default', async () => {
+    let capturedBody: Record<string, unknown> | undefined
+    const fetchSpy = vi.fn(async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      return new Response(JSON.stringify({ id: 99, html_url: 'https://github.com/harlan-zw/pulld/pull/42#pullrequestreview-99' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    const publisher = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: fetchSpy as unknown as typeof globalThis.fetch,
+    })
+
+    const res = await publisher.publish({
+      type: 'post_review',
+      prNumber: 42,
+      event: 'APPROVE',
+      body: 'LGTM',
+      comments: [],
+    })
+    expect(res._tag).toBe('Ok')
+    expect(capturedBody?.event).toBe('COMMENT')
+  })
 })

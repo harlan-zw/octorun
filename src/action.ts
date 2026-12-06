@@ -970,7 +970,7 @@ async function buildPullRequestDiffContext(workspaceDir: string, baseRef: string
       maxBuffer: 2 * 1024 * 1024,
     }).then(r => r.stdout, () => null)
     if (stat && stat.trim().length > 0) {
-      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`], {
+      const diff = await execFileAsync('git', ['diff', '--no-color', `${candidate}...HEAD`, '--', '.', ':!dist/action.mjs'], {
         cwd: workspaceDir,
         encoding: 'utf8',
         maxBuffer: 8 * 1024 * 1024,

@@ -8,12 +8,14 @@ import type {
   JobSpec,
   RelayToDaemonFrame,
   SafeOutputProposal,
+  SafeOutputType,
 } from './protocol.ts'
 import type { PreparedSandbox } from './sandbox.ts'
 import type { ScrubberOptions } from './scrubber.ts'
 import type { Result, TaskFailure, Usage } from './types.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname as osHostname } from 'node:os'
+import { buildDriverSystemPrompt } from './drivers/proposals.ts'
 import { mergeDaemonProfile } from './profile.ts'
 import {
   clampAllowedOutputsForTrustTier,
@@ -192,14 +194,34 @@ function computeReconnectDelayMs(attempt: number): number {
   return Math.max(RECONNECT_MIN_MS, Math.min(RECONNECT_MAX_MS, jittered))
 }
 
+function validateSameOriginSnapshotUrl(relayUrl: string, snapshotUrl: string): Result<string, TaskFailure> {
+  try {
+    const relayOrigin = new URL(relayUrl).origin
+    const parsed = new URL(snapshotUrl)
+    if (parsed.origin !== relayOrigin || !/^\/v1\/snapshots\/[\w-]{4,128}$/.test(parsed.pathname)) {
+      return err({ _tag: 'Authorization', message: 'Refusing snapshot download from untrusted origin or path.' })
+    }
+    return ok(parsed.toString())
+  }
+  catch {
+    return err({ _tag: 'Configuration', message: 'Invalid snapshotUrl or relayUrl.' })
+  }
+}
+
 async function downloadSnapshot(
   fetchImpl: typeof globalThis.fetch,
+  relayUrl: string,
   snapshotUrl: string,
   token: string,
   signal: AbortSignal,
 ): Promise<Result<Buffer, TaskFailure>> {
-  const responseResult = await fetchImpl(snapshotUrl, {
+  const validated = validateSameOriginSnapshotUrl(relayUrl, snapshotUrl)
+  if (validated._tag === 'Err')
+    return validated
+
+  const responseResult = await fetchImpl(validated.value, {
     headers: { Authorization: `Bearer ${token}` },
+    redirect: 'error',
     signal,
   }).then(ok, (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error)
@@ -274,14 +296,8 @@ async function downloadSnapshot(
   return bufResult
 }
 
-function buildSystemPrompt(job: JobSpec, allowedOutputs: readonly string[]): string {
-  const repoFullName = `${job.repo.owner}/${job.repo.name}`
-  return [
-    `You are running an isolated pulld job for repository ${repoFullName} (head ${job.repo.headSha}).`,
-    `Trust tier: ${job.trustTier}. Trigger: ${job.trigger}.`,
-    `Allowed safe outputs: ${allowedOutputs.join(', ') || 'none'}.`,
-    'Operate strictly inside the provided workspace directory. Never access host credentials or paths outside the workspace.',
-  ].join('\n')
+function buildSystemPrompt(job: JobSpec, allowedOutputs: readonly SafeOutputType[]): string {
+  return buildDriverSystemPrompt({ ...job, allowedOutputs: [...allowedOutputs] })
 }
 
 export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle {
@@ -528,6 +544,7 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
       if (job.snapshotUrl) {
         const downloadResult = await downloadSnapshot(
           fetchImpl,
+          options.relayUrl,
           job.snapshotUrl,
           options.token,
           entry.abortController.signal,
