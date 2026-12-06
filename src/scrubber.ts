@@ -42,14 +42,14 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
   return out
 }
 
-const STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]*-->/gi
+const PULLD_MARKER_PATTERN = /<!--\s*pulld:(?:state|overview|finding|reviewed-sha|idempotency):[^>]*-->/gi
 
 function stripStateMarkers(input: string): string {
   let out = input
-  let next = out.replace(STATE_MARKER_PATTERN, '')
+  let next = out.replace(PULLD_MARKER_PATTERN, '')
   while (next !== out) {
     out = next
-    next = out.replace(STATE_MARKER_PATTERN, '')
+    next = out.replace(PULLD_MARKER_PATTERN, '')
   }
   return out
 }
@@ -65,6 +65,17 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
         ...proposal,
         body: cleanBody(proposal.body),
         comments: proposal.comments.map(c => ({ ...c, body: cleanBody(c.body) })),
+        ...(proposal.findings !== undefined
+          ? {
+              findings: proposal.findings.map(f => ({
+                ...f,
+                summary: cleanBody(f.summary),
+                proof: cleanBody(f.proof),
+                ...(f.fix !== undefined ? { fix: cleanBody(f.fix) } : {}),
+                ...(f.suggestion !== undefined ? { suggestion: cleanBody(f.suggestion) } : {}),
+              })),
+            }
+          : {}),
       }
     case 'set_labels':
       return proposal

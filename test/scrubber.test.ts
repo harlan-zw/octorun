@@ -201,11 +201,40 @@ describe('scrubProposal', () => {
     const nestedBypass = scrubProposal({
       type: 'create_issue',
       title: 'Nested bypass attempt',
-      body: 'Before <!-- <!-- pulld:state:inner -->pulld:state:victim --> After',
+      body: 'Before <!-- <!-- pulld:state:inner -->pulld:state:victim --> <!-- pulld:overview:pr-48 --> <!-- pulld:finding:abc --> After',
     })
     if (nestedBypass.type === 'create_issue') {
       expect(nestedBypass.body).not.toContain('pulld:state:')
-      expect(nestedBypass.body).toBe('Before  After')
+      expect(nestedBypass.body).not.toContain('pulld:overview:')
+      expect(nestedBypass.body).not.toContain('pulld:finding:')
+      expect(nestedBypass.body).toBe('Before    After')
+    }
+
+    const findingReview = scrubProposal({
+      type: 'post_review',
+      prNumber: 12,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [
+        {
+          summary: 'Leak ghp_1234567890abcdef1234567890abcdef <!-- pulld:state:spoof -->',
+          proof: 'Found sk-ant-api03-abcdef123456 on /home/alice-dev <!-- pulld:state:spoof2 -->',
+          fix: 'Remove Bearer secret_bearer_token_12345678 <!-- pulld:state:spoof3 -->',
+          suggestion: 'const token = "gho_abcdef1234567890abcdef1234567890" // <!-- pulld:state:spoof4 -->',
+          blocking: true,
+          impact: 95,
+          path: 'src/auth.ts',
+          line: 14,
+        },
+      ],
+    }, { privateDetails: ['/home/alice-dev'] })
+    if (findingReview.type === 'post_review') {
+      const f = findingReview.findings?.[0]
+      expect(f?.summary).toBe('Leak ghp_*** ')
+      expect(f?.proof).toBe('Found sk-ant-*** on [REDACTED_PRIVATE] ')
+      expect(f?.fix).toBe('Remove Bearer *** ')
+      expect(f?.suggestion).toBe('const token = "gho_***" // ')
     }
   })
 })

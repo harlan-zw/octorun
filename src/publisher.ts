@@ -19,8 +19,22 @@ import {
 } from './github-auth.ts'
 import { isProtectedPath } from './profile.ts'
 import { isValidStateKey, normalizeStateKey } from './protocol.ts'
+import {
+  cleanFindingSummary,
+  extractBlockingSummaries,
+  extractFindingFingerprints,
+  findingFingerprint,
+  FOLLOW_UP_FLOOR,
+  formatFindingMarker,
+  formatOverviewMarker,
+  renderCanonicalReviewComment,
+  renderInlineFindingComment,
+  renderLegacyReviewComment,
+} from './review-format.ts'
 import { scrubProposal } from './scrubber.ts'
 import { err, ok } from './types.ts'
+
+export * from './review-format.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -38,6 +52,9 @@ export interface SafePublisherOptions {
   allowedTargetNumbers?: readonly number[]
   workspaceDir?: string
   baseRef?: string
+  headSha?: string
+  backend?: string
+  model?: string
   idempotencyKey?: string
   jobId?: string
   /** Whether post_review is allowed to emit event: 'APPROVE' (default false; clamped to COMMENT). */
@@ -49,7 +66,7 @@ export interface SafePublisherOptions {
 
 export type PublishedOutput
   = | { type: 'comment', id: number, url?: string, updated: boolean }
-    | { type: 'post_review', id: number, url?: string }
+    | { type: 'post_review', id: number, url?: string, reviewId?: number, updated?: boolean }
     | { type: 'set_labels', number: number, added: string[], removed: string[] }
     | { type: 'create_issue', number: number, url?: string, created: boolean }
     | { type: 'upsert_issue', number: number, stateKey: string, url?: string, action: 'created' | 'updated' | 'closed' | 'noop' }
@@ -308,13 +325,10 @@ export function isTrustedMaintainerAuthor(item: Record<string, unknown>): boolea
   return typeof item.author_association === 'string' && TRUSTED_AUTHOR_ASSOCIATIONS.has(item.author_association.toUpperCase())
 }
 
-export function isTrustedStateAuthor(
+export function isTrustedBotAuthor(
   item: Record<string, unknown>,
   options: TrustedStateAuthorOptions = {},
 ): boolean {
-  if (isTrustedMaintainerAuthor(item))
-    return true
-
   const user = githubObject(item.user)
   if (typeof user?.login === 'string') {
     const login = user.login.trim().toLowerCase()
@@ -332,6 +346,15 @@ export function isTrustedStateAuthor(
   }
 
   return false
+}
+
+export function isTrustedStateAuthor(
+  item: Record<string, unknown>,
+  options: TrustedStateAuthorOptions = {},
+): boolean {
+  if (isTrustedMaintainerAuthor(item))
+    return true
+  return isTrustedBotAuthor(item, options)
 }
 
 export function parseGitHubLinkHeader(header: string | null): Partial<Record<'next' | 'last' | 'prev' | 'first', string>> {
@@ -365,11 +388,21 @@ export function toSameOriginApiPath(linkUrl: string, apiBase: string): string | 
   }
 }
 
+function formatSubtleDisclosure(disclosure: string): string {
+  const trimmed = disclosure.trim()
+  if (!trimmed)
+    return ''
+  if (/^<sub\b[^>]*>[\s\S]*<\/sub>$/i.test(trimmed))
+    return trimmed
+  return `<sub>${trimmed}</sub>`
+}
+
 function decorateBody(body: string, markers: readonly (string | undefined)[], disclosure?: string): string {
   const parts: string[] = [body.trimEnd()]
-  const trimmedDisclosure = disclosure?.trim()
-  if (trimmedDisclosure && !body.includes(trimmedDisclosure))
-    parts.push(trimmedDisclosure)
+  const rawDisclosure = disclosure?.trim()
+  const formattedDisclosure = rawDisclosure ? formatSubtleDisclosure(rawDisclosure) : ''
+  if (formattedDisclosure && rawDisclosure && !body.includes(rawDisclosure) && !body.includes(formattedDisclosure))
+    parts.push(formattedDisclosure)
   const seen = new Set<string>()
   for (const marker of markers) {
     if (marker && !seen.has(marker) && !body.includes(marker)) {
@@ -579,38 +612,266 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
       }
 
       case 'post_review': {
-        const body = decorateBody(scrubbed.body, [marker], options.identity?.disclosure)
-        const reviewEvent = scrubbed.event === 'APPROVE' && options.allowApprove !== true ? 'COMMENT' : scrubbed.event
-        const comments = scrubbed.comments.map(c => ({
-          path: c.path,
-          line: c.line,
-          ...(c.side !== undefined ? { side: c.side } : {}),
-          body: c.body,
-        }))
-        let created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
-          method: 'POST',
-          body: { event: reviewEvent, body, comments },
-          signal,
-        })
-        // GitHub returns HTTP 422 when any inline comment references an out-of-diff/out-of-range line
-        // or when REQUEST_CHANGES targets the token owner's own PR. Fold notes into the body and retry as COMMENT.
-        if (created._tag === 'Err' && created.error.message.includes('HTTP 422') && (comments.length > 0 || reviewEvent !== 'COMMENT')) {
-          const inlineNotes = comments.length > 0
-            ? `\n\n### Review notes\n\n${comments.map(c => `- \`${c.path}:${c.line}\`: ${c.body}`).join('\n')}`
-            : ''
-          const fallbackBody = decorateBody(`${scrubbed.body}${inlineNotes}`, [marker], options.identity?.disclosure)
-          created = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
-            method: 'POST',
-            body: { event: 'COMMENT', body: fallbackBody, comments: [] },
+        const trustAppId = derivedAppAuth?.appId ?? options.identity?.appId
+        const trustOptions: TrustedStateAuthorOptions = {
+          ...(options.identity?.actorLogin ? { actorLogin: options.identity.actorLogin } : {}),
+          ...(trustAppId !== undefined ? { appId: trustAppId } : {}),
+        }
+        const overviewMarker = formatOverviewMarker(scrubbed.prNumber)
+        const baseBranch = options.baseRef ? normalizeBaseBranch(options.baseRef) : undefined
+
+        // 1. Find existing bot-owned canonical PR overview comment (never overwrite a human comment).
+        let existingOverview: Record<string, unknown> | undefined
+        let nextOverviewPath: string | null = `${repoPath}/issues/${scrubbed.prNumber}/comments?per_page=100`
+        for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextOverviewPath; page++) {
+          const listed = await githubRequest('comment', nextOverviewPath, { signal })
+          if (listed._tag === 'Err')
+            return listed
+          if (Array.isArray(listed.value.data)) {
+            existingOverview = listed.value.data
+              .map(githubObject)
+              .find(item =>
+                item !== null
+                && githubId(item.id)
+                && typeof item.body === 'string'
+                && item.body.trimStart().startsWith(overviewMarker)
+                && isTrustedBotAuthor(item, trustOptions),
+              ) ?? undefined
+          }
+          if (existingOverview)
+            break
+          const links = parseGitHubLinkHeader(listed.value.linkHeader)
+          nextOverviewPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+        }
+
+        let previousFixedSummaries: string[] | undefined
+        if (scrubbed.findings !== undefined && existingOverview && typeof existingOverview.body === 'string') {
+          const previousBlocking = extractBlockingSummaries(existingOverview.body)
+          if (previousBlocking.length > 0) {
+            const currentBlocking = new Set(
+              scrubbed.findings
+                .filter(f => f.blocking)
+                .map(f => cleanFindingSummary(f.summary).toLowerCase()),
+            )
+            const fixed = previousBlocking.filter(summary => !currentBlocking.has(summary.toLowerCase()))
+            if (fixed.length > 0)
+              previousFixedSummaries = fixed
+          }
+        }
+
+        const overviewBody = scrubbed.findings !== undefined
+          ? renderCanonicalReviewComment({
+              repository: options.repository,
+              ...(options.headSha ? { headSha: options.headSha } : {}),
+              ...(baseBranch ? { baseRef: baseBranch } : {}),
+              prNumber: scrubbed.prNumber,
+              findings: scrubbed.findings,
+              ...(scrubbed.body.trim() ? { summaryNote: scrubbed.body.trim() } : {}),
+              ...(options.backend ? { backend: options.backend } : {}),
+              ...(options.model ? { model: options.model } : {}),
+              ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+              ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
+            })
+          : renderLegacyReviewComment({
+              repository: options.repository,
+              ...(options.headSha ? { headSha: options.headSha } : {}),
+              prNumber: scrubbed.prNumber,
+              event: scrubbed.event,
+              body: scrubbed.body,
+              comments: scrubbed.comments,
+              ...(options.backend ? { backend: options.backend } : {}),
+              ...(options.model ? { model: options.model } : {}),
+              ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+            })
+
+        let overviewId = 0
+        let overviewUrl: string | undefined
+        let overviewUpdated = false
+        if (existingOverview && githubId(existingOverview.id)) {
+          const updated = await githubRequest('comment', `${repoPath}/issues/comments/${existingOverview.id}`, {
+            method: 'PATCH',
+            body: { body: overviewBody },
             signal,
           })
+          if (updated._tag === 'Err')
+            return updated
+          const obj = githubObject(updated.value.data)
+          overviewId = existingOverview.id
+          overviewUrl = typeof obj?.html_url === 'string'
+            ? obj.html_url
+            : typeof existingOverview.html_url === 'string'
+              ? existingOverview.html_url
+              : undefined
+          overviewUpdated = true
         }
-        if (created._tag === 'Err')
-          return created
-        const obj = githubObject(created.value.data)
-        const id = githubId(obj?.id) ? obj.id : 0
-        const url = typeof obj?.html_url === 'string' ? obj.html_url : undefined
-        return ok({ type: 'post_review', id, ...(url ? { url } : {}) })
+        else {
+          const created = await githubRequest('comment', `${repoPath}/issues/${scrubbed.prNumber}/comments`, {
+            method: 'POST',
+            body: { body: overviewBody },
+            signal,
+          })
+          if (created._tag === 'Err')
+            return created
+          const obj = githubObject(created.value.data)
+          overviewId = githubId(obj?.id) ? obj.id : 0
+          overviewUrl = typeof obj?.html_url === 'string' ? obj.html_url : undefined
+        }
+
+        // 2. Post deduplicated inline finding threads with an empty review body (zero duplicate timeline boxes).
+        interface CandidateInlineComment {
+          fingerprint: string
+          path: string
+          line: number
+          side?: 'LEFT' | 'RIGHT'
+          body: string
+        }
+        const candidates: CandidateInlineComment[] = []
+        const seenBatchFingerprints = new Set<string>()
+        if (scrubbed.findings !== undefined) {
+          for (const finding of scrubbed.findings) {
+            if (!finding.blocking && finding.impact < FOLLOW_UP_FLOOR)
+              continue
+            if (finding.path === undefined || finding.line === undefined)
+              continue
+            const fp = findingFingerprint(finding)
+            if (seenBatchFingerprints.has(fp))
+              continue
+            seenBatchFingerprints.add(fp)
+            const body = renderInlineFindingComment(finding, {
+              ...(options.headSha ? { headSha: options.headSha } : {}),
+              ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
+            })
+            candidates.push({
+              fingerprint: fp,
+              path: finding.path,
+              line: finding.line,
+              ...(finding.side !== undefined ? { side: finding.side } : {}),
+              body,
+            })
+          }
+        }
+        else {
+          for (const comment of scrubbed.comments) {
+            const fp = findingFingerprint({ path: comment.path, summary: comment.body })
+            if (seenBatchFingerprints.has(fp))
+              continue
+            seenBatchFingerprints.add(fp)
+            const markerLine = formatFindingMarker(fp)
+            const body = comment.body.includes(markerLine) ? comment.body : `${markerLine}\n${comment.body}`
+            candidates.push({
+              fingerprint: fp,
+              path: comment.path,
+              line: comment.line,
+              ...(comment.side !== undefined ? { side: comment.side } : {}),
+              body,
+            })
+          }
+        }
+
+        let reviewId: number | undefined
+        if (candidates.length > 0) {
+          const existingFingerprints = new Set<string>()
+          let nextCommentsPath: string | null = `${repoPath}/pulls/${scrubbed.prNumber}/comments?per_page=100`
+          for (let page = 1; page <= MAX_STATE_ISSUE_PAGES && nextCommentsPath; page++) {
+            const listed = await githubRequest('review', nextCommentsPath, { signal })
+            if (listed._tag === 'Err')
+              return listed
+            if (Array.isArray(listed.value.data)) {
+              for (const rawItem of listed.value.data) {
+                const item = githubObject(rawItem)
+                if (!item || typeof item.body !== 'string' || !isTrustedBotAuthor(item, trustOptions))
+                  continue
+                for (const fp of extractFindingFingerprints(item.body))
+                  existingFingerprints.add(fp)
+              }
+            }
+            const links = parseGitHubLinkHeader(listed.value.linkHeader)
+            nextCommentsPath = links.next ? toSameOriginApiPath(links.next, apiBase) : null
+          }
+
+          const toPost = candidates
+            .filter(candidate => !existingFingerprints.has(candidate.fingerprint))
+            .map(({ path, line, side, body }) => ({
+              path,
+              line,
+              ...(side !== undefined ? { side } : {}),
+              body,
+            }))
+
+          if (toPost.length > 0) {
+            const reviewRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
+              method: 'POST',
+              body: {
+                ...(options.headSha ? { commit_id: options.headSha } : {}),
+                event: 'COMMENT',
+                body: '',
+                comments: toPost,
+              },
+              signal,
+            })
+            if (reviewRes._tag === 'Ok') {
+              const obj = githubObject(reviewRes.value.data)
+              if (githubId(obj?.id))
+                reviewId = obj.id
+            }
+            else if (reviewRes.error.message.includes('HTTP 422')) {
+              // One or more lines sit outside the diff hunk. Try posting valid comments one by one
+              // and skip out-of-diff items cleanly: every finding is already listed in the canonical overview.
+              if (toPost.length > 1) {
+                for (const single of toPost) {
+                  const singleRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
+                    method: 'POST',
+                    body: {
+                      ...(options.headSha ? { commit_id: options.headSha } : {}),
+                      event: 'COMMENT',
+                      body: '',
+                      comments: [single],
+                    },
+                    signal,
+                  })
+                  if (singleRes._tag === 'Ok') {
+                    const obj = githubObject(singleRes.value.data)
+                    if (reviewId === undefined && githubId(obj?.id))
+                      reviewId = obj.id
+                  }
+                  else if (!singleRes.error.message.includes('HTTP 422')) {
+                    return singleRes
+                  }
+                }
+              }
+            }
+            else {
+              return reviewRes
+            }
+          }
+        }
+
+        // 3. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings remain.
+        const hasBlockingFindings = scrubbed.findings?.some(f => f.blocking) === true
+        if (options.allowApprove === true && scrubbed.event === 'APPROVE' && !hasBlockingFindings) {
+          const approveRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
+            method: 'POST',
+            body: {
+              ...(options.headSha ? { commit_id: options.headSha } : {}),
+              event: 'APPROVE',
+              body: '',
+            },
+            signal,
+          })
+          if (approveRes._tag === 'Err')
+            return approveRes
+          const obj = githubObject(approveRes.value.data)
+          if (githubId(obj?.id))
+            reviewId = obj.id
+        }
+
+        return ok({
+          type: 'post_review',
+          id: overviewId,
+          ...(overviewUrl ? { url: overviewUrl } : {}),
+          ...(reviewId !== undefined ? { reviewId } : {}),
+          updated: overviewUpdated,
+        })
       }
 
       case 'set_labels': {

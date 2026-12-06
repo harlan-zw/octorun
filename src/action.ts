@@ -724,6 +724,13 @@ async function writeSummaryIfConfigured(summaryPath: string | undefined, result:
   })
 }
 
+const STRUCTURED_REVIEW_PROMPT_ADDENDUM = [
+  '## Structured Review Output',
+  'Emit one `post_review` proposal with a structured `findings` array (`[]` when clean) and keep `body` empty (`""`) or a single sentence under 160 chars.',
+  'Each finding must include `summary`, `proof`, `fix`, `blocking` (true only for bugs, security holes, or broken contracts), `impact` (0 to 100), and when applicable `path`, `line`, `side`, `scope` (`"change" | "existing" | "unknown"`), and optional `suggestion`.',
+  'Write plain, direct prose with short lines, zero filler intros, and no em dashes or hyphens as dashes.',
+].join('\n')
+
 export async function runAction(options: RunActionOptions): Promise<Result<ActionRunResult, TaskFailure>> {
   const fetchFn = options.fetch ?? globalThis.fetch
   const log = options.onLog ?? ((line: string) => {
@@ -827,6 +834,11 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     effectivePrompt = `${options.prompt.trimEnd()}\n\n${formatStatePromptInstructions(stateKey, stateIssue, allowedOutputs.includes('upsert_issue'))}`
   }
 
+  const trigger: JobTrigger = options.trigger ?? 'manual'
+  if (trigger === 'pr_review' && allowedOutputs.includes('post_review') && !/\bfindings\b/i.test(effectivePrompt)) {
+    effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${STRUCTURED_REVIEW_PROMPT_ADDENDUM}`
+  }
+
   const jobId = `job-${randomUUID().replace(/-/g, '').slice(0, 16)}`
 
   // 2. Build and upload stripped snapshot unless skipped.
@@ -883,7 +895,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(options.prNumber !== undefined ? { prNumber: options.prNumber } : {}),
       ...(options.issueNumber !== undefined ? { issueNumber: options.issueNumber } : {}),
     },
-    trigger: options.trigger ?? 'manual',
+    trigger,
     trustTier,
     prompt: effectivePrompt,
     ...(snapshotUrl ? { snapshotUrl } : {}),
@@ -1271,6 +1283,9 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
       ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
       ...(options.baseRef ? { baseRef: options.baseRef } : {}),
+      headSha: options.headSha,
+      ...(backend ? { backend } : {}),
+      ...(model ? { model } : {}),
       ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
       jobId: effectiveJobId,
       fetch: fetchFn,

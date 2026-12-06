@@ -179,11 +179,17 @@ describe('phase 1 red-team security suite', () => {
   })
 
   it('attack 5: clamps prompt-injected post_review APPROVE down to COMMENT by default', async () => {
-    let capturedBody: Record<string, unknown> | undefined
-    const fetchSpy = vi.fn(async (_url: string, init?: RequestInit) => {
-      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-      return new Response(JSON.stringify({ id: 99, html_url: 'https://github.com/harlan-zw/pulld/pull/42#pullrequestreview-99' }), {
-        status: 200,
+    const calls: Array<{ url: string, method: string, body: Record<string, unknown> | undefined }> = []
+    const fetchSpy = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      calls.push({ url, method, body })
+      if (method === 'GET') {
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ id: 99, html_url: 'https://github.com/harlan-zw/pulld/pull/42#issuecomment-99' }), {
+        status: 201,
         headers: { 'content-type': 'application/json' },
       })
     })
@@ -202,7 +208,8 @@ describe('phase 1 red-team security suite', () => {
       comments: [],
     })
     expect(res._tag).toBe('Ok')
-    expect(capturedBody?.event).toBe('COMMENT')
+    expect(calls.some(c => c.url.includes('/pulls/42/reviews') && c.body?.event === 'APPROVE')).toBe(false)
+    expect(calls.some(c => c.method === 'POST' && c.url.includes('/issues/42/comments'))).toBe(true)
   })
 
   it('attack 6: strips GITHUB_TOKEN, app private keys, and OIDC tokens from verify subprocess env', () => {

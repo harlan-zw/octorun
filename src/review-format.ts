@@ -1,0 +1,573 @@
+import type { ReviewCommentItem, ReviewFindingProposal } from './protocol.ts'
+import { createHash } from 'node:crypto'
+
+export type StatusDot = 'work' | 'ready' | 'act' | 'done'
+
+const STATUS_DOTS: Record<StatusDot, string> = {
+  work: '⚪',
+  ready: '🟢',
+  act: '🟠',
+  done: '🟣',
+}
+
+/** Non-blocking findings below this impact are counted and never listed or threaded. */
+export const FOLLOW_UP_FLOOR = 40
+
+/** Maximum comment body size GitHub accepts, in characters. */
+export const GITHUB_BODY_LIMIT = 65_536
+
+const MAX_LINE_CHARS = 240
+const MARKER_FRAGMENT_PATTERN = /<!--|-->|🤖/g
+const OPTIONAL_FOLLOW_UP_PREFIX = /^(?:(?:optional follow-up[.:]|as an optional follow-up,)\s*)+/i
+const REPOSITORY_PATTERN = /^[\w.-]+\/[\w.-]+$/
+const SHA_PATTERN = /^[a-f\d]{6,64}$/i
+const FINDING_MARKER_REGEX = /<!--\s*pulld:finding:([a-f\d]{64})\s*-->/gi
+
+const SECTION_OVERHEAD = 400
+const FIT_NOTES_RESERVE = 200
+const BODY_SAFETY_MARGIN = 64
+
+export type ReviewFindingScope = 'change' | 'existing' | 'unknown'
+
+const FOLLOW_UP_GROUPS: readonly ReviewFindingScope[] = ['change', 'existing', 'unknown']
+
+export interface ReviewFooterOptions {
+  backend?: string
+  model?: string
+  disclosure?: string
+  commitLinkText?: string
+  includeMergeNote?: boolean
+}
+
+export interface CanonicalReviewInput {
+  repository?: string
+  headSha?: string
+  baseRef?: string
+  prNumber: number
+  findings: readonly ReviewFindingProposal[]
+  summaryNote?: string
+  backend?: string
+  model?: string
+  disclosure?: string
+  previousFixedSummaries?: readonly string[]
+}
+
+export interface LegacyReviewInput {
+  repository?: string
+  headSha?: string
+  prNumber: number
+  event: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES'
+  body: string
+  comments?: readonly ReviewCommentItem[]
+  backend?: string
+  model?: string
+  disclosure?: string
+}
+
+export interface InlineFindingRenderOptions {
+  headSha?: string
+  disclosure?: string
+}
+
+function cleanLine(value: string): string {
+  return value
+    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
+    // eslint-disable-next-line no-control-regex
+    .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .replaceAll(/[\r\n]/g, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_LINE_CHARS)
+}
+
+function cleanText(value: string): string {
+  return value
+    .replaceAll(MARKER_FRAGMENT_PATTERN, ' ')
+    .replaceAll('\r\n', '\n')
+    // eslint-disable-next-line no-control-regex
+    .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .trim()
+}
+
+export function cleanFindingSummary(value: string): string {
+  return cleanLine(value)
+    .replace(OPTIONAL_FOLLOW_UP_PREFIX, '')
+    .replace(/\.+$/, '')
+    .trim()
+}
+
+function cleanFindingAction(value: string): string {
+  return cleanText(value)
+    .replace(OPTIONAL_FOLLOW_UP_PREFIX, '')
+    .replaceAll(/\s+/g, ' ')
+    .trim()
+}
+
+/** Escapes Markdown block openers so continuation lines stay inside their list item. */
+function escapeBlockStart(text: string): string {
+  return text
+    .replace(/^(\d{1,9})([.)]\s)/, '$1\\$2')
+    .replace(/^(?:#{1,6}(?:\s|$)|>|[-+*]\s|`{3}|~{3}|<[a-z/!?])/i, '\\$&')
+}
+
+function validRepository(repository: string | undefined): repository is string {
+  return repository !== undefined && REPOSITORY_PATTERN.test(repository)
+}
+
+function validSha(sha: string | undefined): sha is string {
+  return sha !== undefined && SHA_PATTERN.test(sha)
+}
+
+/** First visible line of every canonical comment and inline thread. */
+export function statusLine(dot: StatusDot, outcome: string, detail?: string): string {
+  return `${STATUS_DOTS[dot]} **${outcome}**${detail === undefined || detail === '' ? '' : ` · ${detail}`}`
+}
+
+/** `1 issue`, `2 issues`. */
+export function plural(count: number, one: string, many = `${one}s`): string {
+  return `${count} ${count === 1 ? one : many}`
+}
+
+/** Short commit SHA in a code span, linked when repository and SHA are valid. */
+export function commitLink(repository: string | undefined, sha: string | undefined): string {
+  if (!sha || !sha.trim())
+    return ''
+  const trimmed = sha.trim()
+  const short = `\`${trimmed.slice(0, 7).replaceAll('`', '')}\``
+  return validRepository(repository) && validSha(trimmed)
+    ? `[${short}](https://github.com/${repository}/commit/${trimmed})`
+    : short
+}
+
+/** Links a finding to its reviewed file and optional line on `headSha`. */
+export function findingLocation(
+  repository: string | undefined,
+  headSha: string | undefined,
+  path: string | undefined,
+  line?: number | null,
+  side?: 'LEFT' | 'RIGHT',
+): string {
+  if (!path || !validRepository(repository) || !validSha(headSha))
+    return ''
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001F\u007F]/.test(path) || path.startsWith('/') || path.includes('\\'))
+    return ''
+  const segments = path.split('/')
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..'))
+    return ''
+  const encodedPath = segments
+    .map(segment => encodeURIComponent(segment).replace(/[!'()*]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`))
+    .join('/')
+  const hasLine = line !== undefined && line !== null && Number.isSafeInteger(line) && line > 0
+  const basename = segments.at(-1)!.replaceAll('`', '')
+  // LEFT lines belong to the base commit, not headSha, so avoid pointing to a mismatched head line.
+  if (side === 'LEFT')
+    return hasLine ? `\`${basename}:${line}\` (base)` : `\`${basename}\` (base)`
+  const label = `${basename}${hasLine ? `:${line}` : ''}`
+  return `[\`${label}\`](https://github.com/${repository}/blob/${headSha}/${encodedPath}${hasLine ? `#L${line}` : ''})`
+}
+
+/** Extracts numbered blocking finding summaries from a prior canonical overview comment. */
+export function extractBlockingSummaries(overviewBody: string): string[] {
+  const summaries: string[] = []
+  for (const line of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
+    const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`\d+\/100`/.exec(line)
+    if (match?.[1]) {
+      const cleaned = match[1].trim()
+      if (cleaned.length > 0 && !summaries.includes(cleaned))
+        summaries.push(cleaned)
+    }
+  }
+  return summaries
+}
+
+/** Stable 64-char sha256 fingerprint across line-number shifts. */
+export function findingFingerprint(finding: Pick<ReviewFindingProposal, 'path' | 'summary'>): string {
+  const normalizedPath = (finding.path ?? '').trim()
+  const normalizedSummary = finding.summary.toLowerCase().trim()
+  return createHash('sha256')
+    .update(JSON.stringify([normalizedPath, normalizedSummary]), 'utf8')
+    .digest('hex')
+}
+
+export function formatOverviewMarker(prNumber: number): string {
+  return `<!-- pulld:overview:pr-${prNumber} -->`
+}
+
+export function formatFindingMarker(fingerprint: string): string {
+  return `<!-- pulld:finding:${fingerprint.toLowerCase()} -->`
+}
+
+export function formatReviewedShaMarker(headSha: string): string {
+  return `<!-- pulld:reviewed-sha:${headSha} -->`
+}
+
+/** Extracts all finding fingerprints embedded in a comment body. */
+export function extractFindingFingerprints(body: string): string[] {
+  const out: string[] = []
+  FINDING_MARKER_REGEX.lastIndex = 0
+  let match = FINDING_MARKER_REGEX.exec(body)
+  while (match !== null) {
+    if (match[1])
+      out.push(match[1].toLowerCase())
+    match = FINDING_MARKER_REGEX.exec(body)
+  }
+  return out
+}
+
+function cleanDisclosureText(disclosure: string | undefined): string {
+  if (!disclosure)
+    return ''
+  let text = disclosure.trim()
+  text = text.replace(/^<sub\b[^>]*>([\s\S]*?)<\/sub>$/i, '$1').trim()
+  text = text.replace(/^>\s*/gm, '').trim()
+  if ((text.startsWith('_') && text.endsWith('_') && text.length > 2)
+    || (text.startsWith('*') && text.endsWith('*') && !text.startsWith('**') && text.length > 2)) {
+    text = text.slice(1, -1).trim()
+  }
+  return cleanLine(text)
+}
+
+/** Single subtle `<sub>` footer line at the bottom of a review comment or card. */
+export function formatReviewFooter(options: ReviewFooterOptions = {}): string {
+  const base = cleanDisclosureText(options.disclosure) || 'pulld automated review'
+  const parts: string[] = [base]
+  const backend = options.backend ? cleanLine(options.backend).replaceAll('`', '') : ''
+  const model = options.model ? cleanLine(options.model).replaceAll('`', '') : ''
+  if (backend)
+    parts.push(`\`${backend}\``)
+  if (model)
+    parts.push(`\`${model}\``)
+  if (options.commitLinkText && options.commitLinkText.trim().length > 0)
+    parts.push(options.commitLinkText.trim())
+  if (options.includeMergeNote !== false)
+    parts.push('a person merges')
+  return `<sub>${parts.join(' · ')}</sub>`
+}
+
+function followUpScope(finding: ReviewFindingProposal): ReviewFindingScope {
+  return finding.scope ?? 'unknown'
+}
+
+function followUpGroupLabel(group: ReviewFindingScope, baseRef?: string): string {
+  switch (group) {
+    case 'change':
+      return '**In this change.**'
+    case 'existing': {
+      const cleanRef = baseRef ? cleanLine(baseRef).replaceAll('`', '') : ''
+      return cleanRef ? `**Already in \`${cleanRef}\`.**` : '**Already in the base branch.**'
+    }
+    case 'unknown':
+      return '**Not matched to the diff.**'
+  }
+}
+
+function lineSize(lines: readonly string[]): number {
+  return lines.join('\n').length + 1
+}
+
+function formatBlockingRow(
+  repository: string | undefined,
+  headSha: string | undefined,
+  finding: ReviewFindingProposal,
+  index: number,
+): string[] {
+  const title = cleanFindingSummary(finding.summary)
+  const score = ` \`${Math.round(finding.impact)}/100\``
+  const location = findingLocation(repository, headSha, finding.path, finding.line, finding.side)
+  const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
+  const detailText = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
+  const detail = location && detailText
+    ? `${location} · ${detailText}`
+    : location || detailText
+  if (!detail)
+    return [`${index + 1}. **${title}**${score}`]
+  return [
+    `${index + 1}. **${title}**${score}  `,
+    `   ${escapeBlockStart(detail)}`,
+  ]
+}
+
+interface FollowUpEntry {
+  finding: ReviewFindingProposal
+  head: string
+  detail: string
+  showDetail: boolean
+}
+
+function formatFollowUpEntryLines(entry: FollowUpEntry): string[] {
+  if (!entry.showDetail || entry.detail === '')
+    return [entry.head]
+  return [entry.head, `  ${escapeBlockStart(entry.detail)}`]
+}
+
+function buildFollowUpSection(
+  repository: string | undefined,
+  headSha: string | undefined,
+  listed: readonly ReviewFindingProposal[],
+  hiddenCount: number,
+  baseRef: string | undefined,
+  budget: number,
+): string[] {
+  const ordered = FOLLOW_UP_GROUPS.flatMap(group => listed.filter(f => followUpScope(f) === group))
+  let room = budget - SECTION_OVERHEAD - FIT_NOTES_RESERVE
+  const fitted: FollowUpEntry[] = []
+
+  for (const finding of ordered) {
+    const location = findingLocation(repository, headSha, finding.path, finding.line, finding.side)
+    const head = `- \`${Math.round(finding.impact)}\` ${cleanFindingSummary(finding.summary)}${location ? ` · ${location}` : ''}`
+    const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
+    const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
+    const entry: FollowUpEntry = { finding, head, detail, showDetail: false }
+    const cost = lineSize(formatFollowUpEntryLines(entry))
+    if (cost > room)
+      break
+    room -= cost
+    fitted.push(entry)
+  }
+
+  for (const entry of fitted) {
+    if (!entry.detail)
+      continue
+    const added = lineSize(formatFollowUpEntryLines({ ...entry, showDetail: true })) - lineSize(formatFollowUpEntryLines(entry))
+    if (added <= room) {
+      room -= added
+      entry.showDetail = true
+    }
+  }
+
+  const unlisted = ordered.length - fitted.length
+  const groupBlocks = FOLLOW_UP_GROUPS.flatMap((group) => {
+    const rows = fitted.filter(entry => followUpScope(entry.finding) === group)
+    if (rows.length === 0)
+      return []
+    return [
+      followUpGroupLabel(group, baseRef),
+      '',
+      ...rows.flatMap(formatFollowUpEntryLines),
+      '',
+    ]
+  })
+
+  return [
+    ...(fitted.length === 0
+      ? []
+      : [
+          `<details><summary><b>${plural(fitted.length, 'follow-up')}</b> · none block merge</summary>`,
+          '',
+          ...groupBlocks,
+          '</details>',
+          '',
+        ]),
+    ...(unlisted === 0
+      ? []
+      : [`<sub>${plural(unlisted, 'more follow-up', 'more follow-ups')} not listed to fit GitHub's size limit.</sub>`, '']),
+    ...(hiddenCount === 0
+      ? []
+      : [`<sub>${plural(hiddenCount, 'note')} below ${FOLLOW_UP_FLOOR}/100 not shown.</sub>`, '']),
+  ]
+}
+
+/** Renders the single canonical PR overview comment from structured review findings. */
+export function renderCanonicalReviewComment(input: CanonicalReviewInput): string {
+  const blocking = input.findings
+    .filter(f => f.blocking)
+    .toSorted((a, b) => b.impact - a.impact)
+  const nonBlocking = input.findings
+    .filter(f => !f.blocking)
+    .toSorted((a, b) => b.impact - a.impact)
+  const listedFollowUps = nonBlocking.filter(f => f.impact >= FOLLOW_UP_FLOOR)
+  const hiddenCount = nonBlocking.length - listedFollowUps.length
+
+  const status = blocking.length > 0
+    ? statusLine('act', 'Blocked', `${plural(blocking.length, 'issue')} to fix before merge`)
+    : listedFollowUps.length > 0
+      ? statusLine('ready', 'Ready', plural(listedFollowUps.length, 'follow-up'))
+      : statusLine('ready', 'Ready')
+
+  const markers: string[] = [
+    formatOverviewMarker(input.prNumber),
+    ...(input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
+  ]
+
+  const fixedLines = (input.previousFixedSummaries ?? [])
+    .map(cleanFindingSummary)
+    .filter(summary => summary.length > 0)
+    .map(summary => `- ~~${summary}~~ fixed`)
+
+  const commitRef = commitLink(input.repository, input.headSha)
+  const cleanReviewLine = blocking.length === 0
+    ? listedFollowUps.length === 0
+      ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
+      : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
+    : ''
+
+  const cleanSummaryNote = input.summaryNote ? cleanLine(input.summaryNote) : ''
+
+  const footer = formatReviewFooter({
+    ...(input.backend ? { backend: input.backend } : {}),
+    ...(input.model ? { model: input.model } : {}),
+    ...(input.disclosure ? { disclosure: input.disclosure } : {}),
+  })
+
+  const headerAndSummary: string[] = [
+    ...markers,
+    status,
+    '',
+  ]
+
+  const below: string[] = [footer]
+
+  // Fit blocking rows within GitHub's body limit first so large reviews never fail to publish.
+  const fixedAndReviewLines: string[] = [
+    ...(fixedLines.length > 0 ? [...fixedLines, ''] : []),
+    ...(cleanReviewLine ? [cleanReviewLine, ''] : []),
+    ...(cleanSummaryNote ? [cleanSummaryNote, ''] : []),
+  ]
+
+  const maxBlockingRoom = GITHUB_BODY_LIMIT
+    - BODY_SAFETY_MARGIN
+    - FIT_NOTES_RESERVE
+    - lineSize(headerAndSummary)
+    - lineSize(fixedAndReviewLines)
+    - lineSize(below)
+
+  const fittedBlockingLines: string[] = []
+  let usedBlockingRoom = 0
+  let omittedBlocking = 0
+  for (let i = 0; i < blocking.length; i++) {
+    const row = formatBlockingRow(input.repository, input.headSha, blocking[i]!, i)
+    const cost = lineSize(row)
+    if (usedBlockingRoom + cost > maxBlockingRoom) {
+      omittedBlocking = blocking.length - i
+      break
+    }
+    fittedBlockingLines.push(...row)
+    usedBlockingRoom += cost
+  }
+
+  const above: string[] = [
+    ...headerAndSummary,
+    ...(fittedBlockingLines.length > 0 ? [...fittedBlockingLines, ''] : []),
+    ...(omittedBlocking > 0
+      ? [`<sub>${plural(omittedBlocking, 'more issue', 'more issues')} not listed to fit GitHub's size limit.</sub>`, '']
+      : []),
+    ...fixedAndReviewLines,
+  ]
+
+  const remainingBudget = GITHUB_BODY_LIMIT - BODY_SAFETY_MARGIN - lineSize(above) - lineSize(below)
+  const followUpLines = buildFollowUpSection(
+    input.repository,
+    input.headSha,
+    listedFollowUps,
+    hiddenCount,
+    input.baseRef,
+    remainingBudget,
+  )
+
+  return [...above, ...followUpLines, ...below].join('\n')
+}
+
+/** Renders a clean canonical overview comment for legacy unstructured `post_review` payloads. */
+export function renderLegacyReviewComment(input: LegacyReviewInput): string {
+  const commitRef = commitLink(input.repository, input.headSha)
+  const status = input.event === 'REQUEST_CHANGES'
+    ? statusLine('act', 'Changes needed', commitRef || undefined)
+    : input.event === 'APPROVE'
+      ? statusLine('ready', 'Ready', commitRef || undefined)
+      : statusLine('work', 'Review', commitRef || undefined)
+
+  const markers: string[] = [
+    formatOverviewMarker(input.prNumber),
+    ...(input.headSha && input.headSha.trim().length > 0 ? [formatReviewedShaMarker(input.headSha.trim())] : []),
+  ]
+
+  const footer = formatReviewFooter({
+    ...(input.backend ? { backend: input.backend } : {}),
+    ...(input.model ? { model: input.model } : {}),
+    ...(input.disclosure ? { disclosure: input.disclosure } : {}),
+  })
+
+  const cleanedBody = cleanText(input.body)
+  const commentNotes = (input.comments ?? []).map((item) => {
+    const location = findingLocation(input.repository, input.headSha, item.path, item.line)
+    const label = location || `\`${cleanLine(item.path)}:${item.line}\``
+    return `- ${label} · ${cleanLine(item.body)}`
+  })
+
+  const headerLines = [...markers, status, '']
+  const footerLines = [footer]
+  const notesBlock = commentNotes.length > 0
+    ? [
+        `<details><summary><b>${plural(commentNotes.length, 'inline note')}</b></summary>`,
+        '',
+        ...commentNotes,
+        '',
+        '</details>',
+        '',
+      ]
+    : []
+
+  const maxBodyChars = Math.max(
+    200,
+    GITHUB_BODY_LIMIT - BODY_SAFETY_MARGIN - lineSize(headerLines) - lineSize(notesBlock) - lineSize(footerLines),
+  )
+  const fittedBody = cleanedBody.length > maxBodyChars
+    ? `${cleanedBody.slice(0, maxBodyChars - 16).trimEnd()}\n...[truncated]`
+    : cleanedBody
+
+  return [
+    ...headerLines,
+    ...(fittedBody ? [fittedBody, ''] : []),
+    ...notesBlock,
+    ...footerLines,
+  ].join('\n')
+}
+
+/** Renders one inline review thread card beside the code. */
+export function renderInlineFindingComment(
+  finding: ReviewFindingProposal,
+  options: InlineFindingRenderOptions = {},
+): string {
+  const fingerprint = findingFingerprint(finding)
+  const summary = cleanFindingSummary(finding.summary)
+  const detail = `\`${Math.round(finding.impact)}/100\` · ${finding.blocking ? 'blocks merge' : 'does not block merge'}`
+  const proof = cleanText(finding.proof)
+  const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
+  const rawSuggestion = finding.suggestion
+    ? finding.suggestion
+        .replaceAll('\r\n', '\n')
+        // eslint-disable-next-line no-control-regex
+        .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    : ''
+  const hasSuggestion = rawSuggestion.trim().length > 0 && !rawSuggestion.includes('```')
+
+  const lines: string[] = [
+    formatFindingMarker(fingerprint),
+    ...(options.headSha && options.headSha.trim().length > 0 ? [formatReviewedShaMarker(options.headSha.trim())] : []),
+    statusLine(finding.blocking ? 'act' : 'work', summary, detail),
+    '',
+    proof,
+  ]
+
+  if (fixText)
+    lines.push('', `**Fix:** ${fixText}`)
+
+  if (hasSuggestion)
+    lines.push('', '```suggestion', rawSuggestion, '```')
+
+  lines.push(
+    '',
+    formatReviewFooter({
+      ...(options.disclosure ? { disclosure: options.disclosure } : {}),
+      includeMergeNote: false,
+    }),
+  )
+
+  return lines.join('\n')
+}
+
+/** Header line added when a finding thread is resolved in a commit. */
+export function renderResolvedFindingHeader(repository: string | undefined, commitSha: string): string {
+  return statusLine('ready', `Fixed in ${commitLink(repository, commitSha)}`)
+}

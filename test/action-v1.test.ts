@@ -981,4 +981,103 @@ describe('pulld action v1', () => {
     })
     expect(foreignStateRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
   })
+
+  it('appends structured review instructions on pr_review and forwards headSha/backend/model to publisher', async () => {
+    let registeredPrompt = ''
+    let postedOverviewBody = ''
+    let postedReviewBody: unknown
+    const headSha = '186f9b7c4d2e8a9b0c1d2e3f4a5b6c7d8e9f0a1b'
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'POST' && url.endsWith('/v1/jobs')) {
+        registeredPrompt = String(body?.prompt ?? '')
+        return new Response(JSON.stringify({ id: String(body?.id ?? 'job-rev') }), { status: 201 })
+      }
+      if (method === 'GET' && url.includes('/issues/47/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/47/comments')) {
+        postedOverviewBody = String(body?.body ?? '')
+        return new Response(JSON.stringify({ id: 470, html_url: 'https://github.com/harlan-zw/pulld/pull/47#issuecomment-470' }), { status: 201 })
+      }
+      if (method === 'GET' && url.includes('/pulls/47/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.includes('/pulls/47/reviews')) {
+        postedReviewBody = body
+        return new Response(JSON.stringify({ id: 471 }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha,
+      baseRef: 'main',
+      prNumber: 47,
+      trigger: 'pr_review',
+      prompt: 'Review this pull request diff for bugs.',
+      allowedOutputs: ['post_review', 'comment'],
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      githubToken: 'ghs_test_token',
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-rev'
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude', model: 'claude-sonnet-4-6' },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 2,
+              ts: 2,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: {
+                type: 'post_review',
+                prNumber: 47,
+                event: 'COMMENT',
+                body: '',
+                comments: [],
+                findings: [
+                  {
+                    summary: 'Missing auth check',
+                    proof: 'Endpoint skips token validation.',
+                    fix: 'validate bearer token before handling request.',
+                    blocking: true,
+                    impact: 92,
+                    path: 'src/server.ts',
+                    line: 42,
+                    scope: 'change',
+                  },
+                ],
+              },
+            },
+          })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: { seq: 3, ts: 3, jobId, type: 'job.completed', status: 'succeeded' },
+          })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(registeredPrompt).toContain('## Structured Review Output')
+    expect(registeredPrompt).toContain('findings')
+    expect(postedOverviewBody).toContain('🟠 **Blocked** · 1 issue to fix before merge')
+    expect(postedOverviewBody).toContain(`<!-- pulld:reviewed-sha:${headSha} -->`)
+    expect(postedOverviewBody).toContain('<sub>pulld automated review · `claude` · `claude-sonnet-4-6` · a person merges</sub>')
+    expect(postedReviewBody).toMatchObject({ commit_id: headSha, event: 'COMMENT', body: '' })
+  })
 })

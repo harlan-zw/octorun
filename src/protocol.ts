@@ -71,6 +71,19 @@ export interface ReviewCommentItem {
   body: string
 }
 
+export interface ReviewFindingProposal {
+  summary: string
+  proof: string
+  fix?: string
+  blocking: boolean
+  impact: number
+  path?: string
+  line?: number
+  side?: 'LEFT' | 'RIGHT'
+  scope?: 'change' | 'existing' | 'unknown'
+  suggestion?: string
+}
+
 export type SafeOutputProposal
   = | {
     type: 'comment'
@@ -84,6 +97,7 @@ export type SafeOutputProposal
     event: 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES'
     body: string
     comments: ReviewCommentItem[]
+    findings?: ReviewFindingProposal[]
   }
   | {
     type: 'set_labels'
@@ -349,12 +363,17 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         return err({ _tag: 'Configuration', message: 'post_review requires a positive prNumber.' })
       if (raw.event !== 'COMMENT' && raw.event !== 'APPROVE' && raw.event !== 'REQUEST_CHANGES')
         return err({ _tag: 'Configuration', message: 'post_review event must be COMMENT, APPROVE, or REQUEST_CHANGES.' })
-      if (typeof raw.body !== 'string' || raw.body.length > 65_536)
+
+      const hasFindings = raw.findings !== undefined
+      const rawBody = raw.body === undefined && hasFindings ? '' : raw.body
+      if (typeof rawBody !== 'string' || rawBody.length > 65_536)
         return err({ _tag: 'Configuration', message: 'post_review body must be a string up to 65536 chars.' })
-      if (!Array.isArray(raw.comments) || raw.comments.length > 100)
+
+      const rawComments = raw.comments === undefined && hasFindings ? [] : raw.comments
+      if (!Array.isArray(rawComments) || rawComments.length > 100)
         return err({ _tag: 'Configuration', message: 'post_review comments must be an array of at most 100 items.' })
       const comments: ReviewCommentItem[] = []
-      for (const c of raw.comments) {
+      for (const c of rawComments) {
         if (!isPlainObject(c) || !isNonEmptyString(c.path, 512) || !isPositiveInt(c.line) || !isNonEmptyString(c.body, 16_384))
           return err({ _tag: 'Configuration', message: 'Invalid review comment item.' })
         if (c.side !== undefined && c.side !== 'LEFT' && c.side !== 'RIGHT')
@@ -366,7 +385,68 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
           body: c.body,
         })
       }
-      return ok({ type: 'post_review', prNumber: raw.prNumber, event: raw.event, body: raw.body, comments })
+
+      let findings: ReviewFindingProposal[] | undefined
+      if (hasFindings) {
+        if (!Array.isArray(raw.findings) || raw.findings.length > 100)
+          return err({ _tag: 'Configuration', message: 'post_review findings must be an array of at most 100 items.' })
+        findings = []
+        for (const f of raw.findings) {
+          if (!isPlainObject(f))
+            return err({ _tag: 'Configuration', message: 'Each review finding must be an object.' })
+          if (!isNonEmptyString(f.summary, 200))
+            return err({ _tag: 'Configuration', message: 'Review finding summary must be a non-empty string up to 200 chars.' })
+          if (!isNonEmptyString(f.proof, 2_000))
+            return err({ _tag: 'Configuration', message: 'Review finding proof must be a non-empty string up to 2000 chars.' })
+          if (f.fix !== undefined && !isNonEmptyString(f.fix, 1_000))
+            return err({ _tag: 'Configuration', message: 'Review finding fix must be a non-empty string up to 1000 chars.' })
+          if (typeof f.blocking !== 'boolean')
+            return err({ _tag: 'Configuration', message: 'Review finding blocking must be a boolean.' })
+          if (typeof f.impact !== 'number' || !Number.isSafeInteger(f.impact) || f.impact < 0 || f.impact > 100)
+            return err({ _tag: 'Configuration', message: 'Review finding impact must be an integer between 0 and 100.' })
+          let cleanPath: string | undefined
+          if (f.path !== undefined) {
+            if (!isNonEmptyString(f.path, 512))
+              return err({ _tag: 'Configuration', message: 'Review finding path must be a non-empty string up to 512 chars.' })
+            const trimmedPath = f.path.trim()
+            // eslint-disable-next-line no-control-regex
+            const hasControl = /[\u0000-\u001F\u007F]/.test(trimmedPath)
+            const segments = trimmedPath.split('/')
+            if (hasControl || trimmedPath.startsWith('/') || trimmedPath.includes('\\') || segments.some(s => s === '' || s === '.' || s === '..'))
+              return err({ _tag: 'Configuration', message: 'Review finding path must be a safe repo-relative path.' })
+            cleanPath = trimmedPath
+          }
+          if (f.line !== undefined && !isPositiveInt(f.line))
+            return err({ _tag: 'Configuration', message: 'Review finding line must be a positive integer.' })
+          if (f.side !== undefined && f.side !== 'LEFT' && f.side !== 'RIGHT')
+            return err({ _tag: 'Configuration', message: 'Review finding side must be LEFT or RIGHT.' })
+          if (f.scope !== undefined && f.scope !== 'change' && f.scope !== 'existing' && f.scope !== 'unknown')
+            return err({ _tag: 'Configuration', message: 'Review finding scope must be change, existing, or unknown.' })
+          if (f.suggestion !== undefined && (typeof f.suggestion !== 'string' || f.suggestion.length > 4_000 || f.suggestion.includes('```')))
+            return err({ _tag: 'Configuration', message: 'Review finding suggestion must be a string up to 4000 chars without triple backticks.' })
+          findings.push({
+            summary: f.summary.trim(),
+            proof: f.proof.trim(),
+            ...(f.fix !== undefined ? { fix: f.fix.trim() } : {}),
+            blocking: f.blocking,
+            impact: f.impact,
+            ...(cleanPath !== undefined ? { path: cleanPath } : {}),
+            ...(f.line !== undefined ? { line: f.line } : {}),
+            ...(f.side !== undefined ? { side: f.side } : {}),
+            ...(f.scope !== undefined ? { scope: f.scope } : {}),
+            ...(f.suggestion !== undefined ? { suggestion: f.suggestion } : {}),
+          })
+        }
+      }
+
+      return ok({
+        type: 'post_review',
+        prNumber: raw.prNumber,
+        event: raw.event,
+        body: rawBody,
+        comments,
+        ...(findings !== undefined ? { findings } : {}),
+      })
     }
     case 'set_labels': {
       if (!isPositiveInt(raw.number))

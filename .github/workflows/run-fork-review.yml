@@ -10,7 +10,7 @@ on:
       prompt:
         description: Review prompt evaluated without checking out or executing fork code.
         required: false
-        default: Review this pull request diff for correctness, security issues, and regressions.
+        default: Review this pull request diff for correctness, security issues, and regressions. Emit structured findings via post_review.
         type: string
       agent:
         description: Agent backend (auto, claude, codex, agy, or opencode).
