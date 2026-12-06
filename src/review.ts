@@ -492,6 +492,15 @@ async function selectSnapshot(dependencies: ReviewDependencies, context: TaskCon
       }
     }
   }
+  const loadedRepo = dependencies.loadRepoContext
+    ? await dependencies.loadRepoContext(context.event.repository.fullName, context.signal)
+    : ok(null)
+  if (loadedRepo._tag === 'Err')
+    return loadedRepo
+  const ignorePatterns = loadedRepo.value?.config.review.ignorePaths ?? []
+  if (ignorePatterns.length > 0) {
+    selectedFiles = selectedFiles.filter(file => !isIgnoredReviewFile(file, ignorePatterns) || preferred?.path === file.path)
+  }
   const files: ReviewFile[] = []
   let remaining = scope.maxCharacters
   let coverage: ReviewSelection['coverage'] = 'complete'
@@ -1065,7 +1074,7 @@ function parsePlannedReviewInput(value: unknown): Result<PlannedReviewInput> {
   })
 }
 
-function isIgnoredReviewFile(file: { path: string, previousPath?: string }, ignorePatterns: readonly string[]): boolean {
+export function isIgnoredReviewFile(file: { path: string, previousPath?: string }, ignorePatterns: readonly string[]): boolean {
   if (ignorePatterns.length === 0)
     return false
   const matches = (path: string) => ignorePatterns.some(pattern => matchesGlob(pattern, path))

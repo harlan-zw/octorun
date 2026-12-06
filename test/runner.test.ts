@@ -397,4 +397,24 @@ describe('durable workflow execution', () => {
     expect(runner.inspect(run.id)?.state).toMatchObject({ _tag: 'Failed', error: { _tag: 'Authorization' } })
     await runner.close()
   })
+
+  it('supports a configurable drain timeoutMs and rejects invalid timeout values', async () => {
+    const runner = createRunner({
+      store: openStore({ path: ':memory:' }),
+      taskTypes: [type(async (context) => {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 250)
+          context.signal.addEventListener('abort', () => {
+            clearTimeout(timer)
+            resolve()
+          }, { once: true })
+        })
+        return { _tag: 'Succeeded', output: null }
+      })],
+    })
+    await expect(runner.drain({ timeoutMs: 0 })).rejects.toThrow(/timeoutMs/i)
+    start(runner)
+    await expect(runner.drain({ timeoutMs: 30 })).rejects.toThrow(/Workflow drain exceeded/i)
+    await runner.close()
+  })
 })
