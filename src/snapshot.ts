@@ -43,6 +43,64 @@ const STRIPPED_EXACT_FILES = new Set([
   '.env',
 ])
 
+export const MAX_SNAPSHOT_FILE_BYTES = 1 * 1024 * 1024
+
+export const STRIPPED_BINARY_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.avif',
+  '.ico',
+  '.bmp',
+  '.tif',
+  '.tiff',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.mkv',
+  '.avi',
+  '.mp3',
+  '.wav',
+  '.ogg',
+  '.flac',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+  '.eot',
+  '.pdf',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.tgz',
+  '.bz2',
+  '.xz',
+  '.7z',
+  '.rar',
+  '.wasm',
+  '.glb',
+  '.gltf',
+  '.blend',
+  '.fbx',
+  '.obj',
+  '.psd',
+  '.ai',
+  '.sketch',
+  '.fig',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.a',
+  '.node',
+  '.dmg',
+  '.pkg',
+  '.deb',
+  '.rpm',
+])
+
 const MAX_REPORTED_STRIPPED_ENTRIES_PER_DIR = 128
 
 export interface BuildSnapshotOptions {
@@ -50,6 +108,7 @@ export interface BuildSnapshotOptions {
   baseRef?: string
   contextJson?: JsonObject
   maxBytes?: number
+  maxFileBytes?: number
 }
 
 export interface BuiltSnapshot {
@@ -70,7 +129,12 @@ function isStrippedDirectoryName(name: string): boolean {
 
 function isStrippedFileName(name: string): boolean {
   const lower = name.toLowerCase()
-  return STRIPPED_EXACT_FILES.has(lower) || lower.startsWith('.env.')
+  if (STRIPPED_EXACT_FILES.has(lower) || lower.startsWith('.env.'))
+    return true
+  const dot = lower.lastIndexOf('.')
+  if (dot > 0 && STRIPPED_BINARY_EXTENSIONS.has(lower.slice(dot)))
+    return true
+  return false
 }
 
 export function isStrippedSnapshotPath(relativePath: string): boolean {
@@ -155,6 +219,7 @@ async function readTrustedGitFile(workspaceDir: string, baseRef: string, repoPat
 
 export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Promise<Result<BuiltSnapshot, TaskFailure>> {
   const maxBytes = options.maxBytes ?? MAX_SNAPSHOT_BYTES
+  const maxFileBytes = options.maxFileBytes ?? MAX_SNAPSHOT_FILE_BYTES
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_SNAPSHOT_BYTES) {
     return err({
       _tag: 'Configuration',
@@ -240,7 +305,7 @@ export async function buildStrippedSnapshot(options: BuildSnapshotOptions): Prom
         if (!info.isFile())
           continue
 
-        if (isStrippedFileName(entry.name)) {
+        if (isStrippedFileName(entry.name) || info.size > maxFileBytes) {
           strippedFiles.push(relPath)
           continue
         }

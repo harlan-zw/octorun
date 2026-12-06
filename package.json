@@ -1,7 +1,7 @@
 {
   "name": "pulld",
   "type": "module",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub primitives.",
   "license": "MIT",
   "exports": {
