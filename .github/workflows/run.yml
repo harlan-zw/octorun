@@ -105,7 +105,7 @@ jobs:
         shell: bash
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap || true
           fi
       - name: Run Pulld Action
         uses: harlan-zw/pulld@main

@@ -1,7 +1,7 @@
 {
   "name": "pulld",
   "type": "module",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Self-hosted, zero-API-key, agent-agnostic pull request daemon for GitHub primitives.",
   "license": "MIT",
   "exports": {
@@ -32,6 +32,10 @@
     "./github": {
       "types": "./dist/types/github.d.ts",
       "import": "./dist/github.mjs"
+    },
+    "./presets": {
+      "types": "./dist/types/presets/index.d.ts",
+      "import": "./dist/presets/index.mjs"
     }
   },
   "bin": {
