@@ -100,14 +100,16 @@ export function mergeRiskFloor(files: readonly MergeRiskFile[], policy: MergeRis
   if (sensitive !== undefined)
     return { _tag: 'Sensitive', reason: `\`${sensitive.path}\` matches a sensitive path rule.` }
 
-  if (files.length > policy.maximumChangedFiles)
-    return { _tag: 'Reviewable', reason: `The pull request changes ${files.length} files, above the limit of ${policy.maximumChangedFiles}.` }
+  const prodFiles = files.filter(file => !TEST_PATH.test(file.path))
 
-  const lines = files.reduce((total, file) => total + file.additions + file.deletions, 0)
+  if (prodFiles.length > policy.maximumChangedFiles)
+    return { _tag: 'Reviewable', reason: `The pull request changes ${prodFiles.length} production files, above the limit of ${policy.maximumChangedFiles}.` }
+
+  const lines = prodFiles.reduce((total, file) => total + file.additions + file.deletions, 0)
   if (lines > policy.maximumChangedLines)
-    return { _tag: 'Reviewable', reason: `The pull request changes ${lines} lines, above the limit of ${policy.maximumChangedLines}.` }
+    return { _tag: 'Reviewable', reason: `The pull request changes ${lines} production lines, above the limit of ${policy.maximumChangedLines}.` }
 
-  const moved = files.find(file => file.status === 'removed' || file.status === 'renamed')
+  const moved = prodFiles.find(file => file.status === 'removed' || file.status === 'renamed')
   if (moved !== undefined)
     return { _tag: 'Reviewable', reason: `\`${moved.path}\` is ${moved.status}, so callers outside the diff may still reference it.` }
 
