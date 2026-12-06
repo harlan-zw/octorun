@@ -269,7 +269,7 @@ export function formatStateMarker(stateKey: string): string {
 export const MAX_STATE_ISSUE_PAGES = 10
 
 const TRUSTED_AUTHOR_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR'])
-const BUILTIN_TRUSTED_BOT_LOGINS = new Set(['github-actions[bot]', 'pulld[bot]'])
+const BUILTIN_TRUSTED_BOT_LOGINS = new Set(['github-actions[bot]'])
 
 export interface TrustedStateAuthorOptions {
   actorLogin?: string
@@ -679,13 +679,37 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         }
 
         if (existing && githubId(existing.number)) {
+          let mergedLabels: string[] | undefined
+          if (scrubbed.labels && scrubbed.labels.length > 0) {
+            const existingLabels: string[] = []
+            if (Array.isArray(existing.labels)) {
+              for (const rawLabel of existing.labels) {
+                if (typeof rawLabel === 'string' && rawLabel.trim().length > 0) {
+                  existingLabels.push(rawLabel.trim())
+                }
+                else {
+                  const labelObj = githubObject(rawLabel)
+                  if (typeof labelObj?.name === 'string' && labelObj.name.trim().length > 0)
+                    existingLabels.push(labelObj.name.trim())
+                }
+              }
+            }
+            const seen = new Set(existingLabels.map(l => l.toLowerCase()))
+            mergedLabels = [...existingLabels]
+            for (const label of scrubbed.labels) {
+              if (!seen.has(label.toLowerCase())) {
+                seen.add(label.toLowerCase())
+                mergedLabels.push(label)
+              }
+            }
+          }
           const updated = await githubRequest('comment', `${repoPath}/issues/${existing.number}`, {
             method: 'PATCH',
             body: {
               title: scrubbed.title,
               body,
               ...(scrubbed.state ? { state: scrubbed.state } : {}),
-              ...(scrubbed.labels ? { labels: scrubbed.labels } : {}),
+              ...(mergedLabels ? { labels: mergedLabels } : {}),
             },
             signal,
           })

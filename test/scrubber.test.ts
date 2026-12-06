@@ -197,6 +197,16 @@ describe('scrubProposal', () => {
     })
     if (forgedUpsert.type === 'upsert_issue')
       expect(forgedUpsert.body).toBe('Status  ok')
+
+    const nestedBypass = scrubProposal({
+      type: 'create_issue',
+      title: 'Nested bypass attempt',
+      body: 'Before <!-- <!-- pulld:state:inner -->pulld:state:victim --> After',
+    })
+    if (nestedBypass.type === 'create_issue') {
+      expect(nestedBypass.body).not.toContain('pulld:state:')
+      expect(nestedBypass.body).toBe('Before  After')
+    }
   })
 })
 

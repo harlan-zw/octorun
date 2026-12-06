@@ -370,21 +370,25 @@ export async function loadStateIssue(options: LoadStateIssueOptions): Promise<Re
   })
 }
 
-function formatStatePromptInstructions(stateKey: string, stateIssue: StateIssueContext | null): string {
+function formatStatePromptInstructions(stateKey: string, stateIssue: StateIssueContext | null, canUpsert: boolean): string {
   if (stateIssue) {
     return [
       '## Persistent Issue State',
       `State key: \`${stateKey}\`.`,
       `An open tracking issue exists: #${stateIssue.number} (${stateIssue.title}).`,
       'Read `.pulld-context.json` (`stateIssue`) before acting, including any maintainer comments (`authorAssociation` of `OWNER`, `MEMBER`, or `COLLABORATOR`).',
-      `Use \`upsert_issue\` with \`stateKey: "${stateKey}"\` to update issue #${stateIssue.number} in place, or set \`state: "closed"\` when all findings are resolved.`,
+      ...(canUpsert
+        ? [`Use \`upsert_issue\` with \`stateKey: "${stateKey}"\` to update issue #${stateIssue.number} in place, or set \`state: "closed"\` when all findings are resolved.`]
+        : []),
     ].join('\n')
   }
   return [
     '## Persistent Issue State',
     `State key: \`${stateKey}\`.`,
     'No open tracking issue exists yet for this state key.',
-    `Use \`upsert_issue\` with \`stateKey: "${stateKey}"\` only if actionable findings remain. If everything is clean, omit \`upsert_issue\` or emit \`state: "closed"\`.`,
+    ...(canUpsert
+      ? [`Use \`upsert_issue\` with \`stateKey: "${stateKey}"\` only if actionable findings remain. If everything is clean, omit \`upsert_issue\` or emit \`state: "closed"\`.`]
+      : []),
   ].join('\n')
 }
 
@@ -810,7 +814,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       ...(options.contextJson ?? {}),
       stateIssue: stateIssue ? toStateIssueJson(stateIssue) : { stateKey, number: null },
     }
-    effectivePrompt = `${options.prompt.trimEnd()}\n\n${formatStatePromptInstructions(stateKey, stateIssue)}`
+    effectivePrompt = `${options.prompt.trimEnd()}\n\n${formatStatePromptInstructions(stateKey, stateIssue, allowedOutputs.includes('upsert_issue'))}`
   }
 
   const jobId = `job-${randomUUID().replace(/-/g, '').slice(0, 16)}`

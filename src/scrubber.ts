@@ -45,7 +45,13 @@ export function redactSecrets(input: string, options: ScrubberOptions = {}): str
 const STATE_MARKER_PATTERN = /<!--\s*pulld:state:[^>]*-->/gi
 
 function stripStateMarkers(input: string): string {
-  return input.replace(STATE_MARKER_PATTERN, '')
+  let out = input
+  let next = out.replace(STATE_MARKER_PATTERN, '')
+  while (next !== out) {
+    out = next
+    next = out.replace(STATE_MARKER_PATTERN, '')
+  }
+  return out
 }
 
 export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOptions = {}): SafeOutputProposal {

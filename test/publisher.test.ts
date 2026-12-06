@@ -405,7 +405,8 @@ describe('createSafeOutputsPublisher', () => {
     expect(isTrustedStateAuthor({ author_association: 'MEMBER', user: { login: 'dev' } })).toBe(true)
     expect(isTrustedStateAuthor({ author_association: 'COLLABORATOR', user: { login: 'collab' } })).toBe(true)
     expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'github-actions[bot]' } })).toBe(true)
-    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'pulld[bot]' } })).toBe(true)
+    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'pulld[bot]' } })).toBe(false)
+    expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'pulld[bot]' } }, { actorLogin: 'pulld[bot]' })).toBe(true)
     expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'My-Bot[bot]' } }, { actorLogin: 'my-bot[bot]' })).toBe(true)
     expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'other[bot]' }, performed_via_github_app: { id: 9876 } }, { appId: 9876 })).toBe(true)
     expect(isTrustedStateAuthor({ author_association: 'NONE', user: { login: 'random-user' }, performed_via_github_app: { id: 1111 } }, { appId: 9876, actorLogin: 'my-bot[bot]' })).toBe(false)
@@ -529,7 +530,9 @@ describe('createSafeOutputsPublisher', () => {
     expect(store.openStateIssue?.body).toContain(formatIdempotencyMarker('schedule-ci-review'))
     expect(store.openStateIssue?.body).toContain('_Automated by harlan-github-agent[bot]_')
 
-    // 3. Existing trusted open issue on page 2 -> follows rel="next" and updates #88 in place without duplicating markers
+    // 3. Existing trusted open issue on page 2 -> follows rel="next", updates #88 in place, preserves maintainer-added labels
+    if (store.openStateIssue)
+      store.openStateIssue.labels = ['ci', 'maintainer-pinned']
     const updatedRes = await publisher.publish({
       type: 'upsert_issue',
       stateKey: 'ci-review',
@@ -546,6 +549,7 @@ describe('createSafeOutputsPublisher', () => {
     }))
     expect(requests.some(r => r.method === 'GET' && r.path.includes('page=2'))).toBe(true)
     expect(store.openStateIssue?.body.match(/<!-- pulld:state:ci-review -->/g)).toHaveLength(1)
+    expect(store.openStateIssue?.labels).toEqual(['ci', 'maintainer-pinned', 'triage'])
 
     // 4. Existing open issue + state: 'closed' -> patches #88 to closed
     const closedRes = await publisher.publish({
