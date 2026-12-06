@@ -190,7 +190,7 @@ describe('proposals & prompts', () => {
     expect(reviewPrompt).toContain('Never use em dashes or hyphens as dashes.')
   })
 
-  it('extracts structured post_review proposals with findings and defaulted body/comments', () => {
+  it('extracts structured post_review proposals with severity/confidence findings and optional worth/visionFit/scopeFit', () => {
     const text = [
       '```pulld-proposals',
       JSON.stringify({
@@ -199,17 +199,40 @@ describe('proposals & prompts', () => {
             type: 'post_review',
             prNumber: 42,
             event: 'COMMENT',
+            worth: 4,
+            visionFit: 'Aligned',
+            scopeFit: 'Focused',
             findings: [
               {
                 summary: 'Validate redirect host',
                 proof: 'Untrusted redirect URL can leave GitHub API origin.',
                 fix: 'check origin before following links.',
-                blocking: true,
-                impact: 85,
+                severity: 'high',
+                confidence: 85,
                 path: 'src/publisher.ts',
                 line: 355,
                 side: 'RIGHT',
                 scope: 'change',
+              },
+            ],
+          },
+          {
+            type: 'post_review',
+            prNumber: 42,
+            event: 'COMMENT',
+            worth: 6,
+            findings: [],
+          },
+          {
+            type: 'post_review',
+            prNumber: 42,
+            event: 'COMMENT',
+            findings: [
+              {
+                summary: 'Bad severity rejected',
+                proof: 'Invalid.',
+                severity: 'blocker',
+                confidence: 90,
               },
             ],
           },
@@ -226,13 +249,16 @@ describe('proposals & prompts', () => {
         event: 'COMMENT',
         body: '',
         comments: [],
+        worth: 4,
+        visionFit: 'Aligned',
+        scopeFit: 'Focused',
         findings: [
           {
             summary: 'Validate redirect host',
             proof: 'Untrusted redirect URL can leave GitHub API origin.',
             fix: 'check origin before following links.',
-            blocking: true,
-            impact: 85,
+            severity: 'high',
+            confidence: 85,
             path: 'src/publisher.ts',
             line: 355,
             side: 'RIGHT',

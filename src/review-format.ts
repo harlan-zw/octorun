@@ -1,5 +1,18 @@
-import type { ReviewCommentItem, ReviewFindingProposal } from './protocol.ts'
+import type {
+  ReviewCommentItem,
+  ReviewFindingProposal,
+  ReviewScopeFit,
+  ReviewVisionFit,
+  ReviewWorthTier,
+} from './protocol.ts'
 import { createHash } from 'node:crypto'
+import {
+  hasAdvisoryFindingRisk,
+  isBlockingFinding,
+  sanitizeConfidence,
+  sortReviewFindings,
+  worthToValue,
+} from './presets/scoring.ts'
 
 export type StatusDot = 'work' | 'ready' | 'act' | 'done'
 
@@ -10,8 +23,15 @@ const STATUS_DOTS: Record<StatusDot, string> = {
   done: '🟣',
 }
 
-/** Non-blocking findings below this impact are counted and never listed or threaded. */
-export const FOLLOW_UP_FLOOR = 40
+/** Non-blocking findings below this confidence (or with `low` severity) are counted only, never listed or threaded. */
+export const FOLLOW_UP_CONFIDENCE_FLOOR = 60
+
+/** True when a non-blocking finding should be listed in the overview and eligible for an inline thread. */
+export function isListedFollowUpFinding(finding: Pick<ReviewFindingProposal, 'severity' | 'confidence'>): boolean {
+  if (isBlockingFinding(finding))
+    return false
+  return finding.severity !== 'low' && sanitizeConfidence(finding.confidence) >= FOLLOW_UP_CONFIDENCE_FLOOR
+}
 
 /** Maximum comment body size GitHub accepts, in characters. */
 export const GITHUB_BODY_LIMIT = 65_536
@@ -45,6 +65,9 @@ export interface CanonicalReviewInput {
   baseRef?: string
   prNumber: number
   findings: readonly ReviewFindingProposal[]
+  worth?: ReviewWorthTier
+  visionFit?: ReviewVisionFit
+  scopeFit?: ReviewScopeFit
   summaryNote?: string
   backend?: string
   model?: string
@@ -171,7 +194,7 @@ export function findingLocation(
 export function extractBlockingSummaries(overviewBody: string): string[] {
   const summaries: string[] = []
   for (const line of overviewBody.replaceAll('\r\n', '\n').split('\n')) {
-    const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`\d+\/100`/.exec(line)
+    const match = /^\d+\.\s+\*\*([^*]+)\*\*\s+`(?:critical|high|medium|low)\s*·\s*\d+%`/.exec(line)
     if (match?.[1]) {
       const cleaned = match[1].trim()
       if (cleaned.length > 0 && !summaries.includes(cleaned))
@@ -266,6 +289,27 @@ function lineSize(lines: readonly string[]): number {
   return lines.join('\n').length + 1
 }
 
+function formatFindingBadge(finding: Pick<ReviewFindingProposal, 'severity' | 'confidence'>): string {
+  return `\`${finding.severity} · ${sanitizeConfidence(finding.confidence)}%\``
+}
+
+function sortFindings(findings: readonly ReviewFindingProposal[]): ReviewFindingProposal[] {
+  return sortReviewFindings(
+    findings.map(finding => ({
+      finding,
+      severity: finding.severity,
+      confidence: finding.confidence,
+      path: finding.path ?? '',
+      line: finding.line ?? 0,
+    })),
+  ).map(entry => entry.finding)
+}
+
+function joinDetail(...parts: readonly (string | undefined)[]): string | undefined {
+  const filtered = parts.filter((part): part is string => part !== undefined && part.length > 0)
+  return filtered.length > 0 ? filtered.join(' · ') : undefined
+}
+
 function formatBlockingRow(
   repository: string | undefined,
   headSha: string | undefined,
@@ -273,7 +317,7 @@ function formatBlockingRow(
   index: number,
 ): string[] {
   const title = cleanFindingSummary(finding.summary)
-  const score = ` \`${Math.round(finding.impact)}/100\``
+  const badge = ` ${formatFindingBadge(finding)}`
   const location = findingLocation(repository, headSha, finding.path, finding.line, finding.side)
   const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
   const detailText = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
@@ -281,9 +325,9 @@ function formatBlockingRow(
     ? `${location} · ${detailText}`
     : location || detailText
   if (!detail)
-    return [`${index + 1}. **${title}**${score}`]
+    return [`${index + 1}. **${title}**${badge}`]
   return [
-    `${index + 1}. **${title}**${score}  `,
+    `${index + 1}. **${title}**${badge}  `,
     `   ${escapeBlockStart(detail)}`,
   ]
 }
@@ -315,7 +359,7 @@ function buildFollowUpSection(
 
   for (const finding of ordered) {
     const location = findingLocation(repository, headSha, finding.path, finding.line, finding.side)
-    const head = `- \`${Math.round(finding.impact)}\` ${cleanFindingSummary(finding.summary)}${location ? ` · ${location}` : ''}`
+    const head = `- ${formatFindingBadge(finding)} ${cleanFindingSummary(finding.summary)}${location ? ` · ${location}` : ''}`
     const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
     const detail = fixText ? `Fix: ${fixText}` : cleanLine(finding.proof)
     const entry: FollowUpEntry = { finding, head, detail, showDetail: false }
@@ -364,26 +408,32 @@ function buildFollowUpSection(
       : [`<sub>${plural(unlisted, 'more follow-up', 'more follow-ups')} not listed to fit GitHub's size limit.</sub>`, '']),
     ...(hiddenCount === 0
       ? []
-      : [`<sub>${plural(hiddenCount, 'note')} below ${FOLLOW_UP_FLOOR}/100 not shown.</sub>`, '']),
+      : [`<sub>${plural(hiddenCount, 'low-priority note')} not shown.</sub>`, '']),
   ]
 }
 
 /** Renders the single canonical PR overview comment from structured review findings. */
 export function renderCanonicalReviewComment(input: CanonicalReviewInput): string {
-  const blocking = input.findings
-    .filter(f => f.blocking)
-    .toSorted((a, b) => b.impact - a.impact)
-  const nonBlocking = input.findings
-    .filter(f => !f.blocking)
-    .toSorted((a, b) => b.impact - a.impact)
-  const listedFollowUps = nonBlocking.filter(f => f.impact >= FOLLOW_UP_FLOOR)
+  const blocking = sortFindings(input.findings.filter(isBlockingFinding))
+  const nonBlocking = input.findings.filter(f => !isBlockingFinding(f))
+  const listedFollowUps = sortFindings(nonBlocking.filter(isListedFollowUpFinding))
   const hiddenCount = nonBlocking.length - listedFollowUps.length
+  const advisoryRisk = hasAdvisoryFindingRisk(input.findings)
 
-  const status = blocking.length > 0
-    ? statusLine('act', 'Blocked', `${plural(blocking.length, 'issue')} to fix before merge`)
-    : listedFollowUps.length > 0
-      ? statusLine('ready', 'Ready', plural(listedFollowUps.length, 'follow-up'))
-      : statusLine('ready', 'Ready')
+  const isHardReject = input.worth === 0 || input.visionFit === 'Misaligned' || input.scopeFit === 'WrongPremise'
+  const valueBadge = input.worth !== undefined
+    ? `V${isHardReject ? 0 : worthToValue(input.worth, input.visionFit ?? 'Aligned')}`
+    : undefined
+
+  const status = isHardReject
+    ? statusLine('act', 'Dismissal recommended', valueBadge)
+    : blocking.length > 0
+      ? statusLine('act', 'Blocked', joinDetail(`${plural(blocking.length, 'issue')} to fix before merge`, valueBadge))
+      : advisoryRisk
+        ? statusLine('work', 'Review', joinDetail(listedFollowUps.length > 0 ? plural(listedFollowUps.length, 'follow-up') : undefined, valueBadge))
+        : listedFollowUps.length > 0
+          ? statusLine('ready', 'Ready', joinDetail(plural(listedFollowUps.length, 'follow-up'), valueBadge))
+          : statusLine('ready', 'Ready', valueBadge)
 
   const markers: string[] = [
     formatOverviewMarker(input.prNumber),
@@ -396,7 +446,7 @@ export function renderCanonicalReviewComment(input: CanonicalReviewInput): strin
     .map(summary => `- ~~${summary}~~ fixed`)
 
   const commitRef = commitLink(input.repository, input.headSha)
-  const cleanReviewLine = blocking.length === 0
+  const cleanReviewLine = !isHardReject && blocking.length === 0
     ? listedFollowUps.length === 0
       ? (commitRef ? `No issues found in ${commitRef}.` : 'No issues found.')
       : (commitRef ? `No blocking issues found in ${commitRef}.` : 'No blocking issues found.')
@@ -531,7 +581,8 @@ export function renderInlineFindingComment(
 ): string {
   const fingerprint = findingFingerprint(finding)
   const summary = cleanFindingSummary(finding.summary)
-  const detail = `\`${Math.round(finding.impact)}/100\` · ${finding.blocking ? 'blocks merge' : 'does not block merge'}`
+  const blocking = isBlockingFinding(finding)
+  const detail = `${formatFindingBadge(finding)} · ${blocking ? 'blocks merge' : 'does not block merge'}`
   const proof = cleanText(finding.proof)
   const fixText = finding.fix ? cleanFindingAction(finding.fix) : ''
   const rawSuggestion = finding.suggestion
@@ -545,7 +596,7 @@ export function renderInlineFindingComment(
   const lines: string[] = [
     formatFindingMarker(fingerprint),
     ...(options.headSha && options.headSha.trim().length > 0 ? [formatReviewedShaMarker(options.headSha.trim())] : []),
-    statusLine(finding.blocking ? 'act' : 'work', summary, detail),
+    statusLine(blocking ? 'act' : 'work', summary, detail),
     '',
     proof,
   ]

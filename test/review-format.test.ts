@@ -6,12 +6,13 @@ import {
   extractFindingFingerprints,
   findingFingerprint,
   findingLocation,
-  FOLLOW_UP_FLOOR,
+  FOLLOW_UP_CONFIDENCE_FLOOR,
   formatFindingMarker,
   formatOverviewMarker,
   formatReviewedShaMarker,
   formatReviewFooter,
   GITHUB_BODY_LIMIT,
+  isListedFollowUpFinding,
   plural,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
@@ -81,10 +82,21 @@ describe('review-format helpers', () => {
     })).toBe('<sub>Automated by harlan-github-agent[bot] · `codex` · `o3` · a person merges</sub>')
     expect(formatReviewFooter({ includeMergeNote: false })).toBe('<sub>pulld automated review</sub>')
   })
+
+  it('classifies listed follow-ups vs hidden low-priority notes cleanly', () => {
+    expect(FOLLOW_UP_CONFIDENCE_FLOOR).toBe(60)
+    expect(isListedFollowUpFinding({ severity: 'critical', confidence: 75 })).toBe(false)
+    expect(isListedFollowUpFinding({ severity: 'critical', confidence: 74 })).toBe(true)
+    expect(isListedFollowUpFinding({ severity: 'high', confidence: 80 })).toBe(false)
+    expect(isListedFollowUpFinding({ severity: 'high', confidence: 79 })).toBe(true)
+    expect(isListedFollowUpFinding({ severity: 'medium', confidence: 60 })).toBe(true)
+    expect(isListedFollowUpFinding({ severity: 'medium', confidence: 59 })).toBe(false)
+    expect(isListedFollowUpFinding({ severity: 'low', confidence: 100 })).toBe(false)
+  })
 })
 
 describe('renderCanonicalReviewComment', () => {
-  it('renders Ready with 0 findings', () => {
+  it('renders Ready with 0 findings and omits V## when worth is not provided', () => {
     const rendered = renderCanonicalReviewComment({
       repository: REPO,
       headSha: SHA,
@@ -101,17 +113,18 @@ describe('renderCanonicalReviewComment', () => {
     expect(rendered).toContain(`No issues found in [\`186f9b7\`](https://github.com/harlan-zw/pulld/commit/${SHA}).`)
     expect(rendered).toContain('<sub>pulld automated review · `claude` · a person merges</sub>')
     expect(rendered).not.toContain('<details>')
+    expect(rendered).not.toMatch(/\bV\d+\b/)
     assertNoForbiddenDashes(rendered)
   })
 
-  it('renders Ready with grouped follow-ups and hides trivial notes below 40/100', () => {
+  it('renders Ready with grouped non-advisory follow-ups and hides low or < 60% notes', () => {
     const findings: ReviewFindingProposal[] = [
       {
         summary: 'Optional follow-up: Preserve maintainer-added labels on upsert.',
         proof: 'PATCH overwrites labels if existing labels are omitted.',
         fix: 'Optional follow-up: merge existing issue labels before `PATCH`.',
-        blocking: false,
-        impact: 55,
+        severity: 'medium',
+        confidence: 75,
         path: 'src/publisher.ts',
         line: 688,
         scope: 'change',
@@ -120,8 +133,8 @@ describe('renderCanonicalReviewComment', () => {
         summary: 'Reuse shared HTTP timeout helper',
         proof: 'Timeout constant is duplicated in two modules.',
         fix: 'import the shared helper.',
-        blocking: false,
-        impact: 42,
+        severity: 'medium',
+        confidence: 65,
         path: 'src/action.ts',
         line: 237,
         scope: 'existing',
@@ -129,24 +142,24 @@ describe('renderCanonicalReviewComment', () => {
       {
         summary: 'Consider documenting retry cap',
         proof: 'Not obvious without reading the source.',
-        blocking: false,
-        impact: 40,
+        severity: 'medium',
+        confidence: 60,
         scope: 'unknown',
       },
       {
-        summary: 'Nit one',
+        summary: 'Low severity nit',
         proof: 'Small style nit.',
-        blocking: false,
-        impact: FOLLOW_UP_FLOOR - 1,
+        severity: 'low',
+        confidence: 95,
         path: 'src/action.ts',
         line: 10,
         scope: 'change',
       },
       {
-        summary: 'Nit two',
-        proof: 'Another small nit.',
-        blocking: false,
-        impact: 15,
+        summary: 'Speculative medium note',
+        proof: 'Weak signal.',
+        severity: 'medium',
+        confidence: FOLLOW_UP_CONFIDENCE_FLOOR - 1,
         scope: 'change',
       },
     ]
@@ -167,12 +180,252 @@ describe('renderCanonicalReviewComment', () => {
     expect(rendered).toContain('**Already in `main`.**')
     expect(rendered).toContain('**Not matched to the diff.**')
     expect(rendered).toContain(
-      `- \`55\` Preserve maintainer-added labels on upsert · [\`publisher.ts:688\`](https://github.com/harlan-zw/pulld/blob/${SHA}/src/publisher.ts#L688)\n  Fix: merge existing issue labels before \`PATCH\`.`,
+      `- \`medium · 75%\` Preserve maintainer-added labels on upsert · [\`publisher.ts:688\`](https://github.com/harlan-zw/pulld/blob/${SHA}/src/publisher.ts#L688)\n  Fix: merge existing issue labels before \`PATCH\`.`,
     )
-    expect(rendered).not.toContain('Nit one')
-    expect(rendered).not.toContain('Nit two')
-    expect(rendered).toContain('<sub>2 notes below 40/100 not shown.</sub>')
+    expect(rendered).not.toContain('Low severity nit')
+    expect(rendered).not.toContain('Speculative medium note')
+    expect(rendered).toContain('<sub>2 low-priority notes not shown.</sub>')
     assertNoForbiddenDashes(rendered)
+  })
+
+  it('enforces exact blocking thresholds: critical >= 75 and high >= 80 block; critical 74 and high 79 do not', () => {
+    const borderlineNonBlocking: ReviewFindingProposal[] = [
+      {
+        summary: 'Borderline critical finding',
+        proof: 'Confidence is 74.',
+        severity: 'critical',
+        confidence: 74,
+        path: 'src/a.ts',
+        line: 10,
+        scope: 'change',
+      },
+      {
+        summary: 'Borderline high finding',
+        proof: 'Confidence is 79.',
+        severity: 'high',
+        confidence: 79,
+        path: 'src/b.ts',
+        line: 20,
+        scope: 'change',
+      },
+    ]
+
+    const nonBlockingRendered = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: borderlineNonBlocking,
+    })
+
+    // high at 79 triggers advisory risk -> Review, not Blocked
+    expect(nonBlockingRendered).toContain('⚪ **Review** · 2 follow-ups')
+    expect(nonBlockingRendered).not.toContain('🟠 **Blocked**')
+    expect(nonBlockingRendered).toContain('- `critical · 74%` Borderline critical finding')
+    expect(nonBlockingRendered).toContain('- `high · 79%` Borderline high finding')
+    assertNoForbiddenDashes(nonBlockingRendered)
+
+    const borderlineBlocking: ReviewFindingProposal[] = [
+      {
+        summary: 'Blocking critical finding',
+        proof: 'Confidence is 75.',
+        severity: 'critical',
+        confidence: 75,
+        path: 'src/a.ts',
+        line: 10,
+        scope: 'change',
+      },
+      {
+        summary: 'Blocking high finding',
+        proof: 'Confidence is 80.',
+        severity: 'high',
+        confidence: 80,
+        path: 'src/b.ts',
+        line: 20,
+        scope: 'change',
+      },
+    ]
+
+    const blockingRendered = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: borderlineBlocking,
+    })
+
+    expect(blockingRendered).toContain('🟠 **Blocked** · 2 issues to fix before merge')
+    expect(blockingRendered).toContain('1. **Blocking critical finding** `critical · 75%`')
+    expect(blockingRendered).toContain('2. **Blocking high finding** `high · 80%`')
+    assertNoForbiddenDashes(blockingRendered)
+  })
+
+  it('renders Review status on advisory risk (high 60..79 or >= 2 medium >= 80)', () => {
+    const twoHighConfMediums: ReviewFindingProposal[] = [
+      {
+        summary: 'First medium issue',
+        proof: 'Checked behavior.',
+        severity: 'medium',
+        confidence: 80,
+        path: 'src/a.ts',
+        line: 10,
+        scope: 'change',
+      },
+      {
+        summary: 'Second medium issue',
+        proof: 'Checked behavior.',
+        severity: 'medium',
+        confidence: 85,
+        path: 'src/b.ts',
+        line: 20,
+        scope: 'change',
+      },
+    ]
+
+    const advisoryRendered = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: twoHighConfMediums,
+    })
+    expect(advisoryRendered).toContain('⚪ **Review** · 2 follow-ups')
+    assertNoForbiddenDashes(advisoryRendered)
+
+    // Single medium >= 80 is NOT advisory risk -> stays Ready
+    const singleMediumRendered = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [twoHighConfMediums[0]!],
+    })
+    expect(singleMediumRendered).toContain('🟢 **Ready** · 1 follow-up')
+    assertNoForbiddenDashes(singleMediumRendered)
+  })
+
+  it('sorts findings deterministically by severity desc, confidence desc, path asc, line asc', () => {
+    const findings: ReviewFindingProposal[] = [
+      {
+        summary: 'High 90 z.ts:5',
+        proof: 'Proof.',
+        severity: 'high',
+        confidence: 90,
+        path: 'src/z.ts',
+        line: 5,
+      },
+      {
+        summary: 'High 90 a.ts:20',
+        proof: 'Proof.',
+        severity: 'high',
+        confidence: 90,
+        path: 'src/a.ts',
+        line: 20,
+      },
+      {
+        summary: 'High 90 a.ts:10',
+        proof: 'Proof.',
+        severity: 'high',
+        confidence: 90,
+        path: 'src/a.ts',
+        line: 10,
+      },
+      {
+        summary: 'Critical 80 z.ts:99',
+        proof: 'Proof.',
+        severity: 'critical',
+        confidence: 80,
+        path: 'src/z.ts',
+        line: 99,
+      },
+      {
+        summary: 'Critical 95 z.ts:1',
+        proof: 'Proof.',
+        severity: 'critical',
+        confidence: 95,
+        path: 'src/z.ts',
+        line: 1,
+      },
+    ]
+
+    const rendered = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings,
+    })
+
+    expect(extractBlockingSummaries(rendered)).toEqual([
+      'Critical 95 z.ts:1',
+      'Critical 80 z.ts:99',
+      'High 90 a.ts:10',
+      'High 90 a.ts:20',
+      'High 90 z.ts:5',
+    ])
+  })
+
+  it('renders optional V## badge and Dismissal recommended rules from scoring.ts', () => {
+    const aligned = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [],
+      worth: 4,
+      visionFit: 'Aligned',
+    })
+    expect(aligned).toContain('🟢 **Ready** · V80')
+    assertNoForbiddenDashes(aligned)
+
+    const reconsiderCap = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [],
+      worth: 5,
+      visionFit: 'Reconsider',
+    })
+    expect(reconsiderCap).toContain('🟢 **Ready** · V60')
+    assertNoForbiddenDashes(reconsiderCap)
+
+    const misaligned = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [],
+      worth: 4,
+      visionFit: 'Misaligned',
+    })
+    expect(misaligned).toContain('🟠 **Dismissal recommended** · V0')
+    expect(misaligned).not.toContain('No issues found')
+    assertNoForbiddenDashes(misaligned)
+
+    const wrongPremise = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [],
+      worth: 3,
+      scopeFit: 'WrongPremise',
+    })
+    expect(wrongPremise).toContain('🟠 **Dismissal recommended** · V0')
+    assertNoForbiddenDashes(wrongPremise)
+
+    const zeroWorth = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [],
+      worth: 0,
+    })
+    expect(zeroWorth).toContain('🟠 **Dismissal recommended** · V0')
+    assertNoForbiddenDashes(zeroWorth)
+
+    const misalignedWithoutWorth = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      prNumber: 47,
+      findings: [],
+      visionFit: 'Misaligned',
+    })
+    expect(misalignedWithoutWorth).toContain('🟠 **Dismissal recommended**\n')
+    expect(misalignedWithoutWorth).not.toMatch(/\bV0\b/)
+    assertNoForbiddenDashes(misalignedWithoutWorth)
   })
 
   it('renders Blocked with numbered 2-line blocking rows, fixed rows, and escaped continuation lines', () => {
@@ -181,8 +434,8 @@ describe('renderCanonicalReviewComment', () => {
         summary: 'Untrusted bot comments can steer scheduled runs.',
         proof: 'State comment loader accepts bot comments.',
         fix: 'restrict state comments to maintainers.',
-        blocking: true,
-        impact: 90,
+        severity: 'critical',
+        confidence: 90,
         path: 'src/action.ts',
         line: 292,
         scope: 'change',
@@ -191,8 +444,8 @@ describe('renderCanonicalReviewComment', () => {
         summary: 'Missing bounds check on pagination',
         proof: 'Loop runs without upper bound.',
         fix: '# cap pagination at 10 pages.',
-        blocking: true,
-        impact: 75,
+        severity: 'high',
+        confidence: 85,
         scope: 'change',
       },
     ]
@@ -203,16 +456,17 @@ describe('renderCanonicalReviewComment', () => {
       baseRef: 'main',
       prNumber: 47,
       findings,
+      worth: 4,
       previousFixedSummaries: ['Reject forged state markers.'],
       summaryNote: 'Two security gaps need fixes before merge.',
       backend: 'claude',
     })
 
-    expect(rendered).toContain('🟠 **Blocked** · 2 issues to fix before merge')
+    expect(rendered).toContain('🟠 **Blocked** · 2 issues to fix before merge · V80')
     expect(rendered).toContain(
-      `1. **Untrusted bot comments can steer scheduled runs** \`90/100\`  \n   [\`action.ts:292\`](https://github.com/harlan-zw/pulld/blob/${SHA}/src/action.ts#L292) · Fix: restrict state comments to maintainers.`,
+      `1. **Untrusted bot comments can steer scheduled runs** \`critical · 90%\`  \n   [\`action.ts:292\`](https://github.com/harlan-zw/pulld/blob/${SHA}/src/action.ts#L292) · Fix: restrict state comments to maintainers.`,
     )
-    expect(rendered).toContain('2. **Missing bounds check on pagination** `75/100`  \n   Fix: # cap pagination at 10 pages.')
+    expect(rendered).toContain('2. **Missing bounds check on pagination** `high · 85%`  \n   Fix: # cap pagination at 10 pages.')
     expect(rendered).toContain('- ~~Reject forged state markers~~ fixed')
     expect(rendered).toContain('Two security gaps need fixes before merge.')
     expect(rendered).not.toContain('No blocking issues found')
@@ -229,8 +483,8 @@ describe('renderCanonicalReviewComment', () => {
       summary: `Follow-up finding number ${i + 1} with a descriptive title`,
       proof: 'P'.repeat(900),
       fix: `Fix detail ${'x'.repeat(750)}`,
-      blocking: false,
-      impact: 60,
+      severity: 'medium' as const,
+      confidence: 70,
       path: `src/module-${i}.ts`,
       line: i + 1,
       scope: 'change' as const,
@@ -257,8 +511,8 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
       summary: 'Restrict state comments to maintainers.',
       proof: 'Untrusted bot comments are currently loaded into scheduled runs.',
       fix: 'Use `isTrustedMaintainerAuthor` when filtering comments.',
-      blocking: true,
-      impact: 90,
+      severity: 'critical',
+      confidence: 90,
       path: 'src/action.ts',
       line: 292,
       suggestion: 'if (!isTrustedMaintainerAuthor(commentObj))\n  continue',
@@ -269,7 +523,7 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
 
     expect(card).toContain(formatFindingMarker(fp))
     expect(card).toContain(formatReviewedShaMarker(SHA))
-    expect(card).toContain('🟠 **Restrict state comments to maintainers** · `90/100` · blocks merge')
+    expect(card).toContain('🟠 **Restrict state comments to maintainers** · `critical · 90%` · blocks merge')
     expect(card).toContain('Untrusted bot comments are currently loaded into scheduled runs.')
     expect(card).toContain('**Fix:** Use `isTrustedMaintainerAuthor` when filtering comments.')
     expect(card).toContain('```suggestion\nif (!isTrustedMaintainerAuthor(commentObj))\n  continue\n```')
@@ -279,14 +533,14 @@ describe('renderInlineFindingComment & renderResolvedFindingHeader & renderLegac
     const advisoryFinding: ReviewFindingProposal = {
       summary: 'Simplify label merge',
       proof: 'Existing labels can be merged in one pass.',
-      blocking: false,
-      impact: 50,
+      severity: 'high',
+      confidence: 70,
       path: 'src/publisher.ts',
       line: 720,
       suggestion: 'unsafe ``` backticks',
     }
     const advisoryCard = renderInlineFindingComment(advisoryFinding)
-    expect(advisoryCard).toContain('⚪ **Simplify label merge** · `50/100` · does not block merge')
+    expect(advisoryCard).toContain('⚪ **Simplify label merge** · `high · 70%` · does not block merge')
     expect(advisoryCard).not.toContain('```suggestion')
     assertNoForbiddenDashes(advisoryCard)
   })

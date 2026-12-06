@@ -727,7 +727,8 @@ async function writeSummaryIfConfigured(summaryPath: string | undefined, result:
 const STRUCTURED_REVIEW_PROMPT_ADDENDUM = [
   '## Structured Review Output',
   'Emit one `post_review` proposal with a structured `findings` array (`[]` when clean) and keep `body` empty (`""`) or a single sentence under 160 chars.',
-  'Each finding must include `summary`, `proof`, `fix`, `blocking` (true only for bugs, security holes, or broken contracts), `impact` (0 to 100), and when applicable `path`, `line`, `side`, `scope` (`"change" | "existing" | "unknown"`), and optional `suggestion`.',
+  'Each finding must include `summary`, `proof`, `fix`, `severity` (`"critical" | "high" | "medium" | "low"`), `confidence` (0 to 100), and when applicable `path`, `line`, `side`, `scope` (`"change" | "existing" | "unknown"`), and optional `suggestion`.',
+  'Thresholds: `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` confidence is hidden as noise. Optional PR-level `worth` (0 to 5), `visionFit`, and `scopeFit` may be included when relevant; do not explain scores in prose.',
   'Write plain, direct prose with short lines, zero filler intros, and no em dashes or hyphens as dashes.',
 ].join('\n')
 

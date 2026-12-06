@@ -31,7 +31,7 @@ jobs:
         uses: ./
         with:
           relay-url: ${{ vars.PULLD_RELAY_URL }}
-          prompt: Review this pull request diff for correctness, security issues, and regressions. Emit structured findings via post_review.
+          prompt: Review this pull request diff for correctness, security issues, and regressions. Emit structured post_review findings with severity and confidence (and optional worth 0 to 5).
           allowed-outputs: post_review,comment
           trust-tier: trusted
           github-token: ${{ secrets.GITHUB_TOKEN }}

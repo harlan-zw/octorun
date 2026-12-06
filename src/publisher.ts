@@ -17,6 +17,7 @@ import {
   parseRepositoryName,
   readGitHubJson,
 } from './github-auth.ts'
+import { isBlockingFinding } from './presets/scoring.ts'
 import { isProtectedPath } from './profile.ts'
 import { isValidStateKey, normalizeStateKey } from './protocol.ts'
 import {
@@ -24,9 +25,9 @@ import {
   extractBlockingSummaries,
   extractFindingFingerprints,
   findingFingerprint,
-  FOLLOW_UP_FLOOR,
   formatFindingMarker,
   formatOverviewMarker,
+  isListedFollowUpFinding,
   renderCanonicalReviewComment,
   renderInlineFindingComment,
   renderLegacyReviewComment,
@@ -650,7 +651,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           if (previousBlocking.length > 0) {
             const currentBlocking = new Set(
               scrubbed.findings
-                .filter(f => f.blocking)
+                .filter(isBlockingFinding)
                 .map(f => cleanFindingSummary(f.summary).toLowerCase()),
             )
             const fixed = previousBlocking.filter(summary => !currentBlocking.has(summary.toLowerCase()))
@@ -666,6 +667,9 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               ...(baseBranch ? { baseRef: baseBranch } : {}),
               prNumber: scrubbed.prNumber,
               findings: scrubbed.findings,
+              ...(scrubbed.worth !== undefined ? { worth: scrubbed.worth } : {}),
+              ...(scrubbed.visionFit !== undefined ? { visionFit: scrubbed.visionFit } : {}),
+              ...(scrubbed.scopeFit !== undefined ? { scopeFit: scrubbed.scopeFit } : {}),
               ...(scrubbed.body.trim() ? { summaryNote: scrubbed.body.trim() } : {}),
               ...(options.backend ? { backend: options.backend } : {}),
               ...(options.model ? { model: options.model } : {}),
@@ -729,7 +733,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
         const seenBatchFingerprints = new Set<string>()
         if (scrubbed.findings !== undefined) {
           for (const finding of scrubbed.findings) {
-            if (!finding.blocking && finding.impact < FOLLOW_UP_FLOOR)
+            if (!isBlockingFinding(finding) && !isListedFollowUpFinding(finding))
               continue
             if (finding.path === undefined || finding.line === undefined)
               continue
@@ -846,9 +850,10 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           }
         }
 
-        // 3. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings remain.
-        const hasBlockingFindings = scrubbed.findings?.some(f => f.blocking) === true
-        if (options.allowApprove === true && scrubbed.event === 'APPROVE' && !hasBlockingFindings) {
+        // 3. Submit explicit APPROVE review only when allowApprove is enabled and zero blocking findings or hard rejections remain.
+        const hasBlockingFindings = scrubbed.findings?.some(isBlockingFinding) === true
+        const hasHardReject = scrubbed.worth === 0 || scrubbed.visionFit === 'Misaligned' || scrubbed.scopeFit === 'WrongPremise'
+        if (options.allowApprove === true && scrubbed.event === 'APPROVE' && !hasBlockingFindings && !hasHardReject) {
           const approveRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}/reviews`, {
             method: 'POST',
             body: {

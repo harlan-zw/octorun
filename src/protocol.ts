@@ -1,5 +1,11 @@
+import type { ReviewFindingSeverity, ScopeFit, VisionFit, WorthTier } from './presets/scoring.ts'
 import type { JsonObject, JsonValue, Result, TaskFailure, Usage } from './types.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
+
+export type { ReviewFindingSeverity }
+export type ReviewWorthTier = WorthTier
+export type ReviewVisionFit = VisionFit
+export type ReviewScopeFit = ScopeFit
 
 export const PROTOCOL_VERSION = 1 as const
 export const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024
@@ -20,6 +26,9 @@ export const VALID_SAFE_OUTPUTS = new Set<SafeOutputType>(['comment', 'post_revi
 export const VALID_TRIGGERS = new Set<JobTrigger>(['pr_review', 'issue_comment', 'issue_opened', 'ci_failure', 'schedule', 'post_release', 'manual'])
 export const VALID_BACKENDS = new Set<AgentBackend>(['auto', 'claude', 'codex', 'agy', 'opencode'])
 export const VALID_CONCRETE_BACKENDS = new Set<ConcreteAgentBackend>(['claude', 'codex', 'agy', 'opencode'])
+export const VALID_FINDING_SEVERITIES = new Set<ReviewFindingSeverity>(['critical', 'high', 'medium', 'low'])
+export const VALID_VISION_FITS = new Set<ReviewVisionFit>(['Aligned', 'Reconsider', 'Misaligned'])
+export const VALID_SCOPE_FITS = new Set<ReviewScopeFit>(['Focused', 'BatchedFollowUp', 'ScopeCreep', 'WrongPremise'])
 
 export const UNTRUSTED_ALLOWED_OUTPUTS: readonly SafeOutputType[] = ['comment', 'post_review']
 export const STATE_KEY_PATTERN = /^[a-z0-9][\w.:-]{0,63}$/i
@@ -75,8 +84,8 @@ export interface ReviewFindingProposal {
   summary: string
   proof: string
   fix?: string
-  blocking: boolean
-  impact: number
+  severity: ReviewFindingSeverity
+  confidence: number
   path?: string
   line?: number
   side?: 'LEFT' | 'RIGHT'
@@ -98,6 +107,9 @@ export type SafeOutputProposal
     body: string
     comments: ReviewCommentItem[]
     findings?: ReviewFindingProposal[]
+    worth?: ReviewWorthTier
+    visionFit?: ReviewVisionFit
+    scopeFit?: ReviewScopeFit
   }
   | {
     type: 'set_labels'
@@ -386,6 +398,27 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         })
       }
 
+      let worth: ReviewWorthTier | undefined
+      if (raw.worth !== undefined) {
+        if (typeof raw.worth !== 'number' || !Number.isSafeInteger(raw.worth) || raw.worth < 0 || raw.worth > 5)
+          return err({ _tag: 'Configuration', message: 'post_review worth must be an integer between 0 and 5.' })
+        worth = raw.worth as ReviewWorthTier
+      }
+
+      let visionFit: ReviewVisionFit | undefined
+      if (raw.visionFit !== undefined) {
+        if (typeof raw.visionFit !== 'string' || !VALID_VISION_FITS.has(raw.visionFit as ReviewVisionFit))
+          return err({ _tag: 'Configuration', message: 'post_review visionFit must be Aligned, Reconsider, or Misaligned.' })
+        visionFit = raw.visionFit as ReviewVisionFit
+      }
+
+      let scopeFit: ReviewScopeFit | undefined
+      if (raw.scopeFit !== undefined) {
+        if (typeof raw.scopeFit !== 'string' || !VALID_SCOPE_FITS.has(raw.scopeFit as ReviewScopeFit))
+          return err({ _tag: 'Configuration', message: 'post_review scopeFit must be Focused, BatchedFollowUp, ScopeCreep, or WrongPremise.' })
+        scopeFit = raw.scopeFit as ReviewScopeFit
+      }
+
       let findings: ReviewFindingProposal[] | undefined
       if (hasFindings) {
         if (!Array.isArray(raw.findings) || raw.findings.length > 100)
@@ -400,10 +433,10 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
             return err({ _tag: 'Configuration', message: 'Review finding proof must be a non-empty string up to 2000 chars.' })
           if (f.fix !== undefined && !isNonEmptyString(f.fix, 1_000))
             return err({ _tag: 'Configuration', message: 'Review finding fix must be a non-empty string up to 1000 chars.' })
-          if (typeof f.blocking !== 'boolean')
-            return err({ _tag: 'Configuration', message: 'Review finding blocking must be a boolean.' })
-          if (typeof f.impact !== 'number' || !Number.isSafeInteger(f.impact) || f.impact < 0 || f.impact > 100)
-            return err({ _tag: 'Configuration', message: 'Review finding impact must be an integer between 0 and 100.' })
+          if (typeof f.severity !== 'string' || !VALID_FINDING_SEVERITIES.has(f.severity as ReviewFindingSeverity))
+            return err({ _tag: 'Configuration', message: 'Review finding severity must be critical, high, medium, or low.' })
+          if (typeof f.confidence !== 'number' || !Number.isSafeInteger(f.confidence) || f.confidence < 0 || f.confidence > 100)
+            return err({ _tag: 'Configuration', message: 'Review finding confidence must be an integer between 0 and 100.' })
           let cleanPath: string | undefined
           if (f.path !== undefined) {
             if (!isNonEmptyString(f.path, 512))
@@ -428,8 +461,8 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
             summary: f.summary.trim(),
             proof: f.proof.trim(),
             ...(f.fix !== undefined ? { fix: f.fix.trim() } : {}),
-            blocking: f.blocking,
-            impact: f.impact,
+            severity: f.severity as ReviewFindingSeverity,
+            confidence: f.confidence,
             ...(cleanPath !== undefined ? { path: cleanPath } : {}),
             ...(f.line !== undefined ? { line: f.line } : {}),
             ...(f.side !== undefined ? { side: f.side } : {}),
@@ -446,6 +479,9 @@ export function parseSafeOutputProposal(raw: unknown): Result<SafeOutputProposal
         body: rawBody,
         comments,
         ...(findings !== undefined ? { findings } : {}),
+        ...(worth !== undefined ? { worth } : {}),
+        ...(visionFit !== undefined ? { visionFit } : {}),
+        ...(scopeFit !== undefined ? { scopeFit } : {}),
       })
     }
     case 'set_labels': {

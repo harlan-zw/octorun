@@ -5,7 +5,7 @@ import { isPlainObject } from '../types.ts'
 
 const OUTPUT_SCHEMAS: Record<SafeOutputType, string> = {
   comment: '{"type":"comment","target":"issue"|"pr","number":<int>,"body":"<markdown>"}',
-  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","blocking":true|false,"impact":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
+  post_review: '{"type":"post_review","prNumber":<int>,"event":"COMMENT","body":"","worth":<0-5>,"visionFit":"Aligned"|"Reconsider"|"Misaligned","scopeFit":"Focused"|"BatchedFollowUp"|"ScopeCreep"|"WrongPremise","findings":[{"summary":"<short title>","proof":"<1-2 factual sentences>","fix":"<1 short imperative sentence>","severity":"critical"|"high"|"medium"|"low","confidence":<0-100>,"path":"<repo-relative file>","line":<int>,"side":"RIGHT"|"LEFT","scope":"change"|"existing"|"unknown","suggestion":"<optional code>"}],"comments":[]}',
   set_labels: '{"type":"set_labels","number":<int>,"add":["<label>"],"remove":["<label>"]}',
   propose_patch: '{"type":"propose_patch","title":"<title>","body":"<markdown>","diff":"<unified diff>","branchName":"<optional>","draft":false,"targetPrNumber":<optional int>}',
   create_issue: '{"type":"create_issue","title":"<title>","body":"<markdown>","labels":["<label>"]}',
@@ -56,7 +56,7 @@ export function buildDriverSystemPrompt(job: JobSpec, extraRules?: string): stri
     '- Never write filler intros ("Thanks, this is a well-structured feature..."), "Checked and fine" walls, or apologies about not running tests.',
     '- Never use em dashes or hyphens as dashes.',
     '- For `post_review`, always populate `findings` (use `[]` when clean) and keep `body` empty (`""`) or a single sentence under 160 chars; Pulld renders the canonical status comment and inline cards automatically.',
-    '- Set `blocking: true` only for real bugs, security holes, or broken contracts; score `impact` 0 to 100 (notes under 40 are counted only).',
+    '- Score each finding with `severity` (`critical|high|medium|low`) and `confidence` (0 to 100): `critical >= 75` or `high >= 80` blocks merge; `low` or `< 60` is hidden as noise. Omit `worth`, `visionFit`, and `scopeFit` unless relevant; do not explain scores in prose.',
   ]
 
   if (allowed.includes('propose_patch')) {
