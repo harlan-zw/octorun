@@ -2543,4 +2543,236 @@ describe('createSafeOutputsPublisher', () => {
     await autoMergePub.publish({ type: 'post_review', prNumber: 77, event: 'COMMENT', body: '', comments: [], findings: [], worth: 3 })
     expect(postedBodies[1]).toContain('🟢 **Ready** · auto-merge · V60')
   })
+
+  it('publishes update_pr with strict author allowlist, fork/state guards, idempotent no-op, and selective PATCH', async () => {
+    // 1. Policy enforces allowedTargetNumbers for update_pr
+    expect(validateProposalPolicy(
+      { type: 'update_pr', prNumber: 88, title: 'feat: fix title' },
+      { allowedOutputs: ['update_pr'], allowedTargetNumbers: [77] },
+    )).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    // 2. Fails closed when allowedPrConformanceAuthors is missing or empty
+    const noAuthorsFetch = vi.fn() as unknown as typeof globalThis.fetch
+    const noAuthorsPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: noAuthorsFetch,
+    })
+    const missingAuthorsRes = await noAuthorsPub.publish({
+      type: 'update_pr',
+      prNumber: 77,
+      title: 'feat: add conformance',
+    })
+    expect(missingAuthorsRes).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    if (missingAuthorsRes._tag === 'Err')
+      expect(missingAuthorsRes.error.message).toContain('update_pr requires allowedPrConformanceAuthors')
+    expect(noAuthorsFetch).not.toHaveBeenCalled()
+
+    const emptyAuthorsPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: [],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: noAuthorsFetch,
+    })
+    expect(await emptyAuthorsPub.publish({
+      type: 'update_pr',
+      prNumber: 77,
+      title: 'feat: add conformance',
+    })).toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+
+    // Helper for PR metadata + PATCH tracking
+    const makePrFetch = (prPayload: Record<string, unknown>) => {
+      const patches: Array<Record<string, unknown>> = []
+      const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+        if (method === 'GET' && url.pathname.endsWith('/pulls/77'))
+          return new Response(JSON.stringify(prPayload), { status: 200 })
+        if (method === 'PATCH' && url.pathname.endsWith('/pulls/77')) {
+          patches.push(body ?? {})
+          return new Response(JSON.stringify({ ...prPayload, ...(body ?? {}), html_url: 'https://github.com/harlan-zw/pulld/pull/77' }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+      return { fetch, patches }
+    }
+
+    // 3. Rejects closed PR
+    const closed = makePrFetch({
+      state: 'closed',
+      title: 'wip',
+      body: '',
+      user: { login: 'harlan-zw' },
+      head: { repo: { full_name: 'harlan-zw/pulld' } },
+      html_url: 'https://github.com/harlan-zw/pulld/pull/77',
+    })
+    const closedPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: closed.fetch,
+    })
+    expect(await closedPub.publish({ type: 'update_pr', prNumber: 77, title: 'feat: proper title' }))
+      .toMatchObject({ _tag: 'Err', error: { _tag: 'Permanent' } })
+    expect(closed.patches).toHaveLength(0)
+
+    // 4. Rejects fork PR (mismatched or missing head.repo.full_name)
+    const fork = makePrFetch({
+      state: 'open',
+      title: 'wip',
+      body: '',
+      user: { login: 'harlan-zw' },
+      head: { repo: { full_name: 'attacker/pulld' } },
+    })
+    const forkPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['harlan-zw'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: fork.fetch,
+    })
+    expect(await forkPub.publish({ type: 'update_pr', prNumber: 77, title: 'feat: proper title' }))
+      .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(fork.patches).toHaveLength(0)
+
+    // 5. Rejects non-allowlisted author
+    const outsider = makePrFetch({
+      state: 'open',
+      title: 'wip',
+      body: '',
+      user: { login: 'external-contributor' },
+      head: { repo: { full_name: 'harlan-zw/pulld' } },
+    })
+    const outsiderPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['@Harlan-ZW'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: outsider.fetch,
+    })
+    expect(await outsiderPub.publish({ type: 'update_pr', prNumber: 77, title: 'feat: proper title' }))
+      .toMatchObject({ _tag: 'Err', error: { _tag: 'Authorization' } })
+    expect(outsider.patches).toHaveLength(0)
+
+    // 6. Idempotent no-op when neither title nor body changes (no PATCH call)
+    const unchanged = makePrFetch({
+      state: 'open',
+      title: 'feat: existing title',
+      body: 'Existing description',
+      user: { login: 'harlan-zw' },
+      head: { repo: { full_name: 'Harlan-ZW/Pulld' } },
+      html_url: 'https://github.com/harlan-zw/pulld/pull/77',
+    })
+    const unchangedPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['@Harlan-ZW'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: unchanged.fetch,
+    })
+    const noopRes = await unchangedPub.publish({
+      type: 'update_pr',
+      prNumber: 77,
+      title: '  feat: existing title  ',
+      body: 'Existing description',
+    })
+    expect(noopRes).toEqual(ok({
+      type: 'update_pr',
+      prNumber: 77,
+      url: 'https://github.com/harlan-zw/pulld/pull/77',
+      updated: false,
+    }))
+    expect(unchanged.patches).toHaveLength(0)
+
+    // 7. Sends PATCH with only changed fields and scrubbed secrets
+    const editable = makePrFetch({
+      state: 'open',
+      title: 'wip changes',
+      body: 'Existing body',
+      user: { login: 'harlan-zw' },
+      head: { repo: { full_name: 'harlan-zw/pulld' } },
+      html_url: 'https://github.com/harlan-zw/pulld/pull/77',
+    })
+    const editPub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['update_pr'],
+      allowedTargetNumbers: [77],
+      allowedPrConformanceAuthors: ['@Harlan-ZW'],
+      token: 'ghs_test_token_1234567890123456',
+      fetch: editable.fetch,
+    })
+    const updatedRes = await editPub.publish({
+      type: 'update_pr',
+      prNumber: 77,
+      title: 'feat: add pr conformance',
+      body: 'Existing body',
+    })
+    expect(updatedRes).toEqual(ok({
+      type: 'update_pr',
+      prNumber: 77,
+      url: 'https://github.com/harlan-zw/pulld/pull/77',
+      updated: true,
+    }))
+    expect(editable.patches).toEqual([{ title: 'feat: add pr conformance' }])
+  })
+
+  it('includes [logs] footer link in canonical and legacy post_review comments when runUrl is set', async () => {
+    const postedBodies: string[] = []
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+      if (method === 'GET' && url.pathname.endsWith('/issues/78/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.pathname.endsWith('/issues/78/comments')) {
+        postedBodies.push(String(body?.body ?? ''))
+        return new Response(JSON.stringify({ id: 7801, html_url: 'https://github.com/harlan-zw/pulld/pull/78#issuecomment-7801' }), { status: 201 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/123456789'
+    const pub = createSafeOutputsPublisher({
+      repository: 'harlan-zw/pulld',
+      allowedOutputs: ['post_review'],
+      token: 'ghs_test_token_1234567890123456',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      backend: 'claude',
+      model: 'claude-sonnet-4-6',
+      runUrl,
+      commands: ['@pulld review', '@pulld repair'],
+      fetch: mockFetch,
+    })
+
+    await pub.publish({
+      type: 'post_review',
+      prNumber: 78,
+      event: 'COMMENT',
+      body: '',
+      comments: [],
+      findings: [],
+    })
+    expect(postedBodies[0]).toContain(`[logs](${runUrl})`)
+    expect(postedBodies[0]).toContain('`@pulld review`')
+
+    await pub.publish({
+      type: 'post_review',
+      prNumber: 78,
+      event: 'COMMENT',
+      body: 'Legacy review note.',
+      comments: [],
+    })
+    expect(postedBodies[1]).toContain(`[logs](${runUrl})`)
+    expect(postedBodies[1]).toContain('`@pulld review`')
+  })
 })

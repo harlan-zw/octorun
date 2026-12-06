@@ -112,6 +112,12 @@ export function scrubProposal(proposal: SafeOutputProposal, options: ScrubberOpt
         ...(proposal.questions !== undefined ? { questions: proposal.questions.map(cleanBody) } : {}),
         ...(proposal.plan !== undefined ? { plan: cleanBody(proposal.plan) } : {}),
       }
+    case 'update_pr':
+      return {
+        ...proposal,
+        ...(proposal.title !== undefined ? { title: clean(proposal.title) } : {}),
+        ...(proposal.body !== undefined ? { body: cleanBody(proposal.body) } : {}),
+      }
   }
 }
 

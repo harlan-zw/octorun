@@ -38,6 +38,12 @@ import {
 } from './github-auth.ts'
 import { parseGitHubCommand } from './github-commands.ts'
 import { detectCheckedControls, renderWorkingReviewComment } from './interactive-controls.ts'
+import {
+  checkPrConformance,
+  formatPrConformancePromptInstructions,
+  isPrConformanceAuthorAllowed,
+  loadRepoPrTemplate,
+} from './pr-conformance.ts'
 import { evaluateMergeRiskFloor } from './presets/merge-risk.ts'
 import { selectEffectiveModelTier } from './presets/policy.ts'
 import { assessPullRequest, detectImplementationDrift, hasAdvisoryFindingRisk, isBlockingFinding } from './presets/scoring.ts'
@@ -81,7 +87,7 @@ import {
   formatReviewFooter,
   formatTriageMarker,
 } from './review-format.ts'
-import { truncateOutput } from './scrubber.ts'
+import { redactSecrets, truncateOutput } from './scrubber.ts'
 import { buildStrippedSnapshot } from './snapshot.ts'
 import { err, isJsonValue, isPlainObject, ok } from './types.ts'
 
@@ -99,6 +105,11 @@ export interface VerifyRoundSummary {
   round: number
   passed: boolean
   outputTail: string
+}
+
+export interface AgentTraceEntry {
+  stream: string
+  summary: string
 }
 
 export interface VerifyExecutionInput {
@@ -702,7 +713,83 @@ function parseRelayClientFrame(raw: string): RelayToClientFrame | null {
   }
 }
 
-export function formatActionSummaryMarkdown(result: ActionRunResult): string {
+const MAX_AGENT_TRACE_ENTRIES = 100
+const MAX_AGENT_TRACE_BYTES = 12 * 1024
+const MAX_AGENT_TRACE_LINE_CHARS = 400
+
+function sanitizeHttpsRunUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl)
+    return undefined
+  const trimmed = rawUrl.trim()
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed.startsWith('https://') || /[\u0000-\u001F\u007F\s]/.test(trimmed))
+    return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  }
+  catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.length === 0 || parsed.username.length > 0 || parsed.password.length > 0)
+    return undefined
+  return trimmed
+}
+
+function cleanAgentTraceEntry(entry: AgentTraceEntry, privateDetails?: readonly string[]): AgentTraceEntry {
+  const stream = entry.stream.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '') || 'log'
+  const scrubbed = redactSecrets(
+    entry.summary,
+    privateDetails ? { privateDetails } : {},
+  )
+  const summary = scrubbed
+    // eslint-disable-next-line no-control-regex
+    .replaceAll(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .replaceAll(/[\r\n]+/g, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .replaceAll('```', '\'\'\'')
+    .trim()
+    .slice(0, MAX_AGENT_TRACE_LINE_CHARS)
+  return { stream, summary }
+}
+
+function renderAgentTraceDetails(
+  trace: readonly AgentTraceEntry[],
+  privateDetails?: readonly string[],
+): string | undefined {
+  if (trace.length === 0)
+    return undefined
+  const maxHeaderBytes = Buffer.byteLength('<details><summary>Agent trace (100 steps)</summary>\n\n````text\n', 'utf8')
+  const footer = '\n````\n</details>'
+  const footerBytes = Buffer.byteLength(footer, 'utf8')
+  const budget = MAX_AGENT_TRACE_BYTES - maxHeaderBytes - footerBytes
+
+  const lines: string[] = []
+  let usedBytes = 0
+  for (const rawEntry of trace) {
+    if (lines.length >= MAX_AGENT_TRACE_ENTRIES)
+      break
+    const cleaned = cleanAgentTraceEntry(rawEntry, privateDetails)
+    if (cleaned.summary.length === 0)
+      continue
+    const line = `[${cleaned.stream}] ${cleaned.summary}`
+    const lineBytes = Buffer.byteLength(lines.length === 0 ? line : `\n${line}`, 'utf8')
+    if (usedBytes + lineBytes > budget)
+      break
+    lines.push(line)
+    usedBytes += lineBytes
+  }
+
+  if (lines.length === 0)
+    return undefined
+  const stepLabel = lines.length === 1 ? '1 step' : `${lines.length} steps`
+  return `<details><summary>Agent trace (${stepLabel})</summary>\n\n\`\`\`\`text\n${lines.join('\n')}${footer}`
+}
+
+export function formatActionSummaryMarkdown(
+  result: ActionRunResult,
+  trace?: readonly AgentTraceEntry[],
+): string {
   const lines: string[] = [
     '## Pulld Run Summary',
     '',
@@ -760,19 +847,29 @@ export function formatActionSummaryMarkdown(result: ActionRunResult): string {
           lines.push(`- Issue triage on #${item.issueNumber} (${item.updated ? 'updated' : 'created'}${labelsPart})${item.url ? `: ${item.url}` : ''}`)
           break
         }
+        case 'update_pr':
+          lines.push(`- PR #${item.prNumber} metadata (${item.updated ? 'updated' : 'unchanged'})${item.url ? `: ${item.url}` : ''}`)
+          break
       }
     }
   }
   if (result.message)
     lines.push('', result.message)
+  const traceBlock = trace && trace.length > 0 ? renderAgentTraceDetails(trace) : undefined
+  if (traceBlock)
+    lines.push('', traceBlock)
   lines.push('')
   return lines.join('\n')
 }
 
-async function writeSummaryIfConfigured(summaryPath: string | undefined, result: ActionRunResult): Promise<void> {
+async function writeSummaryIfConfigured(
+  summaryPath: string | undefined,
+  result: ActionRunResult,
+  trace?: readonly AgentTraceEntry[],
+): Promise<void> {
   if (!summaryPath || summaryPath.trim().length === 0)
     return
-  await appendFile(summaryPath, formatActionSummaryMarkdown(result), 'utf8').catch(() => {
+  await appendFile(summaryPath, formatActionSummaryMarkdown(result, trace), 'utf8').catch(() => {
     // Summary file writes are informational and must not fail the action.
   })
 }
@@ -2399,8 +2496,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   }
 
   // PR pre-flight deterministic merge risk floor and modelTier routing.
+  const safeRunUrl = sanitizeHttpsRunUrl(options.runUrl)
   let mergeRiskFloor: MergeRiskFloorResult | undefined
   let effectiveModelTier: ModelTier | undefined
+  let allowedPrConformanceAuthors: readonly string[] | undefined
+  const agentTrace: AgentTraceEntry[] = []
+  let agentTraceBytes = 0
   const isPrPreFlight = trigger === 'pr_review'
     || (effectivePrNumber !== undefined && (normalizedEventName === 'pull_request' || normalizedEventName === 'pull_request_target'))
   if (isPrPreFlight) {
@@ -2446,6 +2547,99 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           isExternalFork: trustTier === 'untrusted',
           isTrivial: mergeRiskFloor.isProseOnly || mergeRiskFloor.prodFiles === 0,
         })
+      }
+    }
+  }
+
+  // Owner-only PR conformance pre-flight: enable `update_pr` only when trusted, configured, author-allowed, and non-conforming.
+  if (trigger === 'pr_review' && trustTier === 'trusted' && effectivePrNumber !== undefined && repoConfig.prConformance) {
+    const payloadPrUser = githubObject(payloadPr?.user)
+    let prAuthor = typeof payloadPrUser?.login === 'string' && payloadPrUser.login.trim().length > 0
+      ? payloadPrUser.login.trim()
+      : undefined
+    let prTitle = typeof payloadPr?.title === 'string'
+      ? payloadPr.title
+      : typeof effectiveContextJson?.prTitle === 'string'
+        ? effectiveContextJson.prTitle
+        : undefined
+    let prBody = typeof payloadPr?.body === 'string'
+      ? payloadPr.body
+      : payloadPr?.body === null
+        ? ''
+        : typeof effectiveContextJson?.prBody === 'string'
+          ? effectiveContextJson.prBody
+          : undefined
+    const payloadHeadRepo = githubObject(githubObject(payloadPr?.head)?.repo)
+    const payloadHeadFullName = typeof payloadHeadRepo?.full_name === 'string' ? payloadHeadRepo.full_name.trim() : ''
+    let isForkPr = payloadHeadFullName.length > 0 && payloadHeadFullName.toLowerCase() !== options.repository.toLowerCase()
+
+    if (!isForkPr && hasGitHubAuth && (prAuthor === undefined || prTitle === undefined || prBody === undefined)) {
+      const prMetaRes = await githubRest('read', `${repoPath}/pulls/${effectivePrNumber}`)
+      if (prMetaRes._tag === 'Ok') {
+        const fetchedPr = githubObject(prMetaRes.value.data)
+        if (fetchedPr) {
+          const fetchedHeadRepo = githubObject(githubObject(fetchedPr.head)?.repo)
+          const fetchedHeadFullName = typeof fetchedHeadRepo?.full_name === 'string' ? fetchedHeadRepo.full_name.trim() : ''
+          if (fetchedHeadFullName && fetchedHeadFullName.toLowerCase() !== options.repository.toLowerCase())
+            isForkPr = true
+          if (prAuthor === undefined) {
+            const fetchedUser = githubObject(fetchedPr.user)
+            if (typeof fetchedUser?.login === 'string' && fetchedUser.login.trim().length > 0)
+              prAuthor = fetchedUser.login.trim()
+          }
+          if (prTitle === undefined && typeof fetchedPr.title === 'string')
+            prTitle = fetchedPr.title
+          if (prBody === undefined) {
+            if (typeof fetchedPr.body === 'string')
+              prBody = fetchedPr.body
+            else if (fetchedPr.body === null)
+              prBody = ''
+          }
+        }
+      }
+      else {
+        log(`[pulld] system: Warning: failed to fetch PR #${effectivePrNumber} metadata for conformance check: ${prMetaRes.error.message}`)
+      }
+    }
+
+    if (!isForkPr && prTitle !== undefined && isPrConformanceAuthorAllowed(prAuthor, parsedRepo.value.owner, repoConfig.prConformance)) {
+      const resolvedPrBody = prBody ?? ''
+      const templateText = options.workspaceDir
+        ? await loadRepoPrTemplate(options.workspaceDir, options.baseRef)
+        : null
+      const conformance = checkPrConformance({
+        title: prTitle,
+        body: resolvedPrBody,
+        templateText,
+      })
+      if (!conformance.conforms) {
+        if (!allowedOutputs.includes('update_pr'))
+          allowedOutputs = [...allowedOutputs, 'update_pr']
+        allowedPrConformanceAuthors = repoConfig.prConformance === true
+          ? [parsedRepo.value.owner]
+          : (repoConfig.prConformance.authors && repoConfig.prConformance.authors.length > 0
+              ? repoConfig.prConformance.authors
+              : [parsedRepo.value.owner])
+        effectiveContextJson = {
+          ...(effectiveContextJson ?? {}),
+          prConformance: {
+            violations: conformance.violations.map(violation => ({
+              field: violation.field,
+              code: violation.code,
+              message: violation.message,
+            })),
+            currentTitle: prTitle,
+            currentBody: resolvedPrBody,
+          },
+        }
+        effectivePrompt = `${effectivePrompt.trimEnd()}\n\n${formatPrConformancePromptInstructions({
+          prNumber: effectivePrNumber,
+          title: prTitle,
+          body: resolvedPrBody,
+          violations: conformance.violations,
+          template: conformance.effectiveTemplate,
+        })}`
+        log(`[pulld] system: PR #${effectivePrNumber} failed ${conformance.violations.length} PR conformance check(s); enabling update_pr.`)
       }
     }
   }
@@ -2556,7 +2750,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
           name: 'pulld / review',
           head_sha: options.headSha,
           status: 'in_progress',
-          ...(options.runUrl ? { details_url: options.runUrl } : {}),
+          ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
           output: {
             title: 'Reviewing pull request',
             summary: 'Pulld is reviewing this pull request.',
@@ -2595,14 +2789,19 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
   const completeCheckRun = async (conclusion: 'success' | 'neutral', title: string, summary: string): Promise<void> => {
     if (checkRunId === undefined || !derivedAppAuth)
       return
+    const traceText = renderAgentTraceDetails(agentTrace, options.privateDetails)
     const patched = await githubRest('check', `${repoPath}/check-runs/${checkRunId}`, {
       method: 'PATCH',
       body: {
         status: 'completed',
         conclusion,
         completed_at: new Date().toISOString(),
-        ...(options.runUrl ? { details_url: options.runUrl } : {}),
-        output: { title, summary },
+        ...(safeRunUrl ? { details_url: safeRunUrl } : {}),
+        output: {
+          title,
+          summary,
+          ...(traceText ? { text: traceText } : {}),
+        },
       },
     })
     if (patched._tag === 'Err')
@@ -2748,7 +2947,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       shouldFail: false,
     }
     log(`[pulld] system: ${neutral.message}`)
-    await writeSummaryIfConfigured(options.summaryPath, neutral)
+    await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
     return ok(neutral)
   }
 
@@ -2781,6 +2980,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     : isPlainObject(registerJson) && isPlainObject(registerJson.job) && typeof registerJson.job.id === 'string'
       ? registerJson.job.id
       : jobId
+  log(`[pulld] system: Dispatched job ${effectiveJobId} (${trigger}, ${trustTier}); streaming events...`)
 
   // 4. Stream job events over WebSocket with afterSeq reconnect + warm in-runner verify loop.
   const createWs = options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as ActionWebSocket)
@@ -2823,10 +3023,25 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         log(`[pulld] system: Claimed by daemon ${event.daemonId} using ${event.backend}${event.model ? ` (${event.model})` : ''}.`)
         break
 
-      case 'agent.log':
+      case 'agent.log': {
         claimed = true
-        log(`[pulld] ${event.stream}: ${event.summary}`)
+        const scrubbedSummary = redactSecrets(
+          event.summary,
+          options.privateDetails ? { privateDetails: options.privateDetails } : {},
+        )
+        if (agentTrace.length < MAX_AGENT_TRACE_ENTRIES) {
+          const cleaned = cleanAgentTraceEntry({ stream: event.stream, summary: scrubbedSummary })
+          if (cleaned.summary.length > 0) {
+            const entryBytes = Buffer.byteLength(`[${cleaned.stream}] ${cleaned.summary}\n`, 'utf8')
+            if (agentTraceBytes + entryBytes <= MAX_AGENT_TRACE_BYTES - 128) {
+              agentTrace.push(cleaned)
+              agentTraceBytes += entryBytes
+            }
+          }
+        }
+        log(`[pulld] ${event.stream}: ${scrubbedSummary}`)
         break
+      }
 
       case 'job.proposal': {
         claimed = true
@@ -3087,7 +3302,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       shouldFail: false,
     }
     log(`[pulld] system: ${neutral.message}`)
-    await writeSummaryIfConfigured(options.summaryPath, neutral)
+    await writeSummaryIfConfigured(options.summaryPath, neutral, agentTrace)
     return ok(neutral)
   }
 
@@ -3145,7 +3360,12 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       repoConfig,
     })
 
-    const mainProposals = finalProposals.filter(proposal => proposal.type !== 'enable_auto_merge')
+    const mainProposals = finalProposals.filter(
+      proposal => proposal.type !== 'enable_auto_merge' && proposal.type !== 'update_pr',
+    )
+    const updatePrProposals = finalProposals.filter(
+      (proposal): proposal is Extract<SafeOutputProposal, { type: 'update_pr' }> => proposal.type === 'update_pr',
+    )
     const autoMergeProposals = finalProposals.filter(
       (proposal): proposal is Extract<SafeOutputProposal, { type: 'enable_auto_merge' }> => proposal.type === 'enable_auto_merge',
     )
@@ -3161,11 +3381,13 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         ...(options.privateDetails ? { privateDetails: options.privateDetails } : {}),
         ...(stateKey ? { allowedStateKey: stateKey } : {}),
         ...(allowedTargetNumbers !== undefined ? { allowedTargetNumbers } : {}),
+        ...(allowedPrConformanceAuthors ? { allowedPrConformanceAuthors } : {}),
         ...(options.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
         ...(options.baseRef ? { baseRef: options.baseRef } : {}),
         headSha: options.headSha,
         ...(backend ? { backend } : {}),
         ...(model ? { model } : {}),
+        ...(safeRunUrl ? { runUrl: safeRunUrl } : {}),
         ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
         inlineFollowUps: effectiveInlineFollowUps,
         allowPushToPrBranch: effectiveAllowPushToPrBranch,
@@ -3182,6 +3404,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
       })
 
     if (mainProposals.length > 0) {
+      log(`[pulld] system: Publishing ${mainProposals.length} safe output(s)...`)
       const mainPublisher = buildPublisher({
         ...(governance.riskFlag ? { riskFlag: governance.riskFlag } : {}),
       })
@@ -3191,6 +3414,23 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
         return publishRes
       }
       published.push(...publishRes.value)
+    }
+
+    // Publish owner-only PR conformance metadata updates separately after main proposals so a failed
+    // PR update never clobbers the posted review comment.
+    if (updatePrProposals.length > 0) {
+      const updatePrPublisher = buildPublisher()
+      for (const updatePrProposal of updatePrProposals) {
+        const updatePrRes = await updatePrPublisher.publish(updatePrProposal, options.signal)
+        if (updatePrRes._tag === 'Err') {
+          log(`[pulld] system: Warning: update_pr failed (non-fatal): ${updatePrRes.error.message}`)
+        }
+        else {
+          published.push(updatePrRes.value)
+          if (updatePrRes.value.type === 'update_pr' && updatePrRes.value.updated)
+            log(`[pulld] system: Updated PR #${updatePrRes.value.prNumber} to match repository PR conventions.`)
+        }
+      }
     }
 
     // Run gated enable_auto_merge only after main proposals succeed so failed review publishes never auto-merge,
@@ -3263,7 +3503,7 @@ export async function runAction(options: RunActionOptions): Promise<Result<Actio
     shouldFail: finalStatus === 'failed',
   }
 
-  await writeSummaryIfConfigured(options.summaryPath, result)
+  await writeSummaryIfConfigured(options.summaryPath, result, agentTrace)
   return ok(result)
 }
 

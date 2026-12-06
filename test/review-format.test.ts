@@ -98,6 +98,26 @@ describe('review-format helpers', () => {
       commands: ['  ', '`@pulld review`'],
       includeMergeNote: false,
     })).toBe('<sub>pulld automated review · `@pulld review`</sub>')
+    expect(formatReviewFooter({
+      backend: 'claude',
+      model: 'claude-sonnet-4-6',
+      runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/123456789',
+      commands: ['@pulld review'],
+    })).toBe(
+      '<sub>pulld automated review · `claude` · `claude-sonnet-4-6` · [logs](https://github.com/harlan-zw/pulld/actions/runs/123456789) · `@pulld review` · a person merges</sub>',
+    )
+    for (const badRunUrl of [
+      'http://github.com/harlan-zw/pulld/actions/runs/1',
+      'javascript:alert(1)',
+      'https://github.com/harlan-zw/pulld/actions/runs/1 (evil)',
+      'https://github.com/harlan-zw/pulld/actions/runs/1[bad]',
+      'https://github.com/harlan-zw/pulld/actions/runs/1\nnewline',
+      'https://user:pass@github.com/harlan-zw/pulld/actions/runs/1',
+    ]) {
+      expect(formatReviewFooter({ backend: 'claude', runUrl: badRunUrl }), badRunUrl).toBe(
+        '<sub>pulld automated review · `claude` · a person merges</sub>',
+      )
+    }
   })
 
   it('extracts reviewed SHA and concise plain status headline from overview comments', () => {
@@ -155,6 +175,21 @@ describe('renderCanonicalReviewComment', () => {
     expect(rendered).not.toContain('<details>')
     expect(rendered).not.toMatch(/\bV\d+\b/)
     assertNoForbiddenDashes(rendered)
+
+    const withRunUrl = renderCanonicalReviewComment({
+      repository: REPO,
+      headSha: SHA,
+      baseRef: 'main',
+      prNumber: 47,
+      findings: [],
+      backend: 'claude',
+      model: 'claude-opus-5-5',
+      runUrl: 'https://github.com/harlan-zw/pulld/actions/runs/987654',
+    })
+    expect(withRunUrl).toContain(
+      '<sub>pulld automated review · `claude` · `claude-opus-5-5` · [logs](https://github.com/harlan-zw/pulld/actions/runs/987654) · a person merges</sub>',
+    )
+    assertNoForbiddenDashes(withRunUrl)
   })
 
   it('renders Ready with grouped non-advisory follow-ups and hides low or < 60% notes', () => {

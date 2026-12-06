@@ -58,13 +58,17 @@ export interface SafePublisherOptions {
   privateDetails?: readonly string[]
   /** Required when publishing `upsert_issue`: binds the job to one normalized stateKey. */
   allowedStateKey?: string
-  /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, enable_auto_merge, and triage_issue proposals. */
+  /** Optional target PR/issue numbers permitted for comment, post_review, reply_review_comment, set_labels, enable_auto_merge, triage_issue, and update_pr proposals. */
   allowedTargetNumbers?: readonly number[]
   workspaceDir?: string
   baseRef?: string
   headSha?: string
   backend?: string
   model?: string
+  /** Optional HTTPS GitHub Actions run URL linked in review comment footers. */
+  runUrl?: string
+  /** Allowed GitHub author logins for `update_pr` PR conformance edits (required when publishing `update_pr`). */
+  allowedPrConformanceAuthors?: readonly string[]
   idempotencyKey?: string
   jobId?: string
   /** Whether post_review is allowed to emit event: 'APPROVE' (default false; clamped to COMMENT). */
@@ -105,6 +109,7 @@ export type PublishedOutput
     | { type: 'propose_patch', branch: string, prNumber: number, url?: string, created: boolean, draft: boolean, pushedToPrBranch?: boolean }
     | { type: 'enable_auto_merge', prNumber: number, mergeMethod: 'SQUASH' | 'MERGE' | 'REBASE', enabled: boolean }
     | { type: 'triage_issue', issueNumber: number, commentId: number, url?: string, updated: boolean, labels: string[] }
+    | { type: 'update_pr', prNumber: number, url?: string, updated: boolean }
 
 export interface SafeOutputsPublisher {
   publish: (proposal: SafeOutputProposal, signal?: AbortSignal) => Promise<Result<PublishedOutput, TaskFailure>>
@@ -432,6 +437,12 @@ export function validateProposalPolicy(
         message: `triage_issue target #${proposal.issueNumber} is not permitted for this job.`,
       })
     }
+    if (proposal.type === 'update_pr' && !options.allowedTargetNumbers.includes(proposal.prNumber)) {
+      return err({
+        _tag: 'Authorization',
+        message: `update_pr target #${proposal.prNumber} is not permitted for this job.`,
+      })
+    }
   }
 
   return ok(undefined)
@@ -568,6 +579,7 @@ function applyFooterCommands(
   options: {
     backend?: string
     model?: string
+    runUrl?: string
     disclosure?: string
     commands?: readonly string[]
   },
@@ -577,11 +589,13 @@ function applyFooterCommands(
   const baseFooter = formatReviewFooter({
     ...(options.backend ? { backend: options.backend } : {}),
     ...(options.model ? { model: options.model } : {}),
+    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.disclosure ? { disclosure: options.disclosure } : {}),
   })
   const footerWithCommands = formatReviewFooter({
     ...(options.backend ? { backend: options.backend } : {}),
     ...(options.model ? { model: options.model } : {}),
+    ...(options.runUrl ? { runUrl: options.runUrl } : {}),
     ...(options.disclosure ? { disclosure: options.disclosure } : {}),
     commands: options.commands,
   })
@@ -1003,6 +1017,7 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               ...(scrubbed.body.trim() ? { summaryNote: scrubbed.body.trim() } : {}),
               ...(options.backend ? { backend: options.backend } : {}),
               ...(options.model ? { model: options.model } : {}),
+              ...(options.runUrl ? { runUrl: options.runUrl } : {}),
               ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
               ...(previousFixedSummaries ? { previousFixedSummaries } : {}),
               showControls: options.showControls ?? true,
@@ -1017,11 +1032,13 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
               comments: scrubbed.comments,
               ...(options.backend ? { backend: options.backend } : {}),
               ...(options.model ? { model: options.model } : {}),
+              ...(options.runUrl ? { runUrl: options.runUrl } : {}),
               ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
             })
         const overviewBody = applyFooterCommands(renderedOverviewBody, {
           ...(options.backend ? { backend: options.backend } : {}),
           ...(options.model ? { model: options.model } : {}),
+          ...(options.runUrl ? { runUrl: options.runUrl } : {}),
           ...(options.identity?.disclosure ? { disclosure: options.identity.disclosure } : {}),
           ...(options.commands ? { commands: options.commands } : {}),
         })
@@ -1648,6 +1665,90 @@ export function createSafeOutputsPublisher(options: SafePublisherOptions): SafeO
           ...(url ? { url } : {}),
           updated,
           labels,
+        })
+      }
+
+      case 'update_pr': {
+        const allowedAuthors = (options.allowedPrConformanceAuthors ?? [])
+          .map(author => author.trim().replace(/^@+/, '').toLowerCase())
+          .filter(author => author.length > 0)
+        if (allowedAuthors.length === 0) {
+          return err({
+            _tag: 'Authorization',
+            message: 'update_pr requires allowedPrConformanceAuthors to be configured for this job.',
+          })
+        }
+
+        const prRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}`, { signal })
+        if (prRes._tag === 'Err')
+          return prRes
+        const prObj = githubObject(prRes.value.data)
+        if (!prObj) {
+          return err({
+            _tag: 'Permanent',
+            message: `GitHub returned an invalid pull request payload for PR #${scrubbed.prNumber}.`,
+          })
+        }
+        if (prObj.state !== 'open') {
+          return err({
+            _tag: 'Permanent',
+            message: `Cannot update PR #${scrubbed.prNumber}: pull request is not open.`,
+          })
+        }
+        const headObj = githubObject(prObj.head)
+        const headRepoObj = githubObject(headObj?.repo)
+        const headRepoFullName = typeof headRepoObj?.full_name === 'string' ? headRepoObj.full_name.trim() : ''
+        if (!headRepoFullName || headRepoFullName.toLowerCase() !== options.repository.toLowerCase()) {
+          return err({
+            _tag: 'Authorization',
+            message: `Cannot update PR #${scrubbed.prNumber}: fork pull requests are not eligible.`,
+          })
+        }
+        const userObj = githubObject(prObj.user)
+        const rawAuthor = typeof userObj?.login === 'string' ? userObj.login.trim() : ''
+        const prAuthorLogin = rawAuthor.replace(/^@+/, '').toLowerCase()
+        if (!prAuthorLogin || !allowedAuthors.includes(prAuthorLogin)) {
+          return err({
+            _tag: 'Authorization',
+            message: `Cannot update PR #${scrubbed.prNumber}: author "${rawAuthor || 'unknown'}" is not in allowedPrConformanceAuthors.`,
+          })
+        }
+
+        const currentTitle = typeof prObj.title === 'string' ? prObj.title : ''
+        const currentBody = typeof prObj.body === 'string' ? prObj.body : ''
+        const nextTitle = scrubbed.title !== undefined ? scrubbed.title.trim() : undefined
+        const nextBody = scrubbed.body
+
+        const patchPayload: { title?: string, body?: string } = {}
+        if (nextTitle !== undefined && nextTitle.length > 0 && nextTitle !== currentTitle)
+          patchPayload.title = nextTitle
+        if (nextBody !== undefined && nextBody !== currentBody)
+          patchPayload.body = nextBody
+
+        const prUrl = typeof prObj.html_url === 'string' ? prObj.html_url : undefined
+        if (patchPayload.title === undefined && patchPayload.body === undefined) {
+          return ok({
+            type: 'update_pr',
+            prNumber: scrubbed.prNumber,
+            ...(prUrl ? { url: prUrl } : {}),
+            updated: false,
+          })
+        }
+
+        const updatedRes = await githubRequest('review', `${repoPath}/pulls/${scrubbed.prNumber}`, {
+          method: 'PATCH',
+          body: patchPayload,
+          signal,
+        })
+        if (updatedRes._tag === 'Err')
+          return updatedRes
+        const updatedObj = githubObject(updatedRes.value.data)
+        const finalUrl = typeof updatedObj?.html_url === 'string' ? updatedObj.html_url : prUrl
+        return ok({
+          type: 'update_pr',
+          prNumber: scrubbed.prNumber,
+          ...(finalUrl ? { url: finalUrl } : {}),
+          updated: true,
         })
       }
 

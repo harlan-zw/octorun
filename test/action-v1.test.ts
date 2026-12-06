@@ -3340,4 +3340,313 @@ describe('pulld action v1', () => {
       expect(patch.body).toContain('Implements issue #88.')
     }
   })
+
+  it('enables owner-only prConformance + update_pr for non-conforming owner PRs and skips non-owners and conforming PRs', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-conformance-ws-'))
+    tempDirs.push(wsDir)
+    await writeFile(join(wsDir, '.pulld.yaml'), 'preset: balanced\nprConformance: true\n', 'utf8')
+    const headSha = 'abcdef1234567890abcdef1234567890abcdef12'
+
+    const conformingBody = [
+      '### 🔗 Linked issue',
+      '',
+      'None',
+      '',
+      '### ❓ Type of change',
+      '',
+      '- [x] 🐞 Bug fix',
+      '',
+      '### 📚 Description',
+      '',
+      'Fixes token validation when headers contain whitespace.',
+    ].join('\n')
+
+    const runScenario = async (scenario: {
+      prNumber: number
+      author: string
+      title: string
+      body: string
+      patchStatus?: number
+      proposals: SafeOutputProposal[]
+    }) => {
+      let submittedJob: Record<string, unknown> | null = null
+      const prPatches: Array<Record<string, unknown>> = []
+      const patchedComments: string[] = []
+      const logs: string[] = []
+
+      const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const method = init?.method ?? 'GET'
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined
+        if (url === 'https://api.github.com/user')
+          return new Response('{}', { status: 403 })
+        if (method === 'GET' && url.includes(`/pulls/${scenario.prNumber}/files`))
+          return new Response(JSON.stringify([{ filename: 'src/util.ts', status: 'modified', additions: 4, deletions: 1 }]), { status: 200 })
+        if (method === 'GET' && url.endsWith(`/pulls/${scenario.prNumber}`)) {
+          return new Response(JSON.stringify({
+            number: scenario.prNumber,
+            state: 'open',
+            title: scenario.title,
+            body: scenario.body,
+            user: { login: scenario.author },
+            head: { repo: { full_name: 'harlan-zw/pulld' } },
+            html_url: `https://github.com/harlan-zw/pulld/pull/${scenario.prNumber}`,
+          }), { status: 200 })
+        }
+        if (method === 'PATCH' && url.endsWith(`/pulls/${scenario.prNumber}`)) {
+          prPatches.push(body ?? {})
+          const status = scenario.patchStatus ?? 200
+          return new Response(
+            JSON.stringify({ html_url: `https://github.com/harlan-zw/pulld/pull/${scenario.prNumber}`, ...(body ?? {}) }),
+            { status },
+          )
+        }
+        if (method === 'GET' && url.includes(`/issues/${scenario.prNumber}/comments`))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.includes(`/issues/${scenario.prNumber}/comments`))
+          return new Response(JSON.stringify({ id: 9101, html_url: `https://github.com/harlan-zw/pulld/pull/${scenario.prNumber}#issuecomment-9101` }), { status: 201 })
+        if (method === 'PATCH' && url.includes('/issues/comments/9101')) {
+          patchedComments.push(String(body?.body ?? ''))
+          return new Response(JSON.stringify({ id: 9101, html_url: `https://github.com/harlan-zw/pulld/pull/${scenario.prNumber}#issuecomment-9101` }), { status: 200 })
+        }
+        if (method === 'GET' && url.includes(`/pulls/${scenario.prNumber}/comments`))
+          return new Response(JSON.stringify([]), { status: 200 })
+        if (method === 'POST' && url.endsWith('/graphql'))
+          return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+        if (url === 'https://relay.pulld.dev/v1/jobs' && method === 'POST') {
+          submittedJob = body ?? null
+          return new Response(JSON.stringify({ id: String(body?.id ?? 'job-conf'), state: 'queued' }), { status: 201 })
+        }
+        return new Response('{}', { status: 404 })
+      }) as unknown as typeof globalThis.fetch
+
+      const res = await runAction({
+        relayUrl: 'https://relay.pulld.dev',
+        repository: 'harlan-zw/pulld',
+        headSha,
+        eventName: 'pull_request',
+        eventPayload: {
+          action: 'opened',
+          pull_request: {
+            number: scenario.prNumber,
+            title: scenario.title,
+            body: scenario.body,
+            user: { login: scenario.author },
+            head: { repo: { full_name: 'harlan-zw/pulld' } },
+          },
+        },
+        workspaceDir: wsDir,
+        skipSnapshot: true,
+        githubToken: 'ghs_test_token',
+        relayToken: 'static-client-token',
+        fetch: fetchFn,
+        onLog: line => logs.push(line),
+        createWebSocket: (url) => {
+          const sock = new MockActionSocket(url)
+          queueMicrotask(() => {
+            sock.open()
+            const jobId = new URL(url).searchParams.get('jobId') ?? 'job-conf'
+            let seq = 1
+            for (const proposal of scenario.proposals)
+              sock.receive({ _tag: 'RelayEvent', event: { seq: seq++, ts: seq, jobId, type: 'job.proposal', round: 1, proposal } })
+            sock.receive({ _tag: 'RelayEvent', event: { seq: seq++, ts: seq, jobId, type: 'job.completed', status: 'succeeded' } })
+          })
+          return sock
+        },
+      })
+      return { res, submittedJob: submittedJob as Record<string, unknown> | null, prPatches, patchedComments, logs }
+    }
+
+    // 1. Owner-authored non-conforming PR enables update_pr, injects instructions, and updates PR cleanly
+    const ownerNonConforming = await runScenario({
+      prNumber: 91,
+      author: 'harlan-zw',
+      title: 'quick wip fix.',
+      body: 'wip',
+      proposals: [
+        { type: 'post_review', prNumber: 91, event: 'COMMENT', body: '', comments: [], findings: [] },
+        { type: 'update_pr', prNumber: 91, title: 'fix: handle empty header value', body: conformingBody },
+      ],
+    })
+    expect(ownerNonConforming.res._tag).toBe('Ok')
+    expect(ownerNonConforming.submittedJob?.allowedOutputs).toContain('update_pr')
+    expect(String(ownerNonConforming.submittedJob?.prompt ?? '')).toContain('Pull Request Conformance Fix')
+    expect(ownerNonConforming.prPatches).toEqual([
+      { title: 'fix: handle empty header value', body: conformingBody },
+    ])
+    expect(ownerNonConforming.logs.some(line => line.includes('[pulld] system: Updated PR #91 to match repository PR conventions.'))).toBe(true)
+    if (ownerNonConforming.res._tag === 'Ok')
+      expect(ownerNonConforming.res.value.published.map(p => p.type)).toEqual(['post_review', 'update_pr'])
+
+    // 2. Non-fatal update_pr failure preserves posted review comment without Error overwrite
+    const failedPatch = await runScenario({
+      prNumber: 92,
+      author: 'harlan-zw',
+      title: 'quick wip fix.',
+      body: 'wip',
+      patchStatus: 403,
+      proposals: [
+        { type: 'post_review', prNumber: 92, event: 'COMMENT', body: '', comments: [], findings: [] },
+        { type: 'update_pr', prNumber: 92, title: 'fix: handle empty header value' },
+      ],
+    })
+    expect(failedPatch.res._tag).toBe('Ok')
+    if (failedPatch.res._tag === 'Ok') {
+      expect(failedPatch.res.value.status).toBe('succeeded')
+      expect(failedPatch.res.value.shouldFail).toBe(false)
+      expect(failedPatch.res.value.published.map(p => p.type)).toEqual(['post_review'])
+    }
+    expect(failedPatch.logs.some(line => line.includes('update_pr failed (non-fatal)'))).toBe(true)
+
+    // 3. Non-owner PR does NOT enable update_pr even when non-conforming
+    const nonOwner = await runScenario({
+      prNumber: 93,
+      author: 'other-contributor',
+      title: 'quick wip fix.',
+      body: 'wip',
+      proposals: [
+        { type: 'post_review', prNumber: 93, event: 'COMMENT', body: '', comments: [], findings: [] },
+      ],
+    })
+    expect(nonOwner.res._tag).toBe('Ok')
+    expect(nonOwner.submittedJob?.allowedOutputs).not.toContain('update_pr')
+    expect(String(nonOwner.submittedJob?.prompt ?? '')).not.toContain('Pull Request Conformance Fix')
+    expect(nonOwner.prPatches).toHaveLength(0)
+
+    // 4. Conforming owner PR does NOT enable update_pr
+    const ownerConforming = await runScenario({
+      prNumber: 94,
+      author: 'harlan-zw',
+      title: 'fix: validate auth header whitespace',
+      body: conformingBody,
+      proposals: [
+        { type: 'post_review', prNumber: 94, event: 'COMMENT', body: '', comments: [], findings: [] },
+      ],
+    })
+    expect(ownerConforming.res._tag).toBe('Ok')
+    expect(ownerConforming.submittedJob?.allowedOutputs).not.toContain('update_pr')
+    expect(String(ownerConforming.submittedJob?.prompt ?? '')).not.toContain('Pull Request Conformance Fix')
+    expect(ownerConforming.prPatches).toHaveLength(0)
+  })
+
+  it('writes details_url and scrubbed collapsible Agent trace to Check Run output.text, step summary, and review footer', async () => {
+    const wsDir = await mkdtemp(join(tmpdir(), 'pulld-trace-ws-'))
+    tempDirs.push(wsDir)
+    const summaryPath = join(wsDir, 'STEP_SUMMARY.md')
+    const runUrl = 'https://github.com/harlan-zw/pulld/actions/runs/987654321'
+    const checkRunRequests: Array<{ method: string, path: string, body: Record<string, unknown> }> = []
+    const postedReviewBodies: string[] = []
+
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {}
+      if (url.includes('/check-runs')) {
+        checkRunRequests.push({ method, path: new URL(url).pathname, body })
+        return new Response(JSON.stringify({ id: 9501 }), { status: method === 'POST' ? 201 : 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/95/files'))
+        return new Response(JSON.stringify([{ filename: 'src/action.ts', status: 'modified', additions: 5, deletions: 1 }]), { status: 200 })
+      if (method === 'GET' && url.includes('/issues/95/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.includes('/issues/95/comments')) {
+        postedReviewBodies.push(String(body.body ?? ''))
+        return new Response(JSON.stringify({ id: 9502, html_url: 'https://github.com/harlan-zw/pulld/pull/95#issuecomment-9502' }), { status: 201 })
+      }
+      if (method === 'PATCH' && url.includes('/issues/comments/9502')) {
+        postedReviewBodies.push(String(body.body ?? ''))
+        return new Response(JSON.stringify({ id: 9502, html_url: 'https://github.com/harlan-zw/pulld/pull/95#issuecomment-9502' }), { status: 200 })
+      }
+      if (method === 'GET' && url.includes('/pulls/95/comments'))
+        return new Response(JSON.stringify([]), { status: 200 })
+      if (method === 'POST' && url.endsWith('/graphql'))
+        return new Response(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }), { status: 200 })
+      if (method === 'POST' && url.endsWith('/v1/jobs'))
+        return new Response(JSON.stringify({ id: String(body.id ?? 'job-trace') }), { status: 201 })
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof globalThis.fetch
+
+    const mockAppAuth = {
+      appId: 42,
+      token: vi.fn(async () => ok({ token: 'ghs_app_token', expiresAt: new Date(Date.now() + 3600_000).toISOString(), installationId: 1 })),
+      identity: vi.fn(async () => ok({ id: 42, slug: 'pulld-bot' })),
+      invalidate: vi.fn(),
+    }
+
+    const res = await runAction({
+      relayUrl: 'https://relay.pulld.dev',
+      repository: 'harlan-zw/pulld',
+      headSha: 'abcdef1234567890abcdef1234567890abcdef12',
+      eventName: 'pull_request',
+      eventPayload: {
+        action: 'opened',
+        pull_request: { number: 95, title: 'feat: trace check run', body: 'Adds trace.' },
+      },
+      runUrl,
+      privateDetails: ['/home/secret-host'],
+      skipSnapshot: true,
+      relayToken: 'static-client-token',
+      appAuth: mockAppAuth,
+      summaryPath,
+      fetch: fetchFn,
+      onLog: () => {},
+      createWebSocket: (url) => {
+        const sock = new MockActionSocket(url)
+        queueMicrotask(() => {
+          sock.open()
+          const jobId = new URL(url).searchParams.get('jobId') ?? 'job-trace'
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 1, ts: 1, jobId, type: 'job.claimed', daemonId: 'd1', backend: 'claude', model: 'claude-sonnet-4-6' } })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 2, ts: 2, jobId, type: 'agent.log', stream: 'thought', summary: 'Checking src/action.ts from /home/secret-host' } })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 3, ts: 3, jobId, type: 'agent.log', stream: 'tool', summary: 'Read src/action.ts (token ghp_1234567890abcdefghij)' } })
+          sock.receive({
+            _tag: 'RelayEvent',
+            event: {
+              seq: 4,
+              ts: 4,
+              jobId,
+              type: 'job.proposal',
+              round: 1,
+              proposal: { type: 'post_review', prNumber: 95, event: 'COMMENT', body: '', comments: [], findings: [] },
+            },
+          })
+          sock.receive({ _tag: 'RelayEvent', event: { seq: 5, ts: 5, jobId, type: 'job.completed', status: 'succeeded' } })
+        })
+        return sock
+      },
+    })
+
+    expect(res._tag).toBe('Ok')
+    expect(checkRunRequests).toHaveLength(2)
+    expect(checkRunRequests[0]?.body.details_url).toBe(runUrl)
+    expect(checkRunRequests[1]?.body.details_url).toBe(runUrl)
+
+    const completedOutput = checkRunRequests[1]?.body.output as { title?: string, summary?: string, text?: string } | undefined
+    expect(completedOutput?.text).toContain('<details><summary>Agent trace (2 steps)</summary>')
+    expect(completedOutput?.text).toContain('[thought] Checking src/action.ts from [REDACTED_PRIVATE]')
+    expect(completedOutput?.text).toContain('[tool] Read src/action.ts (token ghp_***)')
+    expect(completedOutput?.text).not.toContain('/home/secret-host')
+    expect(completedOutput?.text).not.toContain('ghp_1234567890abcdefghij')
+
+    // Review overview comment footer links [logs](runUrl)
+    expect(postedReviewBodies.at(-1)).toContain(`[logs](${runUrl})`)
+
+    // $GITHUB_STEP_SUMMARY includes collapsible Agent trace
+    const summaryMd = await readFile(summaryPath, 'utf8')
+    expect(summaryMd).toContain('<details><summary>Agent trace (2 steps)</summary>')
+    expect(summaryMd).toContain('[thought] Checking src/action.ts from [REDACTED_PRIVATE]')
+    expect(summaryMd).toContain('[tool] Read src/action.ts (token ghp_***)')
+
+    // Direct formatActionSummaryMarkdown call also supports optional trace and caps output safely
+    const directMd = formatActionSummaryMarkdown({
+      jobId: 'job-direct',
+      status: 'succeeded',
+      verifyRounds: [],
+      proposals: [],
+      published: [{ type: 'update_pr', prNumber: 95, url: 'https://github.com/harlan-zw/pulld/pull/95', updated: true }],
+      shouldFail: false,
+    }, [{ stream: 'tool', summary: 'Read src/publisher.ts' }])
+    expect(directMd).toContain('PR #95 metadata (updated)')
+    expect(directMd).toContain('<details><summary>Agent trace (1 step)</summary>')
+    expect(directMd).toContain('[tool] Read src/publisher.ts')
+  })
 })

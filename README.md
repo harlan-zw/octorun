@@ -60,6 +60,7 @@ Keep repository policy and review settings declarative in `.pulld.yaml` on your 
 preset: balanced
 verify: pnpm check
 autoMerge: false
+prConformance: true
 reviewers:
   - correctness
   - security
@@ -85,6 +86,7 @@ Active `.pulld.yaml` fields:
 | `preset` | Starter review preset (`strict`, `balanced`, `frugal`, or `rapid`). Defaults to `balanced`. |
 | `verify` | Shell command run in-runner inside Bubblewrap to verify agent patches. |
 | `autoMerge` | Enable opt-in auto-merge for verified low-risk pull requests (`true` or `false`). |
+| `prConformance` | Auto-fix owner pull request titles and descriptions to match repository conventions (`true` or `{ authors: [...] }`). |
 | `reviewers` | Specialist review roles (`correctness`, `security`, `regression`, `perf`). |
 | `mergeRisk.sensitivePaths` | Glob patterns that elevate review risk and model tier. |
 | `mergeRisk.ignorePaths` | Glob patterns excluded from merge-risk scoring and review noise. |
@@ -107,7 +109,8 @@ For Linux hosts, install [examples/sandbox/pulld-daemon-bwrap.service](examples/
 ## Key Capabilities
 
 - **Zero-touch event routing:** Handles pull request reviews (`pull_request`), `@pulld` commands and checkboxes (`issue_comment`), in-thread replies (`pull_request_review_comment`), and issue triage or implementation (`issues`) from one workflow.
-- **Live review status:** Posts a `Reviewing` placeholder while a pull request review runs (`post-working-comment: true` by default) and replaces it with the final summary.
+- **Live review status and agent trace:** Posts a `Reviewing` placeholder while a pull request review runs (`post-working-comment: true` by default), links `[logs]` in the review footer, and writes a collapsible agent trace to the Check Run and step summary.
+- **Owner-only PR conformance:** Set `prConformance: true` in `.pulld.yaml` to auto-fix non-conforming pull request titles and descriptions for the repository owner or an explicit `authors` allowlist.
 - **Merge-safe follow-ups:** Keeps non-blocking follow-ups out of inline code threads by default (`inline-follow-ups: false`) so required thread resolution never blocks merges.
 - **In-thread replies and auto-merge:** Supports `reply_review_comment` for direct review thread replies and opt-in `enable_auto_merge` for verified pull requests.
 - **Opt-in branch repair:** Allows `propose_patch` with `targetPrNumber` to push verified commits directly to same-repo pull request head branches when `allow-push-to-pr-branch: true` is set.

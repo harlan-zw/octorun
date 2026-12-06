@@ -333,6 +333,20 @@ describe('scrubProposal', () => {
       labels: ['triage'],
       showImplementCheckbox: true,
     })
+
+    const updatePr = scrubProposal({
+      type: 'update_pr',
+      prNumber: 42,
+      title: 'fix: rotate ghp_1234567890abcdef1234567890abcdef from /home/alice-dev',
+      body: 'Body with sk-ant-api03-abcdef123456 <!-- pulld:overview:pr-42 --> <!-- pulld:action:auto-merge -->',
+    }, { privateDetails: ['/home/alice-dev'] })
+
+    expect(updatePr).toEqual({
+      type: 'update_pr',
+      prNumber: 42,
+      title: 'fix: rotate ghp_*** from [REDACTED_PRIVATE]',
+      body: 'Body with sk-ant-***  ',
+    })
   })
 })
 
