@@ -60,24 +60,19 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - name: Setup Node.js 24
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: '24'
       - name: Run fork-safe Pulld review (zero checkout, OIDC only)
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.github-token || github.token }}
-          INPUT_RELAY_URL: ${{ inputs.relay-url }}
-          INPUT_PROMPT: ${{ inputs.prompt }}
-          INPUT_AGENT: ${{ inputs.agent }}
-          INPUT_MODEL: ${{ inputs.model }}
-          INPUT_ALLOWED_OUTPUTS: post_review,comment
-          INPUT_TRUST_TIER: untrusted
-          INPUT_SKIP_SNAPSHOT: 'true'
-          INPUT_WAIT_FOR_DAEMON: ${{ inputs.wait-for-daemon }}
-          INPUT_APP_ID: ${{ inputs.app-id }}
-          INPUT_APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
-          INPUT_BOT_NAME: ${{ inputs.bot-name }}
-          INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
-        run: npm exec --yes -- pulld action --skip-snapshot
+        uses: harlan-zw/pulld@main
+        with:
+          relay-url: ${{ inputs.relay-url }}
+          prompt: ${{ inputs.prompt }}
+          agent: ${{ inputs.agent }}
+          model: ${{ inputs.model }}
+          allowed-outputs: post_review,comment
+          trust-tier: untrusted
+          skip-snapshot: 'true'
+          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
+          app-id: ${{ inputs.app-id }}
+          app-private-key: ${{ secrets.app-private-key }}
+          bot-name: ${{ inputs.bot-name }}
+          oidc-audience: ${{ inputs.oidc-audience }}
+          github-token: ${{ secrets.github-token || github.token }}

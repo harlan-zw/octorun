@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildVerifyEnv } from '../src/action.ts'
 import { createSafeOutputsPublisher, validateProposalPolicy } from '../src/publisher.ts'
 import { createPathGuardHookScript, isPermittedHostPath, validateGuardPath } from '../src/sandbox.ts'
 import { buildStrippedSnapshot } from '../src/snapshot.ts'
@@ -202,5 +203,26 @@ describe('phase 1 red-team security suite', () => {
     })
     expect(res._tag).toBe('Ok')
     expect(capturedBody?.event).toBe('COMMENT')
+  })
+
+  it('attack 6: strips GITHUB_TOKEN, app private keys, and OIDC tokens from verify subprocess env', () => {
+    const safe = buildVerifyEnv({
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/runner',
+      NODE_ENV: 'test',
+      GITHUB_TOKEN: 'ghs_secret_token',
+      INPUT_APP_PRIVATE_KEY: '-----BEGIN RSA PRIVATE KEY-----',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'oidc_bearer_secret',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://token.actions.githubusercontent.com',
+      PULLD_DAEMON_TOKEN: 'bridge_secret',
+    })
+    expect(safe.PATH).toBe('/usr/bin:/bin')
+    expect(safe.HOME).toBe('/home/runner')
+    expect(safe.NODE_ENV).toBe('test')
+    expect(safe.GITHUB_TOKEN).toBeUndefined()
+    expect(safe.INPUT_APP_PRIVATE_KEY).toBeUndefined()
+    expect(safe.ACTIONS_ID_TOKEN_REQUEST_TOKEN).toBeUndefined()
+    expect(safe.ACTIONS_ID_TOKEN_REQUEST_URL).toBeUndefined()
+    expect(safe.PULLD_DAEMON_TOKEN).toBeUndefined()
   })
 })

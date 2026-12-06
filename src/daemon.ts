@@ -679,7 +679,27 @@ export function startPulldDaemon(options: PulldDaemonOptions): PulldDaemonHandle
         if (turnValue.sessionId)
           activeSessionId = turnValue.sessionId
 
-        const proposalResult = await processAndEmitProposals(turnValue.proposals, round)
+        let effectiveProposals = turnValue.proposals
+        if (effectiveProposals.length === 0 && turnValue.finalText.trim().length > 0 && clampedOutputs.includes('comment')) {
+          if (job.repo.prNumber !== undefined) {
+            effectiveProposals = [{
+              type: 'comment',
+              target: 'pr',
+              number: job.repo.prNumber,
+              body: turnValue.finalText.trim().slice(0, 65_000),
+            }]
+          }
+          else if (job.repo.issueNumber !== undefined) {
+            effectiveProposals = [{
+              type: 'comment',
+              target: 'issue',
+              number: job.repo.issueNumber,
+              body: turnValue.finalText.trim().slice(0, 65_000),
+            }]
+          }
+        }
+
+        const proposalResult = await processAndEmitProposals(effectiveProposals, round)
         if (proposalResult._tag === 'Err') {
           finishWithStatus('failed', proposalResult.error.message, totalUsage)
           return

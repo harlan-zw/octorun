@@ -3,6 +3,7 @@ import type { ActionWebSocket } from './action.ts'
 import type { DaemonDriverStatus, DaemonStatus, JobEvent, JobSpec, JobSummary, RelayToClientFrame } from './protocol.ts'
 import type { JsonValue, Result, TaskFailure } from './types.ts'
 import { Buffer } from 'node:buffer'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
@@ -370,6 +371,14 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
       const drivers = createDefaultDrivers({ env })
       const daemonId = command.daemonId ?? env.PULLD_DAEMON_ID
       const pool = command.pool ?? env.PULLD_POOL
+      let bwrapAvailable = false
+      try {
+        execFileSync('bwrap', ['--unshare-pid', '--ro-bind', '/', '/', 'true'], { stdio: 'ignore', timeout: 2000 })
+        bwrapAvailable = true
+      }
+      catch {
+        // Already inside an outer bwrap sandbox or bubblewrap is unavailable.
+      }
 
       const daemon = startPulldDaemon({
         relayUrl: relayRes.value,
@@ -378,6 +387,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
         ...(pool ? { pool } : {}),
         profile,
         drivers,
+        bwrapAvailable,
         fetch: fetchFn,
         onLog: (line) => {
           stdout(`${line}\n`)

@@ -203,6 +203,48 @@ async function runGitResetClean(workspaceDir: string): Promise<void> {
   })
 }
 
+const SAFE_VERIFY_ENV_EXACT = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'LANG',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'CI',
+  'NODE_ENV',
+  'NODE_OPTIONS',
+  'PNPM_HOME',
+  'CARGO_HOME',
+  'RUSTUP_HOME',
+  'GOPATH',
+  'GOROOT',
+  'VIRTUAL_ENV',
+  'TZ',
+])
+
+const SAFE_VERIFY_ENV_PREFIXES = ['LC_', 'XDG_', 'COREPACK_']
+
+/**
+ * Returns a minimal sanitized environment for in-runner `verify` commands so
+ * agent-edited test scripts cannot exfiltrate GITHUB_TOKEN, OIDC tokens, or app keys.
+ */
+export function buildVerifyEnv(sourceEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const safe: Record<string, string> = {}
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined)
+      continue
+    if (/TOKEN|SECRET|KEY|PASSWORD|CREDENTIAL|AUTH/i.test(key))
+      continue
+    if (SAFE_VERIFY_ENV_EXACT.has(key) || SAFE_VERIFY_ENV_PREFIXES.some(prefix => key.startsWith(prefix)))
+      safe[key] = value
+  }
+  return safe
+}
+
 async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed: boolean, output: string }> {
   const tempDir = await mkdtemp(join(tmpdir(), 'pulld-verify-'))
   const patchPath = join(tempDir, `round-${input.round}.patch`)
@@ -229,6 +271,7 @@ async function defaultVerifyPatch(input: VerifyExecutionInput): Promise<{ passed
 
     const verifyOutcome = await execFileAsync('bash', ['-lc', input.verifyCommand], {
       cwd: input.workspaceDir,
+      env: buildVerifyEnv(process.env),
       maxBuffer: 4 * 1024 * 1024,
       ...(input.signal ? { signal: input.signal } : {}),
     }).then(

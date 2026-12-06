@@ -69,6 +69,14 @@ inputs:
     description: Optional JSON object passed as JobSpec.metadata for downstream plugins.
     required: false
     default: ''
+  oidc-audience:
+    description: Optional OIDC audience (defaults to the relay origin).
+    required: false
+    default: ''
+  skip-snapshot:
+    description: Skip repo snapshot upload (used for zero-checkout fork reviews).
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -97,6 +105,8 @@ runs:
         INPUT_BOT_NAME: ${{ inputs.bot-name }}
         INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
         INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
+        INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        INPUT_SKIP_SNAPSHOT: ${{ inputs.skip-snapshot }}
       run: |
         set -euo pipefail
         node "${ACTION_PATH}/dist/action.mjs"

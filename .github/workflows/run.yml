@@ -100,33 +100,23 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Setup Node.js 24
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: '24'
       - name: Run Pulld Action
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.github-token || github.token }}
-          INPUT_RELAY_URL: ${{ inputs.relay-url }}
-          INPUT_PROMPT: ${{ inputs.prompt }}
-          INPUT_PROMPT_FILE: ${{ inputs.prompt-file }}
-          INPUT_AGENT: ${{ inputs.agent }}
-          INPUT_MODEL: ${{ inputs.model }}
-          INPUT_ALLOWED_OUTPUTS: ${{ inputs.allowed-outputs }}
-          INPUT_VERIFY: ${{ inputs.verify }}
-          INPUT_MAX_VERIFY_ROUNDS: ${{ inputs.max-verify-rounds }}
-          INPUT_TRUST_TIER: ${{ inputs.trust-tier }}
-          INPUT_WAIT_FOR_DAEMON: ${{ inputs.wait-for-daemon }}
-          INPUT_APP_ID: ${{ inputs.app-id }}
-          INPUT_APP_PRIVATE_KEY: ${{ secrets.app-private-key }}
-          INPUT_BOT_NAME: ${{ inputs.bot-name }}
-          INPUT_BOT_EMAIL: ${{ inputs.bot-email }}
-          INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
-          INPUT_METADATA_JSON: ${{ inputs.metadata-json }}
-        run: |
-          if [ -f dist/action.mjs ]; then
-            node dist/action.mjs action
-          else
-            npm exec --yes -- pulld action
-          fi
+        uses: harlan-zw/pulld@main
+        with:
+          relay-url: ${{ inputs.relay-url }}
+          prompt: ${{ inputs.prompt }}
+          prompt-file: ${{ inputs.prompt-file }}
+          agent: ${{ inputs.agent }}
+          model: ${{ inputs.model }}
+          allowed-outputs: ${{ inputs.allowed-outputs }}
+          verify: ${{ inputs.verify }}
+          max-verify-rounds: ${{ inputs.max-verify-rounds }}
+          trust-tier: ${{ inputs.trust-tier }}
+          wait-for-daemon-sec: ${{ inputs.wait-for-daemon }}
+          app-id: ${{ inputs.app-id }}
+          app-private-key: ${{ secrets.app-private-key }}
+          bot-name: ${{ inputs.bot-name }}
+          bot-email: ${{ inputs.bot-email }}
+          oidc-audience: ${{ inputs.oidc-audience }}
+          metadata-json: ${{ inputs.metadata-json }}
+          github-token: ${{ secrets.github-token || github.token }}
